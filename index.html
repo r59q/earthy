@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Earthy — Particle &amp; Material Sandbox</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23111418'/%3E%3Crect x='6' y='6' width='9' height='9' rx='2' fill='%23e2b871'/%3E%3Crect x='17' y='6' width='9' height='9' rx='2' fill='%233ea9c9'/%3E%3Crect x='6' y='17' width='20' height='9' rx='2' fill='%23707a85'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <span class="brand-mark">
+            <span class="brand-dot" aria-hidden="true"></span>
+            Earthy
+          </span>
+          <span class="brand-subtitle">Hello, Earthy — particle &amp; material sandbox</span>
+        </div>
+        <span id="hud-stats" class="stats-pill" aria-live="off">-- FPS</span>
+      </header>
+
+      <main class="stage-wrap">
+        <div class="stage-frame">
+          <canvas
+            id="sim-canvas"
+            aria-label="Earthy interactive particle simulation canvas"
+          ></canvas>
+          <div class="stage-hint">Left-drag to paint · Right-drag to erase · Space to pause</div>
+        </div>
+      </main>
+
+      <div class="dock" role="toolbar" aria-label="Simulation controls">
+        <fieldset id="material-group" class="dock-group">
+          <legend class="sr-only">Materials</legend>
+        </fieldset>
+
+        <span class="dock-divider" aria-hidden="true"></span>
+
+        <label class="brush-control" for="brush-size">
+          <span>Brush</span>
+          <input
+            id="brush-size"
+            class="brush-slider"
+            type="range"
+            min="1"
+            max="12"
+            step="1"
+            value="4"
+          />
+          <span id="brush-size-value" class="brush-value">4px</span>
+        </label>
+
+        <span class="dock-divider" aria-hidden="true"></span>
+
+        <fieldset class="dock-group">
+          <legend class="sr-only">Playback</legend>
+          <button id="btn-pause" class="action-btn" type="button" title="Pause or resume (Space)">
+            Pause
+          </button>
+          <button id="btn-step" class="action-btn" type="button" title="Step one tick (.)">
+            Step
+          </button>
+          <button id="btn-reset" class="action-btn" type="button" title="Reset starter scene (R)">
+            Reset
+          </button>
+          <button id="btn-clear" class="action-btn" type="button" title="Clear canvas (C)">
+            Clear
+          </button>
+        </fieldset>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
