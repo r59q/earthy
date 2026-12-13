@@ -84,11 +84,11 @@ export class ParticleWorld {
 
   paintDisc(cx: number, cy: number, radius: number, material: MaterialId): void {
     const r = Math.max(0, Math.floor(radius));
-    const rSquared = r * r;
+    const maxDistSq = r <= 1 ? r * r : r * r - 1;
 
     for (let dy = -r; dy <= r; dy += 1) {
       for (let dx = -r; dx <= r; dx += 1) {
-        if (dx * dx + dy * dy > rSquared) {
+        if (dx * dx + dy * dy > maxDistSq) {
           continue;
         }
         const x = cx + dx;
