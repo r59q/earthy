@@ -1,6 +1,9 @@
+import type { BoulderImpact } from "./boulder.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 
 const WATER_DISPERSION = 4;
+const MAX_IMPACT_RADIUS = 24;
+const MAX_IMPACT_DEPTH = Math.ceil(MAX_IMPACT_RADIUS / 2);
 
 /**
  * Compact 2D cellular particle world backed by flat typed arrays.
@@ -16,6 +19,14 @@ export class ParticleWorld {
   private rngState: number;
   private currentTick = 0;
   private particleCount = 0;
+
+  // Only ejected solids are mobile. Each cell in the excavation can launch at most once.
+  private readonly debris = new Uint32Array(2 * MAX_IMPACT_RADIUS * MAX_IMPACT_DEPTH);
+  private debrisCount = 0;
+  private impactX = 0;
+  private impactRadius = 0;
+  private impactBottom = 0;
+  private settlingSteps = 0;
 
   constructor(width: number, height: number, seed = 0x517cc1b7) {
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
@@ -37,6 +48,10 @@ export class ParticleWorld {
 
   get activeParticles(): number {
     return this.particleCount;
+  }
+
+  get isSettling(): boolean {
+    return this.debrisCount > 0;
   }
 
   inBounds(x: number, y: number): boolean {
@@ -104,11 +119,70 @@ export class ParticleWorld {
   }
 
   clear(): void {
+    this.resetImpact();
     this.cells.fill(MaterialId.Empty);
     this.shades.fill(0);
     this.updatedAt.fill(0);
     this.currentTick = 0;
     this.particleCount = 0;
+  }
+
+  /** Cancel any further movement without changing the current grid. */
+  resetImpact(): void {
+    this.debrisCount = 0;
+  }
+
+  /**
+   * Excavate at a solid surface cell. Scale is the crater radius in cells, capped at 24.
+   * Accept one strike at a time and let step() settle it for at most 4 * radius + 4 ticks.
+   */
+  applyImpact({ cellX, cellY, scale }: Pick<BoulderImpact, "cellX" | "cellY" | "scale">): void {
+    if (
+      this.isSettling ||
+      !Number.isInteger(cellX) ||
+      !Number.isInteger(cellY) ||
+      !this.inBounds(cellX, cellY) ||
+      !Number.isFinite(scale) ||
+      scale <= 0 ||
+      MATERIALS[this.get(cellX, cellY)].phase !== "solid"
+    ) {
+      return;
+    }
+
+    const radius = Math.min(MAX_IMPACT_RADIUS, Math.ceil(scale));
+    const depth = Math.ceil(radius / 2);
+    // Clear the diagonal slide back into even a one-cell crater.
+    const throwDistance = Math.max(2, radius);
+    this.impactX = cellX;
+    this.impactRadius = radius;
+    this.impactBottom = cellY + radius;
+    this.settlingSteps = 4 * radius + 4;
+
+    // Cut a shallow parabola. Throw each column over the nearest rim, with
+    // deeper cells lower in the spray so they tend to land first.
+    for (let dx = 1 - radius; dx < radius; dx += 1) {
+      const x = cellX + dx;
+      const columnDepth = Math.ceil(depth * (1 - (dx / radius) ** 2));
+      for (let dy = columnDepth - 1; dy >= 0; dy -= 1) {
+        const y = cellY + dy;
+        if (!this.inBounds(x, y) || MATERIALS[this.get(x, y)].phase !== "solid") {
+          continue;
+        }
+
+        const side = Math.sign(dx) || (this.nextBit() === 0 ? -1 : 1);
+        let tx = x + side * throwDistance;
+        if (dx === 0 && (tx < 0 || tx >= this.width)) {
+          tx = x - side * throwDistance;
+        }
+        const ty = cellY - 3 * (columnDepth - dy) + this.nextBit();
+        if (this.tryMoveIntoEmpty(this.indexOf(x, y), tx, ty, this.currentTick)) {
+          this.debris[this.debrisCount++] = this.indexOf(tx, ty);
+        } else {
+          // Material with no room to escape is compacted or lost off-grid.
+          this.set(x, y, MaterialId.Empty);
+        }
+      }
+    }
   }
 
   /** Populate a centered, layered square with room above for a falling object. */
@@ -131,6 +205,9 @@ export class ParticleWorld {
   /** Advance the cellular simulation by one fixed step. */
   step(): void {
     this.currentTick += 1;
+    if (this.isSettling) {
+      this.stepDebris();
+    }
     const stamp = this.currentTick;
     const leftToRight = (stamp & 1) === 1;
 
@@ -153,6 +230,55 @@ export class ParticleWorld {
         }
       }
     }
+  }
+
+  private stepDebris(): void {
+    let moved = false;
+    let count = 0;
+    for (let i = 0; i < this.debrisCount; i += 1) {
+      const idx = this.debris[i] ?? 0;
+      const x = idx % this.width;
+      const y = Math.floor(idx / this.width);
+      if (this.updatedAt[idx] === this.currentTick || MATERIALS[this.get(x, y)].phase !== "solid") {
+        continue;
+      }
+
+      // Fall or slide down the pile, keeping the whole response within two radii.
+      const tx = this.debrisTargetX(x, y + 1);
+      if (tx === null) {
+        this.debris[count++] = idx;
+        continue;
+      }
+      moved = true;
+      if (y === this.impactBottom) {
+        // Debris falling into a deep void leaves the local simulation.
+        this.set(x, y, MaterialId.Empty);
+        continue;
+      }
+      const target = this.indexOf(tx, y + 1);
+      this.swapCells(idx, target, this.currentTick);
+      this.debris[count++] = target;
+    }
+    this.settlingSteps -= 1;
+    this.debrisCount = moved && this.settlingSteps > 0 ? count : 0;
+  }
+
+  private debrisTargetX(x: number, below: number): number | null {
+    if (this.get(x, below) === MaterialId.Empty) {
+      return x;
+    }
+    let dir = this.nextBit() === 0 ? -1 : 1;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const tx = x + dir;
+      if (
+        Math.abs(tx - this.impactX) <= 2 * this.impactRadius &&
+        this.get(tx, below) === MaterialId.Empty
+      ) {
+        return tx;
+      }
+      dir = -dir;
+    }
+    return null;
   }
 
   private stepPowder(x: number, y: number, idx: number, stamp: number): void {
