@@ -80,4 +80,103 @@ describe("ParticleWorld terrain impact", () => {
     expect(world.cells).toEqual(cells);
     expect(world.shades).toEqual(shades);
   });
+
+  it("uses the supplied radius and location, including on an uneven surface", () => {
+    const world = layeredPatch();
+    const hit = { cellX: 45, cellY: 14, scale: 3.5 };
+    world.set(45, 14, MaterialId.Stone);
+    world.set(45, 15, MaterialId.Clay);
+    const before = inventory(world);
+    world.applyImpact(hit);
+    settle(world);
+    expect(world.get(45, 14)).toBe(MaterialId.Empty);
+    expect(world.get(45, 15)).toBe(MaterialId.Empty);
+    expect(world.get(45, 16)).toBe(MaterialId.Grass);
+    expect(world.get(contact.cellX, contact.cellY)).toBe(MaterialId.Grass);
+    expect(inventory(world)).toEqual(before);
+  });
+
+  it.each([0, 63])("clips an edge strike at x = %i without disturbing distant cells", (cellX) => {
+    const world = layeredPatch();
+    const cells = world.cells.slice();
+    const shades = world.shades.slice();
+    world.applyImpact({ ...contact, cellX });
+    expect(world.isSettling).toBe(true);
+    expect(world.get(cellX, contact.cellY)).toBe(MaterialId.Empty);
+    inventory(world);
+    settle(world);
+    inventory(world);
+    for (let i = 0; i < cells.length; i += 1) {
+      if (Math.abs((i % world.width) - cellX) > 2 * contact.scale) {
+        expect(world.cells[i]).toBe(cells[i]);
+        expect(world.shades[i]).toBe(shades[i]);
+      }
+    }
+  });
+
+  it("ignores empty and out-of-bounds contacts even when the radius overlaps solids", () => {
+    const world = layeredPatch();
+    const cells = world.cells.slice();
+    const shades = world.shades.slice();
+    world.applyImpact({ ...contact, cellY: contact.cellY - 1 });
+    world.applyImpact({ ...contact, cellX: -1 });
+    world.applyImpact({ ...contact, cellX: world.width });
+    world.applyImpact({ ...contact, scale: 0 });
+    expect(world.isSettling).toBe(false);
+    world.step();
+    expect(world.cells).toEqual(cells);
+    expect(world.shades).toEqual(shades);
+    inventory(world);
+  });
+
+  it("bounds very large hits and lets debris drop out of a thin ledge", () => {
+    const world = new ParticleWorld(150, 100, 8);
+    for (let x = 50; x <= 100; x += 1) world.set(x, 40, MaterialId.Clay);
+    world.applyImpact({ cellX: 75, cellY: 40, scale: Number.MAX_VALUE });
+    expect(world.isSettling).toBe(true);
+    expect(world.get(50, 40)).toBe(MaterialId.Clay);
+    expect(world.get(100, 40)).toBe(MaterialId.Clay);
+    settle(world);
+    expect(world.tick).toBeLessThan(100);
+    expect(world.cells.subarray(41 * world.width).some(Boolean)).toBe(false);
+    inventory(world);
+  });
+
+  it("cancels pending movement on reset and clear", () => {
+    const world = layeredPatch();
+    world.applyImpact(contact);
+    world.step();
+    expect(world.isSettling).toBe(true);
+    const cells = world.cells.slice();
+    const shades = world.shades.slice();
+    world.resetImpact();
+    expect(world.isSettling).toBe(false);
+    for (let i = 0; i < 40; i += 1) world.step();
+    expect(world.cells).toEqual(cells);
+    expect(world.shades).toEqual(shades);
+
+    world.applyImpact({ ...contact, cellX: 50 });
+    expect(world.isSettling).toBe(true);
+    world.clear();
+    expect(world.isSettling).toBe(false);
+    world.step();
+    expect(world.activeParticles).toBe(0);
+    expect(world.cells.some(Boolean)).toBe(false);
+  });
+
+  it("replays identical cell and shade motion for equal seeds", () => {
+    const a = layeredPatch(101);
+    const b = layeredPatch(101);
+    a.applyImpact(contact);
+    b.applyImpact(contact);
+    for (let i = 0; i < 40; i += 1) {
+      expect(b.cells).toEqual(a.cells);
+      expect(b.shades).toEqual(a.shades);
+      expect(b.isSettling).toBe(a.isSettling);
+      if (!a.isSettling) break;
+      a.step();
+      b.step();
+    }
+    expect(a.isSettling).toBe(false);
+  });
 });
