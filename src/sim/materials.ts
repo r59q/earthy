@@ -3,6 +3,9 @@ export const MaterialId = {
   Sand: 1,
   Water: 2,
   Stone: 3,
+  Clay: 4,
+  Earth: 5,
+  Grass: 6,
 } as const;
 
 export type MaterialId = (typeof MaterialId)[keyof typeof MaterialId];
@@ -78,6 +81,51 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
       [97, 106, 115],
       [120, 130, 140],
       [87, 96, 105],
+    ],
+  },
+  [MaterialId.Clay]: {
+    id: MaterialId.Clay,
+    key: "clay",
+    label: "Clay",
+    shortcut: "",
+    phase: "solid",
+    density: 2.0,
+    swatch: "#a65f4c",
+    palette: [
+      [166, 95, 76],
+      [155, 86, 69],
+      [177, 105, 84],
+      [161, 91, 73],
+    ],
+  },
+  [MaterialId.Earth]: {
+    id: MaterialId.Earth,
+    key: "earth",
+    label: "Earth",
+    shortcut: "",
+    phase: "solid",
+    density: 1.8,
+    swatch: "#765333",
+    palette: [
+      [118, 83, 51],
+      [108, 75, 46],
+      [128, 92, 57],
+      [113, 79, 48],
+    ],
+  },
+  [MaterialId.Grass]: {
+    id: MaterialId.Grass,
+    key: "grass",
+    label: "Grass",
+    shortcut: "",
+    phase: "solid",
+    density: 1.5,
+    swatch: "#648d46",
+    palette: [
+      [100, 141, 70],
+      [90, 130, 62],
+      [111, 152, 78],
+      [96, 136, 66],
     ],
   },
 };
