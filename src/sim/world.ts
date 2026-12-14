@@ -111,73 +111,21 @@ export class ParticleWorld {
     this.particleCount = 0;
   }
 
-  /**
-   * Populate a clean starter scene: two angled stone shelves, a small basin,
-   * and elevated pockets of sand and water that immediately cascade on launch.
-   */
+  /** Populate a centered, layered square with room above for a falling object. */
   seedDemoScene(): void {
     this.clear();
 
-    const w = this.width;
-    const h = this.height;
+    const side = Math.max(1, Math.min(this.width, Math.floor(this.height * 0.6)));
+    const left = Math.floor((this.width - side) / 2);
+    const top = this.height - side;
+    const layers = [MaterialId.Grass, MaterialId.Earth, MaterialId.Clay, MaterialId.Stone];
 
-    // Ground basin across the bottom.
-    const floorY = Math.floor(h * 0.86);
-    for (let x = Math.floor(w * 0.14); x < Math.floor(w * 0.86); x += 1) {
-      for (let t = 0; t < 4; t += 1) {
-        this.set(x, floorY + t, MaterialId.Stone);
+    for (let y = 0; y < side; y += 1) {
+      const material = layers[Math.floor((y * layers.length) / side)] ?? MaterialId.Stone;
+      for (let x = 0; x < side; x += 1) {
+        this.set(left + x, top + y, material);
       }
     }
-
-    // Small basin walls on both sides of the floor.
-    const leftWallX = Math.floor(w * 0.14);
-    const rightWallX = Math.floor(w * 0.86) - 1;
-    for (let y = floorY - 12; y <= floorY + 3; y += 1) {
-      for (let t = 0; t < 3; t += 1) {
-        this.set(leftWallX + t, y, MaterialId.Stone);
-        this.set(rightWallX - t, y, MaterialId.Stone);
-      }
-    }
-
-    // Upper left angled stone shelf.
-    const shelfStartX = Math.floor(w * 0.22);
-    const shelfEndX = Math.floor(w * 0.48);
-    const shelfStartY = Math.floor(h * 0.42);
-    for (let x = shelfStartX; x <= shelfEndX; x += 1) {
-      const progress = (x - shelfStartX) / Math.max(1, shelfEndX - shelfStartX);
-      const y = shelfStartY + Math.floor(progress * 12);
-      for (let t = 0; t < 3; t += 1) {
-        this.set(x, y + t, MaterialId.Stone);
-      }
-    }
-
-    // Upper right angled stone shelf.
-    const rightStartX = Math.floor(w * 0.54);
-    const rightEndX = Math.floor(w * 0.78);
-    const rightStartY = Math.floor(h * 0.52);
-    for (let x = rightStartX; x <= rightEndX; x += 1) {
-      const progress = (x - rightStartX) / Math.max(1, rightEndX - rightStartX);
-      const y = rightStartY - Math.floor(progress * 10);
-      for (let t = 0; t < 3; t += 1) {
-        this.set(x, y + t, MaterialId.Stone);
-      }
-    }
-
-    // Initial sand plume above the left shelf.
-    this.paintDisc(
-      Math.floor(w * 0.34),
-      Math.floor(h * 0.22),
-      Math.floor(Math.min(w, h) * 0.08),
-      MaterialId.Sand,
-    );
-
-    // Initial water droplet cluster above the right shelf.
-    this.paintDisc(
-      Math.floor(w * 0.67),
-      Math.floor(h * 0.24),
-      Math.floor(Math.min(w, h) * 0.07),
-      MaterialId.Water,
-    );
   }
 
   /** Advance the cellular simulation by one fixed step. */

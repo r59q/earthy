@@ -3,6 +3,51 @@ import { MaterialId } from "./materials.ts";
 import { ParticleWorld } from "./world.ts";
 
 describe("ParticleWorld", () => {
+  it.each([
+    [240, 150],
+    [40, 30],
+    [3, 2],
+  ])("seeds a bounded layered square in a %i by %i world", (width, height) => {
+    const world = new ParticleWorld(width, height, 42);
+    world.seedDemoScene();
+    const side = Math.max(1, Math.min(width, Math.floor(height * 0.6)));
+    const left = Math.floor((width - side) / 2);
+    const top = height - side;
+    const layers = [MaterialId.Grass, MaterialId.Earth, MaterialId.Clay, MaterialId.Stone];
+
+    expect(world.activeParticles).toBe(side * side);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const inside = x >= left && x < left + side && y >= top;
+        const expected = inside
+          ? layers[Math.floor(((y - top) * layers.length) / side)]
+          : MaterialId.Empty;
+        expect(world.get(x, y)).toBe(expected);
+      }
+    }
+    if (side >= 4) {
+      expect(new Set(world.cells).size).toBe(5);
+    }
+  });
+
+  it("keeps the terrain stable and restores it after edits", () => {
+    const world = new ParticleWorld(240, 150, 42);
+    world.seedDemoScene();
+    const original = world.cells.slice();
+    const count = world.activeParticles;
+    for (let i = 0; i < 30; i += 1) world.step();
+    expect(world.cells).toEqual(original);
+    expect(world.activeParticles).toBe(count);
+
+    world.paintDisc(120, 10, 4, MaterialId.Water);
+    world.paintDisc(120, 100, 4, MaterialId.Empty);
+    world.step();
+    world.seedDemoScene();
+    expect(world.cells).toEqual(original);
+    expect(world.activeParticles).toBe(count);
+    expect(world.tick).toBe(0);
+  });
+
   it("tracks active particles accurately across set, paint, and clear", () => {
     const world = new ParticleWorld(16, 16, 42);
     expect(world.activeParticles).toBe(0);
@@ -103,7 +148,7 @@ describe("ParticleWorld", () => {
       for (let i = 0; i < 20; i += 1) {
         world.step();
       }
-      return Array.from(world.cells);
+      return { cells: Array.from(world.cells), shades: Array.from(world.shades) };
     };
 
     expect(run()).toEqual(run());
