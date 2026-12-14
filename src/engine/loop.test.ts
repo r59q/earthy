@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+import { FixedTimestepLoop, type LoopScheduler, type LoopStats } from "./loop.ts";
+
+function createManualScheduler(): {
+  scheduler: LoopScheduler;
+  tick: (timestampMs: number) => void;
+  hasPendingFrame: () => boolean;
+} {
+  let nextHandle = 1;
+  let pending: { handle: number; callback: (timestampMs: number) => void } | null = null;
+
+  return {
+    scheduler: {
+      requestFrame(callback) {
+        const handle = nextHandle++;
+        pending = { handle, callback };
+        return handle;
+      },
+      cancelFrame(handle) {
+        if (pending?.handle === handle) {
+          pending = null;
+        }
+      },
+    },
+    tick(timestampMs) {
+      const current = pending;
+      pending = null;
+      current?.callback(timestampMs);
+    },
+    hasPendingFrame: () => pending !== null,
+  };
+}
+
+describe("FixedTimestepLoop", () => {
+  it("accumulates frame deltas into fixed simulation steps", () => {
+    const manual = createManualScheduler();
+    const updates: number[] = [];
+    const renders: LoopStats[] = [];
+
+    const loop = new FixedTimestepLoop(
+      {
+        update: (dt) => updates.push(dt),
+        render: (_alpha, stats) => renders.push(stats),
+      },
+      { stepHz: 50, scheduler: manual.scheduler },
+    );
+
+    loop.start();
+    manual.tick(0);
+    expect(updates).toHaveLength(0);
+    expect(renders).toHaveLength(1);
+
+    // 50ms at 50Hz (20ms/step) => 2 fixed steps with 10ms remainder.
+    manual.tick(50);
+    expect(updates).toEqual([0.02, 0.02]);
+    expect(renders.at(-1)?.stepsLastFrame).toBe(2);
+
+    // Next 10ms completes the 3rd step cleanly.
+    manual.tick(60);
+    expect(updates).toHaveLength(3);
+    expect(renders.at(-1)?.stepsLastFrame).toBe(1);
+
+    loop.stop();
+    expect(manual.hasPendingFrame()).toBe(false);
+  });
+
+  it("clamps large frame spikes to prevent spiral of death", () => {
+    const manual = createManualScheduler();
+    let updateCount = 0;
+
+    const loop = new FixedTimestepLoop(
+      {
+        update: () => {
+          updateCount += 1;
+        },
+        render: () => {},
+      },
+      { stepHz: 60, maxDeltaMs: 100, maxStepsPerFrame: 3, scheduler: manual.scheduler },
+    );
+
+    loop.start();
+    manual.tick(0);
+    manual.tick(5_000);
+
+    expect(updateCount).toBe(3);
+    loop.stop();
+  });
+
+  it("skips simulation updates while paused and supports single-stepping", () => {
+    const manual = createManualScheduler();
+    let updateCount = 0;
+
+    const loop = new FixedTimestepLoop(
+      {
+        update: () => {
+          updateCount += 1;
+        },
+        render: () => {},
+      },
+      { stepHz: 60, scheduler: manual.scheduler },
+    );
+
+    loop.start();
+    loop.setPaused(true);
+    manual.tick(0);
+    manual.tick(100);
+    expect(updateCount).toBe(0);
+
+    loop.stepOnce();
+    expect(updateCount).toBe(1);
+
+    loop.togglePaused();
+    expect(loop.isPaused).toBe(false);
+    loop.stop();
+  });
+});
