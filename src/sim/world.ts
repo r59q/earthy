@@ -151,6 +151,8 @@ export class ParticleWorld {
 
     const radius = Math.min(MAX_IMPACT_RADIUS, Math.ceil(scale));
     const depth = Math.ceil(radius / 2);
+    // Clear the diagonal slide back into even a one-cell crater.
+    const throwDistance = Math.max(2, radius);
     this.impactX = cellX;
     this.impactRadius = radius;
     this.impactBottom = cellY + radius;
@@ -168,7 +170,10 @@ export class ParticleWorld {
         }
 
         const side = Math.sign(dx) || (this.nextBit() === 0 ? -1 : 1);
-        const tx = x + side * radius;
+        let tx = x + side * throwDistance;
+        if (dx === 0 && (tx < 0 || tx >= this.width)) {
+          tx = x - side * throwDistance;
+        }
         const ty = cellY - 3 * (columnDepth - dy) + this.nextBit();
         if (this.tryMoveIntoEmpty(this.indexOf(x, y), tx, ty, this.currentTick)) {
           this.debris[this.debrisCount++] = this.indexOf(tx, ty);

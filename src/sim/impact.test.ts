@@ -96,6 +96,17 @@ describe("ParticleWorld terrain impact", () => {
     expect(inventory(world)).toEqual(before);
   });
 
+  it.each([0, 24, 63])("leaves a one-cell dent for a small hit at x = %i", (cellX) => {
+    const world = layeredPatch();
+    const before = inventory(world);
+    world.applyImpact({ ...contact, cellX, scale: 1 });
+    expect(world.isSettling).toBe(true);
+    settle(world);
+    expect(world.get(cellX, contact.cellY)).toBe(MaterialId.Empty);
+    expect(world.get(cellX, contact.cellY + 1)).toBe(MaterialId.Earth);
+    expect(inventory(world)).toEqual(before);
+  });
+
   it.each([0, 63])("clips an edge strike at x = %i without disturbing distant cells", (cellX) => {
     const world = layeredPatch();
     const cells = world.cells.slice();
