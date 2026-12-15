@@ -1,0 +1,13 @@
+.git
+.github
+.vite
+coverage
+dist
+node_modules
+*.local
+.DS_Store
+Thumbs.db
+AGENTS.md
+LICENSE
+README.md
+docker-compose.yml

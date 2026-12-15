@@ -1,0 +1,30 @@
+# Production Docker Compose configuration for Earthy.
+#
+# Service name: earthy
+# Internal port: 4719 (novel non-standard port; not published to host by default)
+# External network: proxy
+#
+# External Nginx reverse proxy upstream target on the `proxy` network:
+#   proxy_pass http://earthy:4719;
+
+services:
+  earthy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: earthy
+    restart: unless-stopped
+    expose:
+      - "4719"
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:4719/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  proxy:
+    external: true
