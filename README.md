@@ -2,7 +2,7 @@
 
 **Earthy** is a browser-based voxel and particle simulation sandbox exploring material science, emergent physics, and crisp arcade feel.
 
-On launch, a boulder falls onto a square of grass, earth, clay and stone. The impact throws material over the rim of a crater. The scene stays interactive after the debris settles. Reset starts a fresh drop and preserves the current pause state. Clear removes the entire scene so you can paint on an empty canvas.
+On launch, a boulder falls onto a square of grass, earth, clay and stone. It punches through the soft grass and earth, launches layered ballistic ejecta onto the crater rims, and embeds in the denser clay above the stone bedrock. The scene stays interactive after the debris settles. Reset starts a fresh drop and preserves the current pause state. Clear removes the entire scene so you can paint on an empty canvas.
 
 ## Quick Start
 
