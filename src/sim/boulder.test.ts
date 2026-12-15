@@ -225,4 +225,47 @@ describe("Boulder", () => {
     expect(() => new Boulder({ x: Number.NaN, y: 0, radius: 2 })).toThrow(RangeError);
     expect(() => new Boulder({ x: 0, y: 0, radius: 2 }, { maxSpeed: 0 })).toThrow(RangeError);
   });
+
+  it("penetrates yieldable terrain and stops when blocked by bedrock", () => {
+    const world = floorWorld(60, 80, 40);
+    for (let y = 55; y < 80; y += 1) {
+      for (let x = 0; x < 60; x += 1) {
+        world.set(x, y, MaterialId.Stone);
+      }
+    }
+    const boulder = new Boulder({ x: 30, y: 10, radius: 5 }, { gravity: 140, maxSpeed: 180 });
+    const penetrate = (bx: number, by: number, r: number): number => {
+      let hardness = 0;
+      for (let y = Math.max(0, Math.floor(by - r)); y <= Math.min(79, Math.floor(by + r)); y += 1) {
+        for (
+          let x = Math.max(0, Math.floor(bx - r));
+          x <= Math.min(59, Math.floor(bx + r));
+          x += 1
+        ) {
+          const ox = x + 0.5 - bx;
+          const oy = y + 0.5 - by;
+          if (ox * ox + oy * oy > r * r) continue;
+          const mat = world.get(x, y);
+          if (mat === MaterialId.Stone) return -1;
+          if (mat !== MaterialId.Empty) {
+            world.set(x, y, MaterialId.Empty);
+            hardness += 0.2;
+          }
+        }
+      }
+      return hardness;
+    };
+
+    let impact: BoulderImpact | null = null;
+    for (let i = 0; i < 120; i += 1) {
+      const hit = boulder.step(world, DT, penetrate);
+      if (hit) impact = hit;
+    }
+
+    expect(impact?.cellY).toBe(40);
+    expect(boulder.state).toBe("landed");
+    expect(boulder.y).toBeGreaterThan(impact?.centerY ?? 0);
+    expect(boulder.y + boulder.radius).toBeLessThan(56);
+    expect(world.get(30, 55)).toBe(MaterialId.Stone);
+  });
 });

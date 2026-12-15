@@ -34,20 +34,21 @@ it("renders the same demo on scheduled frames, Step, Reset and Clear", () => {
     const spawn = world.indexOf(120, 14);
     expect(initial[spawn]).not.toBe(initial[0]);
     frame(0);
-    for (let t = 20; t <= 1000; t += 20) frame(t);
-    expect(world.tick).toBe(50);
+    for (let t = 20; t <= 760; t += 20) frame(t);
+    expect(world.tick).toBe(38);
     expect(world.boulder?.impact).toBeNull();
     expect(pixels[spawn]).toBe(initial[0]);
 
     game.stepOnce();
-    expect(world.boulder?.impact?.step).toBe(51);
+    expect(world.boulder?.impact?.step).toBe(39);
     expect(world.isSettling).toBe(true);
+    expect(world.ejectaCount).toBeGreaterThan(0);
     const strike = pixels.slice();
-    frame(1100);
-    expect(world.tick).toBe(51);
+    frame(900);
+    expect(world.tick).toBe(39);
     expect(pixels).toEqual(strike);
     game.stepOnce();
-    expect(world.tick).toBe(52);
+    expect(world.tick).toBe(40);
     expect(pixels).not.toEqual(strike);
 
     game.resetDemo();

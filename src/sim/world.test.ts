@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MaterialId } from "./materials.ts";
-import { ParticleWorld } from "./world.ts";
+import { demoLayerMaterial, ParticleWorld } from "./world.ts";
 
 describe("ParticleWorld", () => {
   it.each([
@@ -13,20 +13,31 @@ describe("ParticleWorld", () => {
     const side = Math.max(1, Math.min(width, Math.floor(height * 0.6)));
     const left = Math.floor((width - side) / 2);
     const top = height - side;
-    const layers = [MaterialId.Grass, MaterialId.Earth, MaterialId.Clay, MaterialId.Stone];
 
     expect(world.activeParticles).toBe(side * side);
     for (let y = 0; y < height; y += 1) {
       for (let x = 0; x < width; x += 1) {
         const inside = x >= left && x < left + side && y >= top;
-        const expected = inside
-          ? layers[Math.floor(((y - top) * layers.length) / side)]
-          : MaterialId.Empty;
+        const expected = inside ? demoLayerMaterial(y - top, side) : MaterialId.Empty;
         expect(world.get(x, y)).toBe(expected);
       }
     }
     if (side >= 4) {
       expect(new Set(world.cells).size).toBe(5);
+      // Verify contiguous bottom-to-top ordering: Stone -> Clay -> Earth -> Grass.
+      const seenOrder: MaterialId[] = [];
+      for (let y = height - 1; y >= top; y -= 1) {
+        const mat = world.get(left, y);
+        if (seenOrder[seenOrder.length - 1] !== mat) {
+          seenOrder.push(mat);
+        }
+      }
+      expect(seenOrder).toEqual([
+        MaterialId.Stone,
+        MaterialId.Clay,
+        MaterialId.Earth,
+        MaterialId.Grass,
+      ]);
     }
   });
 
