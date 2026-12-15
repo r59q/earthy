@@ -38,11 +38,28 @@ Open the local URL printed by Vite (by default `http://localhost:5173`).
 - `npm run format` — format files with Biome
 - `npm run check` — run Biome check, TypeScript typecheck, and unit tests together
 
+## Deployment
+
+Earthy ships with a multi-stage `Dockerfile`, `docker-compose.yml`, and a GitHub Actions deployment workflow (`.github/workflows/deploy.yml`).
+
+- **Container & Port:** Builds the static Vite bundle with Node 24 and serves `dist/` via `nginx:1-alpine` on novel internal port **`4719`** (health endpoint: `GET /healthz`).
+- **Docker Compose & Reverse Proxy:** `docker-compose.yml` runs the `earthy` service (`container_name: earthy`, `restart: unless-stopped`) attached to the external `proxy` Docker network without exposing a host port publicly. Configure the external Nginx reverse proxy on the `proxy` network to forward traffic to:
+
+```nginx
+proxy_pass http://earthy:4719;
+```
+
+- **CI/CD Workflow:** Pushes to `main` / `master` (or manual `workflow_dispatch` runs) execute `npm ci`, `npm run check`, and `npm run build` before authenticating to HashiCorp Vault (`userpass`), bringing up WireGuard (`wg0`), deploying via SSH + `docker compose up -d --build --remove-orphans`, and unconditionally tearing down the tunnel and temporary secret files.
+
 ## Project Structure
 
 ```text
 earthy/
+├── .github/workflows/  # CI verification and production deployment workflow
+├── docker/             # Production Nginx configuration
 ├── AGENTS.md           # Engineering and agent guidelines
+├── Dockerfile          # Multi-stage Vite build + Nginx static runtime
+├── docker-compose.yml  # Production service attached to external `proxy` network
 ├── index.html          # Browser entry shell
 ├── src/
 │   ├── engine/         # Fixed-timestep simulation loop
