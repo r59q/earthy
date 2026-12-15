@@ -171,6 +171,7 @@ export class ParticleWorld {
     for (let dx = 1 - radius; dx < radius; dx += 1) {
       const x = cellX + dx;
       const columnDepth = Math.ceil(depth * (1 - (dx / radius) ** 2));
+      let ty = cellY;
       for (let dy = columnDepth - 1; dy >= 0; dy -= 1) {
         const y = cellY + dy;
         if (!this.inBounds(x, y) || MATERIALS[this.get(x, y)].phase !== "solid") {
@@ -182,7 +183,8 @@ export class ParticleWorld {
         if (dx === 0 && (tx < 0 || tx >= this.width)) {
           tx = x - side * throwDistance;
         }
-        const ty = cellY - 3 * (columnDepth - dy) + this.nextBit();
+        // Vary the gaps in the spray without putting two grains in the same slot.
+        ty -= 1 + this.nextInt(4);
         if (this.tryMoveIntoEmpty(this.indexOf(x, y), tx, ty, this.currentTick)) {
           this.debris[this.debrisCount++] = this.indexOf(tx, ty);
         } else {
