@@ -2,7 +2,7 @@
 
 **Earthy** is a browser-based voxel and particle simulation sandbox exploring material science, emergent physics, and crisp arcade feel.
 
-This initial template provides a minimal, modular TypeScript + Vite foundation with an interactive falling-sand / liquid-displacement starter scene (`Sand`, `Water`, `Stone`, `Erase`).
+On launch, a boulder falls onto a square of grass, earth, clay and stone. The impact throws material over the rim of a crater. The scene stays interactive after the debris settles. Reset starts a fresh drop and preserves the current pause state. Clear removes the entire scene so you can paint on an empty canvas.
 
 ## Quick Start
 
@@ -25,7 +25,7 @@ Open the local URL printed by Vite (by default `http://localhost:5173`).
 | `[` / `]`             | Decrease / increase brush size      |
 | `Space`               | Pause or resume simulation          |
 | `.`                   | Step forward one simulation tick    |
-| `R`                   | Reset starter demo scene            |
+| `R`                   | Reset the boulder drop              |
 | `C`                   | Clear the world                     |
 
 ## Scripts

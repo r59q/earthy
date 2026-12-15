@@ -1,5 +1,6 @@
 import { MATERIALS, type MaterialId, type RgbColor } from "../sim/materials.ts";
 import type { ParticleWorld } from "../sim/world.ts";
+import { BoulderSprite } from "./boulderSprite.ts";
 
 export interface WorldRenderer {
   render(world: ParticleWorld): void;
@@ -31,6 +32,7 @@ export class CanvasWorldRenderer implements WorldRenderer {
   private readonly imageData: ImageData;
   private readonly pixels32: Uint32Array;
   private readonly colorLut: Uint32Array;
+  private readonly boulder: BoulderSprite;
 
   constructor(canvas: HTMLCanvasElement, width: number, height: number) {
     canvas.width = width;
@@ -45,7 +47,9 @@ export class CanvasWorldRenderer implements WorldRenderer {
     this.ctx = ctx;
     this.imageData = ctx.createImageData(width, height);
     this.pixels32 = new Uint32Array(this.imageData.data.buffer);
-    this.colorLut = this.buildColorLut();
+    const littleEndian = isLittleEndian();
+    this.colorLut = this.buildColorLut(littleEndian);
+    this.boulder = new BoulderSprite((color) => packRgba(color, littleEndian));
   }
 
   render(world: ParticleWorld): void {
@@ -59,12 +63,15 @@ export class CanvasWorldRenderer implements WorldRenderer {
       pixels32[i] = colorLut[(material << 2) | (shade & 3)] ?? 0;
     }
 
+    const rock = world.boulder;
+    if (rock && rock.state !== "exited") {
+      this.boulder.draw(pixels32, world.width, world.height, rock);
+    }
     this.ctx.putImageData(this.imageData, 0, 0);
   }
 
-  private buildColorLut(): Uint32Array {
+  private buildColorLut(littleEndian: boolean): Uint32Array {
     const lut = new Uint32Array(MAX_MATERIALS * MAX_SHADES);
-    const littleEndian = isLittleEndian();
 
     for (const spec of Object.values(MATERIALS)) {
       const id: MaterialId = spec.id;

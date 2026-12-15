@@ -1,4 +1,4 @@
-import type { BoulderImpact } from "./boulder.ts";
+import { Boulder, type BoulderImpact } from "./boulder.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 
 const WATER_DISPERSION = 4;
@@ -16,9 +16,11 @@ export class ParticleWorld {
   readonly shades: Uint8Array;
 
   private readonly updatedAt: Uint32Array;
+  private readonly initialSeed: number;
   private rngState: number;
   private currentTick = 0;
   private particleCount = 0;
+  private demoBoulder: Boulder | null = null;
 
   // Only ejected solids are mobile. Each cell in the excavation can launch at most once.
   private readonly debris = new Uint32Array(2 * MAX_IMPACT_RADIUS * MAX_IMPACT_DEPTH);
@@ -39,7 +41,8 @@ export class ParticleWorld {
     this.cells = new Uint8Array(size);
     this.shades = new Uint8Array(size);
     this.updatedAt = new Uint32Array(size);
-    this.rngState = seed >>> 0 || 1;
+    this.initialSeed = seed >>> 0 || 1;
+    this.rngState = this.initialSeed;
   }
 
   get tick(): number {
@@ -48,6 +51,10 @@ export class ParticleWorld {
 
   get activeParticles(): number {
     return this.particleCount;
+  }
+
+  get boulder(): Boulder | null {
+    return this.demoBoulder;
   }
 
   get isSettling(): boolean {
@@ -119,6 +126,7 @@ export class ParticleWorld {
   }
 
   clear(): void {
+    this.demoBoulder = null;
     this.resetImpact();
     this.cells.fill(MaterialId.Empty);
     this.shades.fill(0);
@@ -163,6 +171,7 @@ export class ParticleWorld {
     for (let dx = 1 - radius; dx < radius; dx += 1) {
       const x = cellX + dx;
       const columnDepth = Math.ceil(depth * (1 - (dx / radius) ** 2));
+      let ty = cellY;
       for (let dy = columnDepth - 1; dy >= 0; dy -= 1) {
         const y = cellY + dy;
         if (!this.inBounds(x, y) || MATERIALS[this.get(x, y)].phase !== "solid") {
@@ -174,7 +183,8 @@ export class ParticleWorld {
         if (dx === 0 && (tx < 0 || tx >= this.width)) {
           tx = x - side * throwDistance;
         }
-        const ty = cellY - 3 * (columnDepth - dy) + this.nextBit();
+        // Vary the gaps in the spray without putting two grains in the same slot.
+        ty -= 1 + this.nextInt(4);
         if (this.tryMoveIntoEmpty(this.indexOf(x, y), tx, ty, this.currentTick)) {
           this.debris[this.debrisCount++] = this.indexOf(tx, ty);
         } else {
@@ -185,9 +195,10 @@ export class ParticleWorld {
     }
   }
 
-  /** Populate a centered, layered square with room above for a falling object. */
+  /** Replay the same layered target, drop and debris pattern on every reset. */
   seedDemoScene(): void {
     this.clear();
+    this.rngState = this.initialSeed;
 
     const side = Math.max(1, Math.min(this.width, Math.floor(this.height * 0.6)));
     const left = Math.floor((this.width - side) / 2);
@@ -200,10 +211,17 @@ export class ParticleWorld {
         this.set(left + x, top + y, material);
       }
     }
+
+    // Leave room for roughly a second of free fall on the default grid.
+    const radius = Math.max(1, Math.min(10, Math.floor(side / 9)));
+    this.demoBoulder = new Boulder(
+      { x: left + side / 2, y: Math.min(top - radius - 1, radius * 1.4), radius },
+      { gravity: 70, maxSpeed: 100 },
+    );
   }
 
   /** Advance the cellular simulation by one fixed step. */
-  step(): void {
+  step(dtSeconds = 1 / 60): void {
     this.currentTick += 1;
     if (this.isSettling) {
       this.stepDebris();
@@ -229,6 +247,12 @@ export class ParticleWorld {
           this.stepLiquid(x, y, idx, stamp);
         }
       }
+    }
+
+    // Excavate on the contact tick. Debris starts moving on the next tick.
+    const impact = this.demoBoulder?.step(this, dtSeconds);
+    if (impact) {
+      this.applyImpact(impact);
     }
   }
 

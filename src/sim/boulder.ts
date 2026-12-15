@@ -66,8 +66,8 @@ const CONTACT_REFINEMENTS = 4;
  * Collision sweeps the disc in sub-steps no longer than half a cell, so a fast
  * step still registers thin surfaces. Cells outside the grid are treated as
  * open air (unlike `ParticleWorld.get`, which reports Stone), so leaving the
- * world never produces a spurious impact. After the first contact the boulder
- * rests and never retriggers until the next {@link reset}.
+ * world never produces a spurious impact. If its support gives way, the boulder
+ * can fall again without retriggering the strike until the next {@link reset}.
  *
  * DOM-free, allocation-free per step and fully deterministic.
  */
@@ -161,11 +161,20 @@ export class Boulder {
   step(world: ParticleWorld, dtSeconds: number): BoulderImpact | null {
     this.prevPosX = this.posX;
     this.prevPosY = this.posY;
-    if (this.currentState !== "falling" || !(dtSeconds > 0)) {
+    if (this.currentState === "exited" || !(dtSeconds > 0)) {
       return null;
     }
     this.steps += 1;
-
+    if (this.currentState === "landed") {
+      if (this.overlaps(world, this.posX, this.posY + MAX_SUBSTEP_CELLS)) {
+        return null;
+      }
+      // Carry some momentum into newly excavated ground. Later edits release it from rest.
+      if (this.firstImpact?.step === this.steps - 1) {
+        this.velY = this.firstImpact.speed * 0.6;
+      }
+      this.currentState = "falling";
+    }
     // Spawned overlapping terrain: strike in place.
     if (this.overlaps(world, this.posX, this.posY)) {
       return this.land(world, this.posX, this.posY, this.posX, this.posY);
@@ -207,7 +216,7 @@ export class Boulder {
     freeY: number,
     hitX: number,
     hitY: number,
-  ): BoulderImpact {
+  ): BoulderImpact | null {
     // Bisect between the last free and first overlapping positions to sit flush.
     let fx = freeX;
     let fy = freeY;
@@ -225,6 +234,16 @@ export class Boulder {
           fy = my;
         }
       }
+    }
+
+    const speed = Math.hypot(this.velX, this.velY);
+    this.posX = fx;
+    this.posY = fy;
+    this.velX = 0;
+    this.velY = 0;
+    this.currentState = "landed";
+    if (this.firstImpact) {
+      return null;
     }
 
     // Centroid of the struck cells at the first overlapping position.
@@ -268,7 +287,6 @@ export class Boulder {
       }
     }
 
-    const speed = Math.hypot(this.velX, this.velY);
     const impact: BoulderImpact = {
       x: contactX,
       y: contactY,
@@ -282,11 +300,6 @@ export class Boulder {
       step: this.steps,
     };
 
-    this.posX = fx;
-    this.posY = fy;
-    this.velX = 0;
-    this.velY = 0;
-    this.currentState = "landed";
     this.firstImpact = impact;
     return impact;
   }

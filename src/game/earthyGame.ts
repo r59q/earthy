@@ -31,8 +31,7 @@ const DEFAULT_WORLD_HEIGHT = 150;
 const HUD_UPDATE_INTERVAL_MS = 120;
 
 /**
- * Coordinates the simulation world, fixed-timestep loop, renderer, and pointer
- * input for the initial Earthy hello-world sandbox template.
+ * Coordinates the boulder demo, fixed-timestep loop, renderer, and pointer input.
  */
 export class EarthyGame {
   readonly world: ParticleWorld;
@@ -64,7 +63,7 @@ export class EarthyGame {
 
     this.loop = new FixedTimestepLoop(
       {
-        update: () => this.onUpdate(),
+        update: (dtSeconds) => this.onUpdate(dtSeconds),
         render: (_alpha, stats) => this.onRender(stats),
       },
       { stepHz: options.stepHz ?? 60 },
@@ -128,7 +127,7 @@ export class EarthyGame {
     this.emitHudSnapshot(0, true);
   }
 
-  private onUpdate(): void {
+  private onUpdate(dtSeconds: number): void {
     if (this.activePointerId !== null && this.pointerPoint !== null) {
       this.world.paintDisc(
         this.pointerPoint.x,
@@ -137,7 +136,7 @@ export class EarthyGame {
         this.activeDrawMaterial,
       );
     }
-    this.world.step();
+    this.world.step(dtSeconds);
   }
 
   private onRender(stats: LoopStats): void {
