@@ -67,6 +67,20 @@ export class CanvasWorldRenderer implements WorldRenderer {
     if (rock && rock.state !== "exited") {
       this.boulder.draw(pixels32, world.width, world.height, rock);
     }
+
+    const { ejectaCount, ejectaX, ejectaY, ejectaMaterial, ejectaShade } = world;
+    const width = world.width;
+    const height = world.height;
+    for (let i = 0; i < ejectaCount; i += 1) {
+      const ex = Math.floor(ejectaX[i] ?? -1);
+      const ey = Math.floor(ejectaY[i] ?? -1);
+      if (ex >= 0 && ex < width && ey >= 0 && ey < height) {
+        const material = ejectaMaterial[i] ?? 0;
+        const shade = ejectaShade[i] ?? 0;
+        pixels32[ey * width + ex] = colorLut[(material << 2) | (shade & 3)] ?? 0;
+      }
+    }
+
     this.ctx.putImageData(this.imageData, 0, 0);
   }
 
