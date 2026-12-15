@@ -44,7 +44,19 @@ export interface BoulderImpact {
   readonly step: number;
 }
 
-export type BoulderState = "falling" | "landed" | "exited";
+export type BoulderState = "falling" | "crashing" | "landed" | "exited";
+
+/**
+ * Callback invoked per penetration substep when terrain can yield to the boulder.
+ * Return `-1` if an unyielding material blocks the core disc, otherwise the summed
+ * hardness of core cells excavated on this substep (`>= 0`).
+ */
+export type BoulderPenetrationHandler = (
+  x: number,
+  y: number,
+  radius: number,
+  speed: number,
+) => number;
 
 export const DEFAULT_BOULDER_TUNING: BoulderTuning = {
   gravity: 220,
@@ -57,6 +69,12 @@ const MAX_SUBSTEP_CELLS = 0.5;
 const MAX_SUBSTEPS = 256;
 /** Bisection passes used to settle the boulder flush against the surface. */
 const CONTACT_REFINEMENTS = 4;
+/** Speed below which a crashing boulder comes to rest in excavated ground. */
+const MIN_CRASH_SPEED = 14;
+/** Momentum loss coefficient per unit excavated hardness normalized by boulder area (r²). */
+const PENETRATION_DRAG = 26;
+/** Static bearing resistance countering gravity during active terrain penetration. */
+const BEARING_RESISTANCE = 225;
 
 /**
  * A single coherent, round boulder that falls under gravity through a
@@ -154,23 +172,49 @@ export class Boulder {
     this.clampSpeed();
   }
 
+  /** True when grid cell `(x, y)` lies inside the boulder disc (expanded by `pad`). */
+  containsCell(x: number, y: number, pad = 0): boolean {
+    const ox = x + 0.5 - this.posX;
+    const oy = y + 0.5 - this.posY;
+    const r = this.size + pad;
+    return ox * ox + oy * oy <= r * r;
+  }
+
   /**
    * Advance one fixed step. Returns the impact only on the step where first
    * contact happens; every other step returns `null`.
+   *
+   * When `onPenetrate` is provided, the boulder plows progressively into yieldable
+   * terrain on impact, decelerating according to excavated material hardness until
+   * it embeds or hits unyielding bedrock.
    */
-  step(world: ParticleWorld, dtSeconds: number): BoulderImpact | null {
+  step(
+    world: ParticleWorld,
+    dtSeconds: number,
+    onPenetrate?: BoulderPenetrationHandler,
+  ): BoulderImpact | null {
     this.prevPosX = this.posX;
     this.prevPosY = this.posY;
     if (this.currentState === "exited" || !(dtSeconds > 0)) {
       return null;
     }
     this.steps += 1;
+
+    if (this.currentState === "crashing") {
+      if (onPenetrate) {
+        this.stepCrashing(world, dtSeconds, onPenetrate);
+      } else {
+        this.currentState = "falling";
+      }
+      return null;
+    }
+
     if (this.currentState === "landed") {
       if (this.overlaps(world, this.posX, this.posY + MAX_SUBSTEP_CELLS)) {
         return null;
       }
       // Carry some momentum into newly excavated ground. Later edits release it from rest.
-      if (this.firstImpact?.step === this.steps - 1) {
+      if (!onPenetrate && this.firstImpact?.step === this.steps - 1) {
         this.velY = this.firstImpact.speed * 0.6;
       }
       this.currentState = "falling";
@@ -196,7 +240,17 @@ export class Boulder {
       const nextX = this.posX + stepX * i;
       const nextY = this.posY + stepY * i;
       if (this.overlaps(world, nextX, nextY)) {
-        return this.land(world, freeX, freeY, nextX, nextY);
+        const impactVx = this.velX;
+        const impactVy = this.velY;
+        const impact = this.land(world, freeX, freeY, nextX, nextY);
+        if (impact && onPenetrate && impact.speed > MIN_CRASH_SPEED) {
+          this.velX = impactVx;
+          this.velY = impactVy;
+          this.currentState = "crashing";
+          const remainingDt = dtSeconds * ((substeps - i + 1) / substeps);
+          this.stepCrashing(world, remainingDt, onPenetrate, false);
+        }
+        return impact;
       }
       freeX = nextX;
       freeY = nextY;
@@ -208,6 +262,71 @@ export class Boulder {
       this.currentState = "exited";
     }
     return null;
+  }
+
+  private stepCrashing(
+    world: ParticleWorld,
+    dtSeconds: number,
+    onPenetrate: BoulderPenetrationHandler,
+    applyGravity = true,
+  ): void {
+    if (applyGravity) {
+      this.velY += this.tuning.gravity * dtSeconds;
+      this.clampSpeed();
+    }
+
+    const startSpeed = Math.hypot(this.velX, this.velY);
+    const distance = startSpeed * dtSeconds;
+    const substeps = Math.min(MAX_SUBSTEPS, Math.max(1, Math.ceil(distance / MAX_SUBSTEP_CELLS)));
+    const subDt = dtSeconds / substeps;
+    const r = this.size;
+    const invArea = 1 / (r * r);
+
+    for (let i = 0; i < substeps; i += 1) {
+      const speed = Math.hypot(this.velX, this.velY);
+      if (speed <= MIN_CRASH_SPEED) {
+        this.finishCrash(world);
+        return;
+      }
+
+      const nextX = this.posX + this.velX * subDt;
+      const nextY = this.posY + this.velY * subDt;
+      const excavatedHardness = onPenetrate(nextX, nextY, r, speed);
+      if (excavatedHardness < 0) {
+        this.land(world, this.posX, this.posY, nextX, nextY);
+        return;
+      }
+
+      this.posX = nextX;
+      this.posY = nextY;
+
+      if (excavatedHardness > 0) {
+        const dynamicLoss = excavatedHardness * invArea * PENETRATION_DRAG;
+        const bearingLoss = BEARING_RESISTANCE * Math.min(1.5, excavatedHardness / r) * subDt;
+        const nextSpeed = Math.max(0, speed - dynamicLoss - bearingLoss);
+        if (nextSpeed <= MIN_CRASH_SPEED) {
+          this.finishCrash(world);
+          return;
+        }
+        const scale = nextSpeed / speed;
+        this.velX *= scale;
+        this.velY *= scale;
+      }
+    }
+
+    if (this.hasExited(world)) {
+      this.currentState = "exited";
+    }
+  }
+
+  private finishCrash(world: ParticleWorld): void {
+    this.velX = 0;
+    this.velY = 0;
+    if (this.overlaps(world, this.posX, this.posY + MAX_SUBSTEP_CELLS)) {
+      this.currentState = "landed";
+    } else {
+      this.currentState = "falling";
+    }
   }
 
   private land(

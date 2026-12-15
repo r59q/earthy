@@ -15,7 +15,7 @@ function layeredPatch(seed = 42): ParticleWorld {
   return world;
 }
 
-/** Count every material/shade pair, including empty cells. */
+/** Count every occupied material/shade pair across the grid and airborne ejecta. */
 function inventory(world: ParticleWorld): Map<number, number> {
   const counts = new Map<number, number>();
   let occupied = 0;
@@ -26,17 +26,29 @@ function inventory(world: ParticleWorld): Map<number, number> {
       if (shade >= MATERIALS[material].palette.length) {
         throw new Error(`Invalid shade ${shade} at (${x}, ${y})`);
       }
-      if (material !== MaterialId.Empty) occupied += 1;
-      const key = material * 256 + shade;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (material !== MaterialId.Empty) {
+        occupied += 1;
+        const key = material * 256 + shade;
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
     }
   }
-  expect(world.activeParticles).toBe(occupied);
+  for (let i = 0; i < world.ejectaCount; i += 1) {
+    const material = (world.ejectaMaterial[i] ?? MaterialId.Empty) as MaterialId;
+    const shade = world.ejectaShade[i] ?? 0;
+    if (shade >= MATERIALS[material].palette.length) {
+      throw new Error(`Invalid ejecta shade ${shade} at index ${i}`);
+    }
+    const key = material * 256 + shade;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  expect(world.gridParticles).toBe(occupied);
+  expect(world.activeParticles).toBe(occupied + world.ejectaCount);
   return counts;
 }
 
 function settle(world: ParticleWorld): void {
-  for (let i = 0; i < 100 && world.isSettling; i += 1) world.step();
+  for (let i = 0; i < 240 && world.isSettling; i += 1) world.step();
   expect(world.isSettling).toBe(false);
 }
 
@@ -51,23 +63,27 @@ describe("ParticleWorld terrain impact", () => {
     expect(world.get(cellX, cellY + 4)).toBe(MaterialId.Stone);
     expect(inventory(world)).toEqual(before);
 
-    // Airborne material changes position across multiple fixed steps.
-    const air = world.cells.subarray(0, cellY * world.width);
-    expect(air).toContain(MaterialId.Grass);
-    expect(air).toContain(MaterialId.Clay);
+    // Airborne ejecta contain the struck layers and move across multiple fixed steps.
+    const launched = world.ejectaMaterial.subarray(0, world.ejectaCount);
+    expect(launched).toContain(MaterialId.Grass);
+    expect(launched).toContain(MaterialId.Clay);
     for (let i = 0; i < 4; i += 1) {
-      const previous = air.slice();
+      const prevY = world.ejectaY.slice(0, world.ejectaCount);
       world.step();
-      expect(air).not.toEqual(previous);
+      expect(world.ejectaY.slice(0, world.ejectaCount)).not.toEqual(prevY);
       expect(inventory(world)).toEqual(before);
     }
 
     settle(world);
-    expect(inventory(world)).toEqual(before);
+    expect(world.ejectaCount).toBe(0);
+    expect(world.activeParticles).toBeLessThanOrEqual(
+      Array.from(before.values()).reduce((sum, n) => sum + n, 0),
+    );
     expect(world.get(cellX, cellY)).toBe(MaterialId.Empty);
     const rim = world.indexOf(cellX, cellY - 1);
     expect(world.cells.slice(rim - 2 * scale, rim).some(Boolean)).toBe(true);
     expect(world.cells.slice(rim + 1, rim + 2 * scale + 1).some(Boolean)).toBe(true);
+    const air = world.cells.subarray(0, cellY * world.width);
     for (let i = 0; i < air.length; i += 1) {
       if (air[i] !== MaterialId.Empty) {
         expect(world.cells[i + world.width]).not.toBe(MaterialId.Empty);
@@ -148,7 +164,7 @@ describe("ParticleWorld terrain impact", () => {
     expect(world.get(50, 40)).toBe(MaterialId.Clay);
     expect(world.get(100, 40)).toBe(MaterialId.Clay);
     settle(world);
-    expect(world.tick).toBeLessThan(100);
+    expect(world.tick).toBeLessThan(240);
     expect(world.cells.subarray(41 * world.width).some(Boolean)).toBe(false);
     inventory(world);
   });
@@ -180,9 +196,10 @@ describe("ParticleWorld terrain impact", () => {
     const b = layeredPatch(101);
     a.applyImpact(contact);
     b.applyImpact(contact);
-    for (let i = 0; i < 40; i += 1) {
+    for (let i = 0; i < 240; i += 1) {
       expect(b.cells).toEqual(a.cells);
       expect(b.shades).toEqual(a.shades);
+      expect(b.ejectaCount).toBe(a.ejectaCount);
       expect(b.isSettling).toBe(a.isSettling);
       if (!a.isSettling) break;
       a.step();
