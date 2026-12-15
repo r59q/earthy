@@ -22,6 +22,8 @@ export interface MaterialSpec {
   readonly phase: MaterialPhase;
   /** Relative density used for buoyancy/displacement between mobile phases. */
   readonly density: number;
+  /** Resistance to boulder penetration and impact excavation (0 = open, 1 = unyielding). */
+  readonly hardness: number;
   /** Representative hex color for UI swatches. */
   readonly swatch: string;
   /** Subtle per-grain shade variants rendered on the simulation grid. */
@@ -36,6 +38,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "4",
     phase: "empty",
     density: 0,
+    hardness: 0,
     swatch: "#15191e",
     palette: [[17, 20, 24]],
   },
@@ -46,6 +49,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "1",
     phase: "powder",
     density: 1.6,
+    hardness: 0.15,
     swatch: "#dfb469",
     palette: [
       [226, 184, 113],
@@ -61,6 +65,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "2",
     phase: "liquid",
     density: 1.0,
+    hardness: 0.02,
     swatch: "#3ea9c9",
     palette: [
       [62, 169, 201],
@@ -75,6 +80,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "3",
     phase: "solid",
     density: 2.7,
+    hardness: 0.98,
     swatch: "#707a85",
     palette: [
       [109, 118, 128],
@@ -90,6 +96,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "",
     phase: "solid",
     density: 2.0,
+    hardness: 0.78,
     swatch: "#a65f4c",
     palette: [
       [166, 95, 76],
@@ -105,6 +112,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "",
     phase: "solid",
     density: 1.8,
+    hardness: 0.42,
     swatch: "#765333",
     palette: [
       [118, 83, 51],
@@ -120,6 +128,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "",
     phase: "solid",
     density: 1.5,
+    hardness: 0.22,
     swatch: "#648d46",
     palette: [
       [100, 141, 70],
