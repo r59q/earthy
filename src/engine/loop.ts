@@ -101,10 +101,10 @@ export class FixedTimestepLoop {
     return this.paused;
   }
 
-  /** Advance exactly one fixed simulation tick and render immediately. */
+  /** Advance exactly one fixed simulation tick and render the new authoritative state immediately. */
   stepOnce(): void {
     this.callbacks.update(this.stepSeconds);
-    this.callbacks.render(0, {
+    this.callbacks.render(1, {
       fps: this.smoothedFps,
       stepsLastFrame: 1,
       paused: this.paused,
@@ -142,7 +142,7 @@ export class FixedTimestepLoop {
     }
 
     this.lastTimestampMs = timestampMs;
-    const alpha = this.paused ? 0 : this.accumulatorMs / this.stepMs;
+    const alpha = this.paused ? 1 : this.accumulatorMs / this.stepMs;
 
     this.callbacks.render(alpha, {
       fps: this.smoothedFps,
