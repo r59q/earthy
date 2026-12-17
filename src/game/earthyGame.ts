@@ -9,6 +9,13 @@ import {
 import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
 import { MATERIALS, MaterialId } from "../sim/materials.ts";
 import {
+  DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+  DEFAULT_DRIVING_COURSE_DEPTH,
+  DEFAULT_DRIVING_COURSE_HEIGHT,
+  DEFAULT_DRIVING_COURSE_WIDTH,
+} from "../sim/voxelCourse.ts";
+import {
+  DEFAULT_CHUNK_SIZE,
   DEFAULT_VOXEL_WORLD_DEPTH,
   DEFAULT_VOXEL_WORLD_HEIGHT,
   DEFAULT_VOXEL_WORLD_WIDTH,
@@ -41,11 +48,20 @@ export type VoxelWorldRendererFactory = (
   options: VoxelRendererOptions,
 ) => VoxelWorldRenderer;
 
+export interface WorldSizeConfig {
+  readonly width: number;
+  readonly height: number;
+  readonly depth: number;
+  readonly chunkSize?: number;
+}
+
 export interface EarthyGameOptions {
   canvas: HTMLCanvasElement;
   width?: number;
   height?: number;
   depth?: number;
+  /** Optional dimensions for the Drive buggy scene (defaults to the expanded course unless sandbox dimensions are customized). */
+  driveWorld?: WorldSizeConfig;
   seed?: number;
   stepHz?: number;
   /** Optional injected 3D renderer (decouples headless tests from WebGL). */
@@ -81,8 +97,16 @@ function currentDevicePixelRatio(): number {
  * decoupled 3D renderer, smooth spherical orbit camera, and 3D raycast brush input.
  */
 export class EarthyGame {
-  readonly world: VoxelWorld;
   readonly camera: OrbitCameraController;
+
+  private readonly sandboxWorld: VoxelWorld;
+  private readonly driveWorldConfig: {
+    readonly width: number;
+    readonly height: number;
+    readonly depth: number;
+    readonly chunkSize: number;
+  };
+  private activeWorld: VoxelWorld;
 
   private readonly canvas: HTMLCanvasElement;
   private readonly renderer: VoxelWorldRenderer;
@@ -126,16 +150,40 @@ export class EarthyGame {
   private disposed = false;
 
   constructor(options: EarthyGameOptions) {
+    const hasCustomSandboxSize =
+      options.width !== undefined || options.height !== undefined || options.depth !== undefined;
     const width = options.width ?? DEFAULT_VOXEL_WORLD_WIDTH;
     const height = options.height ?? DEFAULT_VOXEL_WORLD_HEIGHT;
     const depth = options.depth ?? DEFAULT_VOXEL_WORLD_DEPTH;
     this.stepHz = options.stepHz ?? 60;
 
     this.canvas = options.canvas;
-    this.world =
+    this.sandboxWorld =
       options.seed !== undefined
         ? new VoxelWorld(width, height, depth, options.seed)
         : new VoxelWorld(width, height, depth);
+    this.activeWorld = this.sandboxWorld;
+
+    this.driveWorldConfig = options.driveWorld
+      ? {
+          width: options.driveWorld.width,
+          height: options.driveWorld.height,
+          depth: options.driveWorld.depth,
+          chunkSize: options.driveWorld.chunkSize ?? DEFAULT_CHUNK_SIZE,
+        }
+      : hasCustomSandboxSize
+        ? {
+            width,
+            height,
+            depth,
+            chunkSize: this.sandboxWorld.chunkSize,
+          }
+        : {
+            width: DEFAULT_DRIVING_COURSE_WIDTH,
+            height: DEFAULT_DRIVING_COURSE_HEIGHT,
+            depth: DEFAULT_DRIVING_COURSE_DEPTH,
+            chunkSize: DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+          };
 
     if (options.onHudUpdate) {
       this.onHudUpdate = options.onHudUpdate;
@@ -185,6 +233,10 @@ export class EarthyGame {
     this.bindResizeObserver();
   }
 
+  get world(): VoxelWorld {
+    return this.activeWorld;
+  }
+
   start(): void {
     if (this.disposed) {
       return;
@@ -206,6 +258,7 @@ export class EarthyGame {
     this.unbindInputEvents();
     this.unbindResizeObserver();
     this.endSession();
+    this.activeWorld = this.sandboxWorld;
     this.renderer.dispose();
   }
 
@@ -288,26 +341,67 @@ export class EarthyGame {
     this.camera.followVehicle(buggy.chassis, true);
   }
 
+  private ensureSceneWorld(scene: "drive" | "demo" | "empty"): boolean {
+    if (scene === "drive") {
+      const cfg = this.driveWorldConfig;
+      if (
+        this.activeWorld.width === cfg.width &&
+        this.activeWorld.height === cfg.height &&
+        this.activeWorld.depth === cfg.depth &&
+        this.activeWorld.chunkSize === cfg.chunkSize
+      ) {
+        return false;
+      }
+      this.activeWorld = new VoxelWorld(
+        cfg.width,
+        cfg.height,
+        cfg.depth,
+        this.sandboxWorld.initialSeed,
+        cfg.chunkSize,
+      );
+      return true;
+    }
+
+    if (this.activeWorld === this.sandboxWorld) {
+      return false;
+    }
+    this.activeWorld = this.sandboxWorld;
+    return true;
+  }
+
   private loadScene(scene: "drive" | "demo" | "empty"): void {
     if (this.disposed) {
       return;
     }
     if (scene === "drive") {
-      this.spawnBuggy(this.world.seedDrivingCourse().start);
-    } else {
-      if (this.drive) {
-        this.endSession();
-        this.camera.configureForWorld(this.world, true);
+      this.endSession();
+      const switchedWorld = this.ensureSceneWorld("drive");
+      const layout = this.activeWorld.seedDrivingCourse();
+      if (switchedWorld) {
+        this.renderer.frameWorld(this.activeWorld);
       }
+      this.spawnBuggy(layout.start);
+    } else {
+      const wasDriving = this.drive !== null;
+      if (wasDriving) {
+        this.endSession();
+      }
+      const switchedWorld = this.ensureSceneWorld(scene);
       if (scene === "demo") {
-        this.world.seedDemoScene();
+        this.activeWorld.seedDemoScene();
       } else {
-        this.world.clear();
+        this.activeWorld.clear();
+      }
+      if (switchedWorld) {
+        this.renderer.frameWorld(this.activeWorld);
+      }
+      if (wasDriving || switchedWorld) {
+        this.camera.configureForWorld(this.activeWorld, true);
       }
       this.refreshHoverBrushPreview(false);
     }
     this.camera.applyTo(this.renderer);
-    this.renderer.render(this.world, 1);
+    this.renderer.render(this.activeWorld, 1);
     this.emitHudSnapshot(0, true);
   }
 

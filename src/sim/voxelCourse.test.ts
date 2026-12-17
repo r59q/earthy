@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { MaterialId } from "./materials.ts";
 import {
+  BUGGY_PLANNING_ENVELOPE,
   computeDrivingCourseLayout,
+  DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+  DEFAULT_DRIVING_COURSE_DEPTH,
+  DEFAULT_DRIVING_COURSE_HEIGHT,
+  DEFAULT_DRIVING_COURSE_WIDTH,
   type DrivingCourseLayout,
   type DrivingCourseMaterial,
 } from "./voxelCourse.ts";
@@ -11,6 +16,25 @@ import {
   DEFAULT_VOXEL_WORLD_WIDTH,
   VoxelWorld,
 } from "./voxelWorld.ts";
+
+function footprintCorners(
+  cx: number,
+  cz: number,
+  heading: number,
+  length = BUGGY_PLANNING_ENVELOPE.length,
+  width = BUGGY_PLANNING_ENVELOPE.width,
+): Array<{ readonly x: number; readonly z: number }> {
+  const halfLen = length * 0.5;
+  const halfWid = width * 0.5;
+  const cos = Math.cos(heading);
+  const sin = Math.sin(heading);
+  return [
+    { x: cx + halfLen * cos - halfWid * sin, z: cz + halfLen * sin + halfWid * cos },
+    { x: cx + halfLen * cos + halfWid * sin, z: cz + halfLen * sin - halfWid * cos },
+    { x: cx - halfLen * cos - halfWid * sin, z: cz - halfLen * sin + halfWid * cos },
+    { x: cx - halfLen * cos + halfWid * sin, z: cz - halfLen * sin - halfWid * cos },
+  ];
+}
 
 interface RouteSample {
   readonly x: number;
@@ -104,6 +128,144 @@ function assertRouteAndBoundariesUsable(world: VoxelWorld, layout: DrivingCourse
 }
 
 describe("VoxelWorld driving course seeder", () => {
+  it("expands the default driving course beyond 80x80 so the 70x42 buggy footprint starts on Grass, fits every section, and has room to turn", () => {
+    expect(DEFAULT_DRIVING_COURSE_WIDTH).toBeGreaterThan(DEFAULT_VOXEL_WORLD_WIDTH);
+    expect(DEFAULT_DRIVING_COURSE_DEPTH).toBeGreaterThan(DEFAULT_VOXEL_WORLD_DEPTH);
+    expect(DEFAULT_DRIVING_COURSE_HEIGHT).toBeLessThanOrEqual(DEFAULT_VOXEL_WORLD_HEIGHT);
+
+    const world = new VoxelWorld(
+      DEFAULT_DRIVING_COURSE_WIDTH,
+      DEFAULT_DRIVING_COURSE_HEIGHT,
+      DEFAULT_DRIVING_COURSE_DEPTH,
+      0x517cc1b7,
+      DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+    );
+    const layout = world.seedDrivingCourse();
+    const { start, corridor, sections } = layout;
+
+    // Expanded corridor offers much wider steering clearance than the 80x80 baseline (40 voxels).
+    const baselineLayout = computeDrivingCourseLayout(
+      DEFAULT_VOXEL_WORLD_WIDTH,
+      DEFAULT_VOXEL_WORLD_HEIGHT,
+      DEFAULT_VOXEL_WORLD_DEPTH,
+      0x517cc1b7,
+    );
+    expect(corridor.maxZ - corridor.minZ).toBeGreaterThan(
+      baselineLayout.corridor.maxZ - baselineLayout.corridor.minZ,
+    );
+    expect(sections.map((s) => s.material)).toEqual([
+      MaterialId.Grass,
+      MaterialId.Sand,
+      MaterialId.Stone,
+    ]);
+
+    // Start pose places the entire 70x42 planning footprint fully inside Section 0 (Grass) and the level corridor.
+    const startCorners = footprintCorners(start.x, start.z, start.heading);
+    for (const corner of startCorners) {
+      expect(corner.x).toBeGreaterThanOrEqual(sections[0].minX);
+      expect(corner.x).toBeLessThan(sections[0].maxX);
+      expect(corner.z).toBeGreaterThanOrEqual(corridor.minZ);
+      expect(corner.z).toBeLessThan(corridor.maxZ);
+    }
+    const startMinX = Math.floor(Math.min(...startCorners.map((c) => c.x)));
+    const startMaxX = Math.floor(Math.max(...startCorners.map((c) => c.x)));
+    const startMinZ = Math.floor(Math.min(...startCorners.map((c) => c.z)));
+    const startMaxZ = Math.floor(Math.max(...startCorners.map((c) => c.z)));
+    for (let z = startMinZ; z <= startMaxZ; z += 1) {
+      for (let x = startMinX; x <= startMaxX; x += 1) {
+        const sample = sampleExposedColumn(world, x, z);
+        expect(sample.surfaceY).toBe(corridor.surfaceY);
+        expect(sample.material).toBe(MaterialId.Grass);
+        expect(sample.above).toBe(MaterialId.Empty);
+      }
+    }
+
+    // The full 70x42 footprint fits inside each of the three sections with unobstructed terrain underneath.
+    for (const section of sections) {
+      const lengthX = section.maxX - section.minX;
+      const widthZ = section.maxZ - section.minZ;
+      expect(lengthX).toBeGreaterThan(BUGGY_PLANNING_ENVELOPE.length);
+      expect(widthZ).toBeGreaterThan(BUGGY_PLANNING_ENVELOPE.width);
+
+      const centerX = (section.minX + section.maxX) * 0.5;
+      const corners = footprintCorners(centerX, corridor.centerZ, 0);
+      for (const corner of corners) {
+        expect(corner.x).toBeGreaterThanOrEqual(section.minX);
+        expect(corner.x).toBeLessThan(section.maxX);
+        expect(corner.z).toBeGreaterThanOrEqual(section.minZ);
+        expect(corner.z).toBeLessThan(section.maxZ);
+        const sample = sampleExposedColumn(world, Math.floor(corner.x), Math.floor(corner.z));
+        expect(sample.surfaceY).toBe(section.surfaceY);
+        expect(sample.material).toBe(section.material);
+        expect(sample.above).toBe(MaterialId.Empty);
+      }
+    }
+
+    // Turning away from the straight line (kinematic full-lock arc at 30 deg steer, R = wheelbase / tan(30 deg))
+    // keeps the full 70x42 footprint inside the level corridor through a 45 deg turn and inside the map through 60 deg.
+    const turnRadius = BUGGY_PLANNING_ENVELOPE.wheelbase / Math.tan(Math.PI / 6);
+    for (const sign of [-1, 1]) {
+      for (const angleDeg of [30, 45]) {
+        const angle = (angleDeg * Math.PI) / 180;
+        const turnCenterX = start.x + turnRadius * Math.sin(angle);
+        const turnCenterZ = start.z + sign * turnRadius * (1 - Math.cos(angle));
+        for (const corner of footprintCorners(turnCenterX, turnCenterZ, sign * angle)) {
+          expect(corner.x).toBeGreaterThanOrEqual(0);
+          expect(corner.x).toBeLessThan(world.width);
+          expect(corner.z).toBeGreaterThanOrEqual(corridor.minZ);
+          expect(corner.z).toBeLessThan(corridor.maxZ);
+        }
+      }
+
+      const angle60 = Math.PI / 3;
+      const turn60X = start.x + turnRadius * Math.sin(angle60);
+      const turn60Z = start.z + sign * turnRadius * (1 - Math.cos(angle60));
+      for (const corner of footprintCorners(turn60X, turn60Z, sign * angle60)) {
+        expect(corner.x).toBeGreaterThanOrEqual(0);
+        expect(corner.x).toBeLessThan(world.width);
+        expect(corner.z).toBeGreaterThanOrEqual(0);
+        expect(corner.z).toBeLessThan(world.depth);
+      }
+    }
+
+    // Even rotated 90 degrees perpendicular to the straight line at corridor center, the footprint stays well inside the corridor.
+    for (const corner of footprintCorners(start.x + 80, corridor.centerZ, Math.PI * 0.5)) {
+      expect(corner.z).toBeGreaterThanOrEqual(corridor.minZ);
+      expect(corner.z).toBeLessThan(corridor.maxZ);
+    }
+
+    // Settle mobile sand and confirm the straight route crosses Grass -> Sand -> Stone with intact boundaries.
+    expect(world.activeChunkCount).toBeGreaterThan(0);
+    for (let i = 0; i < 60 && world.activeChunkCount > 0; i += 1) {
+      world.step();
+    }
+    expect(world.activeChunkCount).toBe(0);
+    expect(world.isSettling).toBe(false);
+    assertRouteAndBoundariesUsable(world, layout);
+
+    // Grass section has Earth/Clay/Stone strata beneath Grass; Sand has a multi-voxel Sand bed over solid strata.
+    const grassMidX = Math.floor((sections[0].minX + sections[0].maxX) * 0.5);
+    const midZ = Math.floor(corridor.centerZ);
+    const grassColumn = Array.from({ length: corridor.surfaceY + 1 }, (_, y) =>
+      world.get(grassMidX, y, midZ),
+    );
+    expect(grassColumn.at(-1)).toBe(MaterialId.Grass);
+    expect(grassColumn).toContain(MaterialId.Earth);
+    expect(grassColumn[0]).toBe(MaterialId.Stone);
+
+    const sandMidX = Math.floor((sections[1].minX + sections[1].maxX) * 0.5);
+    let sandDepth = 0;
+    for (let y = corridor.surfaceY; y >= 0; y -= 1) {
+      if (world.get(sandMidX, y, midZ) === MaterialId.Sand) {
+        sandDepth += 1;
+      } else {
+        break;
+      }
+    }
+    expect(sandDepth).toBeGreaterThanOrEqual(3);
+    expect(world.get(sandMidX, 0, midZ)).toBe(MaterialId.Stone);
+  });
+
   it("seeds a connected 80x64x80 course with broad Sand, Grass, and Stone interiors and an unobstructed start", () => {
     const world = new VoxelWorld(
       DEFAULT_VOXEL_WORLD_WIDTH,

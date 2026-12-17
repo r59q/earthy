@@ -168,6 +168,26 @@ describe("ThreeVoxelWorldRenderer — fallback, camera hooks, ray unprojection, 
     expect(framed.position.x).toBeGreaterThan(framed.target.x);
     expect(framed.position.z).toBeGreaterThan(framed.target.z);
 
+    // Framing an expanded 480x32x192 course updates framing cleanly and keeps ray unprojection accurate
+    // even at close chase-camera distance (near plane stays clamped <= 1.0).
+    renderer.frameWorld({ width: 480, height: 32, depth: 192 });
+    const expanded = renderer.getCameraPose();
+    expect(expanded.target.x).toBeCloseTo(240, 4);
+    expect(expanded.target.z).toBeCloseTo(96, 4);
+    renderer.setCameraOrbit(-0.8, 0.28, 9, { x: 56.5, y: 15.1, z: 96 });
+    const chaseRay = renderer.screenToRay(0, 0);
+    expect(
+      Math.hypot(chaseRay.direction.x, chaseRay.direction.y, chaseRay.direction.z),
+    ).toBeCloseTo(1, 5);
+
+    // Switching back to 80x64x80 restores sandbox framing cleanly.
+    renderer.frameWorld({ width: 80, height: 64, depth: 80 });
+    const restored = renderer.getCameraPose();
+    expect(restored.target).toEqual(framed.target);
+    expect(restored.position.x).toBeCloseTo(framed.position.x, 4);
+    expect(restored.position.y).toBeCloseTo(framed.position.y, 4);
+    expect(restored.position.z).toBeCloseTo(framed.position.z, 4);
+
     renderer.dispose();
   });
 
