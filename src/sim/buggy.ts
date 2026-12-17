@@ -1,0 +1,198 @@
+import { MaterialId } from "./materials.ts";
+import type { CoursePose } from "./voxelCourse.ts";
+import type { VoxelWorld } from "./voxelWorld.ts";
+
+type Terrain = Pick<VoxelWorld, "getSurfaceY" | "get">;
+
+/** As for CoursePose, y is the initial ground plane under the chassis center. */
+export type BuggyStart = Pick<CoursePose, "x" | "y" | "z" | "heading">;
+
+export interface DrivingCommand {
+  /** Signed drive demand in [-1, 1], negative for reverse. */
+  readonly throttle: number;
+  /** Steering demand in [-1, 1], positive to the driver's right. */
+  readonly steer: number;
+  /** Brake demand in [0, 1], opposing either direction of travel. */
+  readonly brake: number;
+}
+
+const WHEELBASE = 3;
+const TRACK = 2;
+const RIDE_HEIGHT = 1.1;
+const SUSPENSION_TRAVEL = 1;
+const MAX_STEER = Math.PI / 6;
+const DRIVE_ACCELERATION = 12;
+const BRAKE_DECELERATION = 24;
+const ROLLING_RESISTANCE = 0.8;
+const DRAG = 0.65;
+const GRAVITY = 110;
+
+// Relative contribution of each tire to available drive and braking force.
+const GRIP: Readonly<Record<MaterialId, number>> = {
+  [MaterialId.Empty]: 0,
+  [MaterialId.Water]: 0,
+  [MaterialId.Sand]: 0.5,
+  [MaterialId.Earth]: 0.7,
+  [MaterialId.Grass]: 0.75,
+  [MaterialId.Clay]: 0.85,
+  [MaterialId.Stone]: 1,
+};
+
+/** World-space hub center and tire state. Angles are in radians. */
+export class BuggyWheel {
+  x = 0;
+  y = 0;
+  z = 0;
+  readonly radius = 0.6;
+  /** Relative to chassis heading, positive toward the right. */
+  steering = 0;
+  /** Accumulated spin, positive forward (about the steered wheel's local -Z). */
+  roll = 0;
+  /** Supporting material, or Empty when the tire is off the ground. */
+  material: MaterialId = MaterialId.Empty;
+
+  readonly forward: number;
+  readonly right: number;
+
+  constructor(forward: number, right: number) {
+    this.forward = forward;
+    this.right = right;
+  }
+
+  get grounded(): boolean {
+    return this.material !== MaterialId.Empty;
+  }
+}
+
+/**
+ * Kinematic buggy in right-handed Y-up voxel units, seconds and radians.
+ * The chassis origin is midway between axles, RIDE_HEIGHT above average support.
+ * Apply heading about -Y (0 faces +X, pi/2 faces +Z), then pitch about local
+ * +Z (nose up), then bank about local -X (right side up). Wheel positions are
+ * independent world coordinates, with vertical suspension and upright tires.
+ * Read the same live objects after each step. No terrain is modified.
+ */
+export class Buggy {
+  readonly chassis;
+  /** Front left, front right, rear left, rear right. */
+  readonly wheels = [
+    new BuggyWheel(WHEELBASE / 2, -TRACK / 2),
+    new BuggyWheel(WHEELBASE / 2, TRACK / 2),
+    new BuggyWheel(-WHEELBASE / 2, -TRACK / 2),
+    new BuggyWheel(-WHEELBASE / 2, TRACK / 2),
+  ] as const;
+
+  /** Signed longitudinal speed at the rear axle, in voxels per second. */
+  speed = 0;
+  private verticalSpeed = 0;
+  private readonly terrain: Terrain;
+
+  constructor(terrain: Terrain, start: BuggyStart) {
+    this.terrain = terrain;
+    this.chassis = {
+      x: start.x,
+      y: start.y + RIDE_HEIGHT,
+      z: start.z,
+      heading: start.heading,
+      pitch: 0,
+      bank: 0,
+    };
+    this.updateContacts();
+  }
+
+  /** Advance once per fixed update, using the same step duration as VoxelWorld. */
+  step(command: DrivingCommand, dtSeconds = 1 / 60): void {
+    // Edits and cellular motion can change the ground even while parked.
+    this.updateContacts();
+    const [fl, fr, rl, rr] = this.wheels;
+    const grip =
+      (GRIP[fl.material] + GRIP[fr.material] + GRIP[rl.material] + GRIP[rr.material]) / 4;
+    const throttle = Math.max(-1, Math.min(1, command.throttle));
+    const brake = Math.max(0, Math.min(1, command.brake));
+    const steering = MAX_STEER * Math.max(-1, Math.min(1, command.steer));
+    fl.steering = steering;
+    fr.steering = steering;
+
+    const drivenSpeed = this.speed + throttle * grip * DRIVE_ACCELERATION * dtSeconds;
+    const resistance = grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION);
+    const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dtSeconds);
+    this.speed =
+      magnitude === 0 ? 0 : (Math.sign(drivenSpeed) * magnitude) / (1 + DRAG * dtSeconds);
+
+    // Bicycle model. Move the rear axle along its tangent at the midpoint
+    // of the turn, then recover the chassis center from the new heading.
+    const distance = this.speed * dtSeconds;
+    const frontSupport = (Number(fl.grounded) + Number(fr.grounded)) / 2;
+    const turn = (distance * Math.tan(steering) * frontSupport) / WHEELBASE;
+    const body = this.chassis;
+    const mid = body.heading + turn / 2;
+    const lateral = WHEELBASE * Math.sin(turn / 2);
+    body.x += distance * Math.cos(mid) - lateral * Math.sin(mid);
+    body.z += distance * Math.sin(mid) + lateral * Math.cos(mid);
+    body.heading += turn;
+
+    // Project each hub's travel onto its own rolling direction. Outside
+    // wheels cover more distance and reversing unwinds the roll.
+    for (const wheel of this.wheels) {
+      if (wheel.grounded) {
+        const along = distance - wheel.right * turn;
+        const across = (wheel.forward + WHEELBASE / 2) * turn;
+        wheel.roll +=
+          (along * Math.cos(wheel.steering) + across * Math.sin(wheel.steering)) / wheel.radius;
+      }
+    }
+
+    this.verticalSpeed -= GRAVITY * dtSeconds;
+    body.y += this.verticalSpeed * dtSeconds;
+    this.updateContacts();
+  }
+
+  private updateContacts(): void {
+    const body = this.chassis;
+    const cos = Math.cos(body.heading);
+    const sin = Math.sin(body.heading);
+    let highest = body.y - RIDE_HEIGHT;
+    for (const wheel of this.wheels) {
+      wheel.x = body.x + wheel.forward * cos - wheel.right * sin;
+      wheel.z = body.z + wheel.forward * sin + wheel.right * cos;
+      const x = Math.floor(wheel.x);
+      const z = Math.floor(wheel.z);
+      let cellY = this.terrain.getSurfaceY(x, z);
+      // A negative index means open air. Calling get there would return Stone.
+      wheel.material = MaterialId.Empty;
+      while (cellY >= 0) {
+        const material = this.terrain.get(x, cellY, z);
+        if (material !== MaterialId.Water && material !== MaterialId.Empty) {
+          wheel.material = material;
+          // Keep the integer contact plane until suspension reach is resolved.
+          wheel.y = cellY + 1;
+          highest = Math.max(highest, wheel.y);
+          break;
+        }
+        cellY -= 1;
+      }
+    }
+
+    // Allow a one-voxel step, but don't stretch a tire to the bottom of a pit.
+    let heightSum = 0;
+    let count = 0;
+    for (const wheel of this.wheels) {
+      if (wheel.grounded && wheel.y >= highest - SUSPENSION_TRAVEL) {
+        heightSum += wheel.y;
+        count += 1;
+      } else {
+        wheel.material = MaterialId.Empty;
+      }
+    }
+    if (count > 0) {
+      body.y = heightSum / count + RIDE_HEIGHT;
+      this.verticalSpeed = 0;
+    }
+    for (const wheel of this.wheels) {
+      wheel.y = (wheel.grounded ? wheel.y : body.y - RIDE_HEIGHT) + wheel.radius;
+    }
+    const [fl, fr, rl, rr] = this.wheels;
+    body.pitch = Math.atan2(fl.y + fr.y - (rl.y + rr.y), 2 * WHEELBASE);
+    body.bank = Math.atan2(fr.y + rr.y - (fl.y + rl.y), 2 * TRACK);
+  }
+}
