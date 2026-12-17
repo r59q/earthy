@@ -17,18 +17,29 @@ Open the local URL printed by Vite (by default `http://localhost:5173`).
 
 ## Controls
 
+Select **Drive buggy** to load the course. Hold **W** to drive straight from grass through sand onto stone. The readout shows signed speed in voxels per second and the surfaces touching the tires. Drag to orbit around the buggy and use the wheel to zoom, even while paused. Select **Boulder demo** to return to a fresh drop. Switching scenes resumes playback.
+
+| Driving input           | Action                    |
+| ----------------------- | ------------------------- |
+| `W` / `↑`               | Accelerate forward        |
+| `B`                     | Brake in either direction |
+| `S` / `↓`               | Reverse                   |
+| `A` / `←` and `D` / `→` | Steer left and right      |
+
+Brush controls apply only in the sandbox. Playback and view controls work in both scenes.
+
 | Input                                       | Action                                      |
 | ------------------------------------------- | ------------------------------------------- |
 | Left-click & drag                           | Apply active 3D brush (paint or erase)      |
 | Right-drag, Middle-drag, or Alt + Left-drag | Smoothly orbit 3D camera around the diorama |
 | Mouse wheel                                 | Zoom 3D camera in / out                     |
-| `V` / `0`                                   | Reset camera to default hero diorama angle  |
+| `V` / `0`                                   | Reset the current camera view               |
 | `1` / `2` / `3` / `4`                       | Select Sand / Water / Stone / Erase         |
 | `[` / `]`                                   | Decrease / increase 3D brush voxel radius   |
 | `Space`                                     | Pause or resume simulation                  |
 | `.`                                         | Step forward one simulation tick            |
-| `R`                                         | Reset the 3D boulder drop                   |
-| `C`                                         | Clear the 3D world                          |
+| `R`                                         | Restart the drive or boulder drop           |
+| `C`                                         | Clear the world and return to the sandbox   |
 
 ## Scripts
 
