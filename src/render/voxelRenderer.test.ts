@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MaterialId } from "../sim/materials.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
 import {
   type MutableRay3D,
@@ -86,10 +87,14 @@ describe("ThreeVoxelWorldRenderer — fallback, camera hooks, ray unprojection, 
     expect(fillRect).toHaveBeenCalled();
     expect(fillText).toHaveBeenCalled();
 
-    // Rendering and resizing in fallback mode remain safe no-ops / update fallback canvas cleanly.
+    // Rendering, resizing, and brush preview updates in fallback mode remain safe no-ops.
     const world = new VoxelWorld(16, 16, 16, 123, 8);
     world.seedTerrain();
     expect(() => renderer.render(world)).not.toThrow();
+    expect(() =>
+      renderer.setBrushPreview({ x: 8, y: 4, z: 8, radius: 3, material: MaterialId.Sand }),
+    ).not.toThrow();
+    expect(() => renderer.setBrushPreview(null)).not.toThrow();
     expect(() => renderer.resize(900, 500, 1.5)).not.toThrow();
     expect(canvas.width).toBe(1350);
     expect(canvas.height).toBe(750);

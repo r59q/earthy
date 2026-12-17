@@ -91,11 +91,21 @@ export class EarthyGame {
     origin: { x: 0, y: 0, z: 0 },
     direction: { x: 0, y: 0, z: 0 },
   };
+  private readonly brushPreviewScratch = {
+    x: 0,
+    y: 0,
+    z: 0,
+    radius: DEFAULT_BRUSH_RADIUS,
+    material: MaterialId.Sand as MaterialId,
+  };
 
   private selectedMaterial: MaterialId = MaterialId.Sand;
   private brushRadius = DEFAULT_BRUSH_RADIUS;
   private interactionMode: InteractionMode = "none";
   private activePointerId: number | null = null;
+  private pointerHovering = false;
+  private hoverClientX = 0;
+  private hoverClientY = 0;
   private lastPointerX = 0;
   private lastPointerY = 0;
   private lastStrokeTarget: VoxelCoord | null = null;
@@ -186,6 +196,8 @@ export class EarthyGame {
     this.unbindInputEvents();
     this.unbindResizeObserver();
     this.clearInteractionState();
+    this.pointerHovering = false;
+    this.renderer.setBrushPreview?.(null);
     this.renderer.dispose();
   }
 
@@ -203,6 +215,7 @@ export class EarthyGame {
 
   setMaterial(material: MaterialId): void {
     this.selectedMaterial = material;
+    this.refreshHoverBrushPreview();
     this.emitHudSnapshot(0, true);
   }
 
@@ -212,6 +225,7 @@ export class EarthyGame {
 
   setBrushRadius(radius: number): void {
     this.brushRadius = Math.max(MIN_BRUSH_RADIUS, Math.min(MAX_BRUSH_RADIUS, Math.round(radius)));
+    this.refreshHoverBrushPreview();
     this.emitHudSnapshot(0, true);
   }
 
@@ -231,12 +245,14 @@ export class EarthyGame {
 
   resetDemo(): void {
     this.world.seedDemoScene();
+    this.refreshHoverBrushPreview(false);
     this.renderer.render(this.world, 1);
     this.emitHudSnapshot(0, true);
   }
 
   clearWorld(): void {
     this.world.clear();
+    this.refreshHoverBrushPreview(false);
     this.renderer.render(this.world, 1);
     this.emitHudSnapshot(0, true);
   }
@@ -380,6 +396,7 @@ export class EarthyGame {
     this.canvas.addEventListener("pointermove", this.onPointerMove);
     this.canvas.addEventListener("pointerup", this.onPointerUp);
     this.canvas.addEventListener("pointercancel", this.onPointerUp);
+    this.canvas.addEventListener("pointerleave", this.onPointerLeave);
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
   }
@@ -389,6 +406,7 @@ export class EarthyGame {
     this.canvas.removeEventListener("pointermove", this.onPointerMove);
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
     this.canvas.removeEventListener("pointercancel", this.onPointerUp);
+    this.canvas.removeEventListener("pointerleave", this.onPointerLeave);
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContextMenu);
   }
@@ -421,6 +439,9 @@ export class EarthyGame {
     }
 
     this.activePointerId = event.pointerId;
+    this.pointerHovering = true;
+    this.hoverClientX = event.clientX;
+    this.hoverClientY = event.clientY;
     this.lastPointerX = event.clientX;
     this.lastPointerY = event.clientY;
     this.lastStrokeTarget = null;
@@ -429,6 +450,7 @@ export class EarthyGame {
     if (isOrbitTrigger) {
       this.interactionMode = "orbit";
       this.setCanvasInteractionState("orbit");
+      this.renderer.setBrushPreview?.(null);
       return;
     }
 
@@ -442,7 +464,14 @@ export class EarthyGame {
   };
 
   private readonly onPointerMove = (event: PointerEvent): void => {
+    this.pointerHovering = true;
+    this.hoverClientX = event.clientX;
+    this.hoverClientY = event.clientY;
+
     if (this.activePointerId !== event.pointerId) {
+      if (this.interactionMode === "none") {
+        this.updateBrushPreviewAtClient(event.clientX, event.clientY);
+      }
       return;
     }
 
@@ -477,6 +506,16 @@ export class EarthyGame {
       this.canvas.releasePointerCapture(event.pointerId);
     }
     this.clearInteractionState();
+    if (this.pointerHovering) {
+      this.updateBrushPreviewAtClient(event.clientX, event.clientY);
+    }
+  };
+
+  private readonly onPointerLeave = (): void => {
+    this.pointerHovering = false;
+    if (this.interactionMode === "none") {
+      this.renderer.setBrushPreview?.(null);
+    }
   };
 
   private clearInteractionState(): void {
@@ -518,10 +557,12 @@ export class EarthyGame {
     if (!hit) {
       this.lastStrokeTarget = null;
       this.lastStrokeKind = null;
+      this.renderer.setBrushPreview?.(null);
       return false;
     }
 
     const target = resolveBrushTarget(hit, material);
+    this.pushBrushPreview(target);
     const maxStrokeJump = Math.max(24, this.brushRadius * 6);
 
     if (
@@ -551,5 +592,50 @@ export class EarthyGame {
     this.lastStrokeTarget = target;
     this.lastStrokeKind = hit.kind;
     return true;
+  }
+
+  private pushBrushPreview(target: VoxelCoord): void {
+    const setPreview = this.renderer.setBrushPreview;
+    if (!setPreview) {
+      return;
+    }
+    this.brushPreviewScratch.x = target.x;
+    this.brushPreviewScratch.y = target.y;
+    this.brushPreviewScratch.z = target.z;
+    this.brushPreviewScratch.radius = this.brushRadius;
+    this.brushPreviewScratch.material = this.selectedMaterial;
+    setPreview.call(this.renderer, this.brushPreviewScratch);
+  }
+
+  private updateBrushPreviewAtClient(clientX: number, clientY: number): void {
+    const setPreview = this.renderer.setBrushPreview;
+    if (!setPreview) {
+      return;
+    }
+    const ray = this.renderer.clientToRay(clientX, clientY, this.rayScratch);
+    if (!ray) {
+      setPreview.call(this.renderer, null);
+      return;
+    }
+    const material = this.selectedMaterial;
+    const hit = raycastVoxelWorld(this.world, ray, {
+      allowPlaneFallback: material !== MaterialId.Empty,
+      fallbackPlaneY: 0,
+    });
+    if (!hit) {
+      setPreview.call(this.renderer, null);
+      return;
+    }
+    this.pushBrushPreview(resolveBrushTarget(hit, material));
+  }
+
+  private refreshHoverBrushPreview(renderIfPaused = true): void {
+    if (!this.pointerHovering || this.interactionMode === "orbit") {
+      return;
+    }
+    this.updateBrushPreviewAtClient(this.hoverClientX, this.hoverClientY);
+    if (renderIfPaused && this.loop.isPaused) {
+      this.renderer.render(this.world, 1);
+    }
   }
 }

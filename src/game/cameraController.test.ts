@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { HERO_CAMERA_FRAMING } from "../render/voxelRenderer.ts";
 import { OrbitCameraController } from "./cameraController.ts";
 
 describe("OrbitCameraController", () => {
@@ -7,8 +8,12 @@ describe("OrbitCameraController", () => {
     const setCameraOrbit = vi.fn();
 
     const home = controller.current;
-    expect(home.target).toEqual({ x: 40, y: 64 * 0.14, z: 40 });
-    expect(home.distance).toBeCloseTo(80 * 1.86, 5);
+    expect(home.target).toEqual({
+      x: 40,
+      y: 64 * HERO_CAMERA_FRAMING.targetYRatio,
+      z: 40,
+    });
+    expect(home.distance).toBeCloseTo(80 * HERO_CAMERA_FRAMING.distanceSpanRatio, 5);
 
     controller.orbitByPixels(100, 40);
     expect(controller.desired.azimuth).toBeLessThan(home.azimuth);
@@ -80,7 +85,7 @@ describe("OrbitCameraController", () => {
       Math.cos(controller.current.azimuth - homeAzimuth),
     );
     expect(Math.abs(diffMod)).toBeLessThan(1e-3);
-    expect(controller.current.distance).toBeCloseTo(80 * 1.86, 3);
+    expect(controller.current.distance).toBeCloseTo(80 * HERO_CAMERA_FRAMING.distanceSpanRatio, 3);
 
     // Immediate reset snaps in a single call.
     controller.orbitByPixels(150, -30);
