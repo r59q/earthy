@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
 import type {
   BrushPreviewState,
   CameraPose,
@@ -104,6 +105,7 @@ function createMockCanvas(width = 960, height = 600): MockCanvasHarness {
 
 interface MockRendererHarness {
   renderer: VoxelWorldRenderer;
+  overlays: Set<VoxelSceneOverlay>;
   renderCalls: Array<{ tick: number; alpha: number; particles: number }>;
   orbitCalls: Array<{
     azimuth: number;
@@ -130,6 +132,7 @@ function createMockRenderer(
   }> = [];
   const resizeCalls: Array<{ width: number; height: number; dpr: number | undefined }> = [];
   const brushPreviews: Array<BrushPreviewState | null> = [];
+  const overlays = new Set<VoxelSceneOverlay>();
 
   let cameraPose: { position: Vec3Like; target: Vec3Like; fov: number } = {
     position: { x: 100, y: 80, z: 100 },
@@ -159,6 +162,7 @@ function createMockRenderer(
     fallbackReason: options.fallbackReason ?? null,
     stats,
     render(world: VoxelWorld, alpha = 1) {
+      for (const overlay of overlays) overlay.update(world, alpha, 0);
       renderCalls.push({ tick: world.tick, alpha, particles: world.activeParticles });
     },
     resize(width: number, height: number, dpr?: number) {
@@ -222,8 +226,12 @@ function createMockRenderer(
       }
       return ray;
     },
-    addOverlay(_overlay: VoxelSceneOverlay) {},
-    removeOverlay(_overlay: VoxelSceneOverlay) {},
+    addOverlay(overlay: VoxelSceneOverlay) {
+      overlays.add(overlay);
+    },
+    removeOverlay(overlay: VoxelSceneOverlay) {
+      if (overlays.delete(overlay)) overlay.dispose();
+    },
     getSceneContext(): VoxelSceneContext | null {
       return null;
     },
@@ -234,6 +242,7 @@ function createMockRenderer(
 
   return {
     renderer,
+    overlays,
     renderCalls,
     orbitCalls,
     resizeCalls,
@@ -674,6 +683,32 @@ function createDrivingSession() {
 }
 
 describe("EarthyGame driving course", () => {
+  it("renders a single live buggy and removes its overlay on every scene transition", () => {
+    const { game, mock, key } = createDrivingSession();
+    game.toggleDrive();
+    const [overlay] = mock.overlays;
+    if (!(overlay instanceof BuggyMeshOverlay)) throw new Error("Missing buggy overlay");
+    const dispose = vi.spyOn(overlay, "dispose");
+    key("w");
+    key("a");
+    game.stepOnce();
+    expect(overlay.chassis.position.x).toBe(game.buggy?.chassis.x);
+    expect(overlay.wheels[0]?.rotation.z).toBeLessThan(0);
+    expect(overlay.wheels[0]?.rotation.y).toBeGreaterThan(0);
+    game.resetDemo();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(mock.overlays.has(overlay)).toBe(false);
+    expect(mock.overlays.size).toBe(1);
+    game.toggleDrive();
+    expect(mock.overlays.size).toBe(0);
+    game.toggleDrive();
+    game.clearWorld();
+    expect(mock.overlays.size).toBe(0);
+    game.toggleDrive();
+    game.dispose();
+    expect(mock.overlays.size).toBe(0);
+  });
+
   it("uses the course start and advances the buggy only on fixed ticks, including paused Step", () => {
     const { game, mock, snapshots, layout, runFrame, key } = createDrivingSession();
     try {

@@ -1,4 +1,5 @@
 import { FixedTimestepLoop, type LoopStats } from "../engine/loop.ts";
+import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
 import {
   type MutableRay3D,
   ThreeVoxelWorldRenderer,
@@ -89,7 +90,7 @@ export class EarthyGame {
   private readonly stepHz: number;
   private readonly onHudUpdate?: (snapshot: GameHudSnapshot) => void;
   private readonly onRendererFallback?: (reason: string) => void;
-  private drive: { buggy: Buggy; input: DrivingInput } | null = null;
+  private drive: { buggy: Buggy; input: DrivingInput; overlay: BuggyMeshOverlay } | null = null;
 
   private readonly rayScratch: MutableRay3D = {
     origin: { x: 0, y: 0, z: 0 },
@@ -266,8 +267,11 @@ export class EarthyGame {
     this.clearInteractionState();
     this.pointerHovering = false;
     this.renderer.setBrushPreview?.(null);
-    this.drive?.input.dispose();
-    this.drive = null;
+    if (this.drive) {
+      this.drive.input.dispose();
+      this.renderer.removeOverlay(this.drive.overlay);
+      this.drive = null;
+    }
   }
 
   private loadScene(scene: "drive" | "demo" | "empty"): void {
@@ -283,7 +287,9 @@ export class EarthyGame {
     if (scene === "drive") {
       const { start } = this.world.seedDrivingCourse();
       const buggy = new Buggy(this.world, start);
-      this.drive = { buggy, input: new DrivingInput() };
+      const overlay = new BuggyMeshOverlay(buggy);
+      this.drive = { buggy, input: new DrivingInput(), overlay };
+      this.renderer.addOverlay(overlay);
       this.camera.followVehicle(buggy.chassis, true);
     } else if (scene === "demo") {
       this.world.seedDemoScene();
