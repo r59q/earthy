@@ -768,7 +768,10 @@ export class VoxelWorld implements VoxelDebrisHost {
       if (impact) {
         this.impactSurfaceY = impact.cellY;
       }
-      if (prevState !== "landed" && this.demoBoulder.state === "landed") {
+      if (
+        (prevState !== "landed" && this.demoBoulder.state === "landed") ||
+        (prevState === "landed" && this.demoBoulder.state === "falling")
+      ) {
         this.debris.wakeUnsupportedNearBoulder(this, this.demoBoulder);
       }
     }

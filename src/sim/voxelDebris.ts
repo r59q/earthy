@@ -1940,10 +1940,13 @@ export class VoxelDebrisSystem {
           continue;
         }
 
-        // Temporarily blocked by boulder side; keep trying next tick until boulder/neighbors clear.
-        this.keepInQueue(idx, writeCount);
-        writeCount += 1;
-        unsupportedRemaining += 1;
+        // If boulder is still moving, keep retrying; once boulder is landed, this voxel is
+        // stably wedged against the boulder flank and solid crater wall.
+        if (host.boulder && host.boulder.state !== "landed") {
+          this.keepInQueue(idx, writeCount);
+          writeCount += 1;
+          unsupportedRemaining += 1;
+        }
         continue;
       }
 
