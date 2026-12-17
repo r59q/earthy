@@ -353,5 +353,24 @@ describe("ChunkRebuildQueue — incremental dirty-chunk invalidation", () => {
     });
     expect(count).toBe(8);
     expect(rebuilt).toHaveLength(8);
+
+    // Switching across different chunk sizes and back to a larger chunk layout rebuilds cleanly without stale state.
+    const largeChunkWorld = new VoxelWorld(64, 32, 32, 100, 16);
+    rebuilt.length = 0;
+    const largeCount = queue.sync(largeChunkWorld, (cx, cy, cz) => {
+      rebuilt.push(`${cx},${cy},${cz}`);
+    });
+    expect(largeCount).toBe(16);
+    expect(largeChunkWorld.dirtyChunkCount).toBe(0);
+    expect(queue.sync(largeChunkWorld, () => {})).toBe(0);
+
+    // Switching back to the smaller-chunkSize world rebuilds all 27 chunks cleanly.
+    rebuilt.length = 0;
+    expect(
+      queue.sync(world, (cx, cy, cz) => {
+        rebuilt.push(`${cx},${cy},${cz}`);
+      }),
+    ).toBe(27);
+    expect(rebuilt).toHaveLength(27);
   });
 });

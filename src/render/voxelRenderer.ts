@@ -314,6 +314,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
 
   private opaqueSlots: (ChunkGpuSlot | null)[] = [];
   private waterSlots: (ChunkGpuSlot | null)[] = [];
+  private chunkLayoutKey = "";
   private activeOpaqueCount = 0;
   private activeWaterCount = 0;
 
@@ -900,7 +901,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     const cz = world.depth * 0.5;
     const span = Math.max(world.width, world.depth, world.height);
 
-    this.camera.near = Math.max(0.25, span * 0.01);
+    this.camera.near = clamp(span * 0.01, 0.25, 1.0);
     this.camera.far = Math.max(300, span * 14);
     this.camera.updateProjectionMatrix();
 
@@ -1053,13 +1054,15 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
   }
 
   private ensureWorldChunkStorage(world: VoxelWorld): void {
+    const layoutKey = `${world.chunksX}x${world.chunksY}x${world.chunksZ}@${world.chunkSize}`;
     if (this.currentChunkSize !== world.chunkSize) {
       this.currentChunkSize = world.chunkSize;
       this.scratch = new ChunkMeshScratch(world.chunkSize);
     }
 
-    if (this.opaqueSlots.length !== world.chunkCount) {
+    if (this.chunkLayoutKey !== layoutKey || this.opaqueSlots.length !== world.chunkCount) {
       this.disposeChunkSlots();
+      this.chunkLayoutKey = layoutKey;
       this.opaqueSlots = new Array<ChunkGpuSlot | null>(world.chunkCount).fill(null);
       this.waterSlots = new Array<ChunkGpuSlot | null>(world.chunkCount).fill(null);
       this.activeOpaqueCount = 0;
@@ -1263,6 +1266,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     }
     this.opaqueSlots = [];
     this.waterSlots = [];
+    this.chunkLayoutKey = "";
     this.activeOpaqueCount = 0;
     this.activeWaterCount = 0;
   }

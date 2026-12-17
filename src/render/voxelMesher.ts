@@ -262,15 +262,20 @@ export function meshVoxelChunk(
   const minZ = cz * cs;
   const maxZ = Math.min(world.depth, minZ + cs);
 
-  const { cells, shades, strideY, strideZ, height } = world;
+  const { cells, shades, strideY, strideZ, width, height, depth } = world;
+  const lastX = width - 1;
+  const lastY = height - 1;
+  const lastZ = depth - 1;
   const rgbLut = palette.linearRgbLut;
   const opaqueBuf = scratch.opaque;
   const waterBuf = scratch.water;
 
   for (let y = minY; y < maxY; y += 1) {
     const yOffset = y * strideY;
+    const interiorY = y > 0 && y < lastY;
     for (let z = minZ; z < maxZ; z += 1) {
       const rowOffset = yOffset + z * strideZ;
+      const interiorYZ = interiorY && z > 0 && z < lastZ;
       for (let x = minX; x < maxX; x += 1) {
         const idx = rowOffset + x;
         const mat = cells[idx] ?? MaterialId.Empty;
@@ -281,6 +286,22 @@ export function meshVoxelChunk(
         const isLiquid = palette.isLiquid(mat);
         const isOpaque = !isLiquid && palette.isOpaque(mat);
         if (!isOpaque && !isLiquid) {
+          continue;
+        }
+
+        // Fast-path: buried interior opaque voxels have all 6 faces culled.
+        if (
+          isOpaque &&
+          interiorYZ &&
+          x > 0 &&
+          x < lastX &&
+          palette.isOpaque(cells[idx + strideY] ?? 0) &&
+          palette.isOpaque(cells[idx - strideY] ?? 0) &&
+          palette.isOpaque(cells[idx + 1] ?? 0) &&
+          palette.isOpaque(cells[idx - 1] ?? 0) &&
+          palette.isOpaque(cells[idx + strideZ] ?? 0) &&
+          palette.isOpaque(cells[idx - strideZ] ?? 0)
+        ) {
           continue;
         }
 
@@ -595,6 +616,9 @@ export class ChunkRebuildQueue {
         this.finalMask = new Uint8Array(this.chunkCount);
         this.rawDirtyList = new Int32Array(this.chunkCount);
         this.rebuildList = new Int32Array(this.chunkCount);
+      } else {
+        this.rawDirtyMask.fill(0, 0, this.chunkCount);
+        this.finalMask.fill(0, 0, this.chunkCount);
       }
 
       world.clearDirtyChunks();
