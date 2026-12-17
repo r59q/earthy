@@ -59,6 +59,19 @@ export function hash2D(ix: number, iz: number, seed: number): number {
   return (h >>> 0) / 0x100000000;
 }
 
+/** Deterministic 3D integer lattice hash returning a float in `[0, 1)`. */
+export function hash3D(ix: number, iy: number, iz: number, seed: number): number {
+  let h =
+    (Math.imul(ix, 374761393) +
+      Math.imul(iy, 1103515245) +
+      Math.imul(iz, 668265263) +
+      Math.imul(seed, 1442695041)) |
+    0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 0x100000000;
+}
+
 function smoothstep(t: number): number {
   return t * t * (3 - 2 * t);
 }
