@@ -8,6 +8,11 @@ import {
 import { MATERIALS, MaterialId } from "./materials.ts";
 import { hash3D, SeededRng } from "./prng.ts";
 import {
+  type DrivingCourseLayout,
+  type DrivingCourseOptions,
+  seedDrivingCourse,
+} from "./voxelCourse.ts";
+import {
   type ReadonlyVoxelClodView,
   type ReadonlyVoxelDustView,
   type ReadonlyVoxelEjectaView,
@@ -485,6 +490,14 @@ export class VoxelWorld implements VoxelDebrisHost {
   /** Seed a deterministic, naturally varied 3D stratified terrain block. */
   seedTerrain(options: TerrainSeedOptions = {}): void {
     seedStratifiedTerrain(this, options);
+  }
+
+  /**
+   * Seed a deterministic 3D driving course with adjacent exposed Grass, Sand, and Stone
+   * stretches, clearing any previous boulder, debris, or edits.
+   */
+  seedDrivingCourse(options: DrivingCourseOptions = {}): DrivingCourseLayout {
+    return seedDrivingCourse(this, options);
   }
 
   /**
