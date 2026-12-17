@@ -13,8 +13,20 @@ import type {
 } from "../render/voxelRenderer.ts";
 import { Buggy } from "../sim/buggy.ts";
 import { MaterialId } from "../sim/materials.ts";
-import { computeDrivingCourseLayout } from "../sim/voxelCourse.ts";
-import type { VoxelWorld } from "../sim/voxelWorld.ts";
+import {
+  computeDrivingCourseLayout,
+  DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+  DEFAULT_DRIVING_COURSE_DEPTH,
+  DEFAULT_DRIVING_COURSE_HEIGHT,
+  DEFAULT_DRIVING_COURSE_WIDTH,
+} from "../sim/voxelCourse.ts";
+import {
+  DEFAULT_CHUNK_SIZE,
+  DEFAULT_VOXEL_WORLD_DEPTH,
+  DEFAULT_VOXEL_WORLD_HEIGHT,
+  DEFAULT_VOXEL_WORLD_WIDTH,
+  type VoxelWorld,
+} from "../sim/voxelWorld.ts";
 import { EarthyGame, type GameHudSnapshot } from "./earthyGame.ts";
 
 type EventListenerMap = Map<string, Set<EventListener>>;
@@ -901,6 +913,197 @@ describe("EarthyGame driving course", () => {
 
       game.toggleDrive();
       expect(game.world.dustCount).toBe(0);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("switches between the 80x64x80 sandbox and expanded default driving course cleanly across repeated enter, restart, leave, and clear cycles", () => {
+    stubAnimationFrames();
+    const browser = Object.assign(new EventTarget(), { document: new EventTarget() });
+    vi.stubGlobal("window", browser);
+    const surface = createMockCanvas();
+    const mock = createMockRenderer();
+    const snapshots: GameHudSnapshot[] = [];
+
+    // Default options (no custom width/height/depth) exercise the real production scene dimensions.
+    const game = new EarthyGame({
+      canvas: surface.canvas,
+      seed: 0x517cc1b7,
+      stepHz: 50,
+      renderer: mock.renderer,
+      onHudUpdate: (snapshot) => snapshots.push(snapshot),
+    });
+
+    function key(keyName: string, type = "keydown"): boolean {
+      const event = Object.assign(new Event(type, { cancelable: true }), {
+        key: keyName,
+        repeat: false,
+      });
+      browser.dispatchEvent(event);
+      return event.defaultPrevented;
+    }
+
+    game.start();
+    try {
+      const sandboxWorld = game.world;
+      const sandboxView = game.camera.current;
+      const sandboxBounds = game.camera.bounds;
+
+      // Initial sandbox stays at the existing 80x64x80 scale.
+      expect(sandboxWorld.width).toBe(DEFAULT_VOXEL_WORLD_WIDTH);
+      expect(sandboxWorld.height).toBe(DEFAULT_VOXEL_WORLD_HEIGHT);
+      expect(sandboxWorld.depth).toBe(DEFAULT_VOXEL_WORLD_DEPTH);
+      expect(sandboxWorld.chunkSize).toBe(DEFAULT_CHUNK_SIZE);
+      expect(sandboxWorld.boulder).not.toBeNull();
+      expect(snapshots.at(-1)).toMatchObject({
+        width: DEFAULT_VOXEL_WORLD_WIDTH,
+        height: DEFAULT_VOXEL_WORLD_HEIGHT,
+        depth: DEFAULT_VOXEL_WORLD_DEPTH,
+        drive: null,
+      });
+
+      const expectedDriveLayout = computeDrivingCourseLayout(
+        DEFAULT_DRIVING_COURSE_WIDTH,
+        DEFAULT_DRIVING_COURSE_HEIGHT,
+        DEFAULT_DRIVING_COURSE_DEPTH,
+        sandboxWorld.initialSeed,
+      );
+
+      // Enter Drive: allocates expanded course world, frames it, spawns a single buggy overlay.
+      game.toggleDrive();
+      const firstDriveWorld = game.world;
+      expect(firstDriveWorld).not.toBe(sandboxWorld);
+      expect(firstDriveWorld.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
+      expect(firstDriveWorld.height).toBe(DEFAULT_DRIVING_COURSE_HEIGHT);
+      expect(firstDriveWorld.depth).toBe(DEFAULT_DRIVING_COURSE_DEPTH);
+      expect(firstDriveWorld.chunkSize).toBe(DEFAULT_DRIVING_COURSE_CHUNK_SIZE);
+      expect(firstDriveWorld.boulder).toBeNull();
+      expect(mock.frameWorldSpy).toHaveBeenLastCalledWith(firstDriveWorld);
+      expect(mock.overlays.size).toBe(1);
+      expect(game.buggy?.chassis.x).toBe(expectedDriveLayout.start.x);
+      expect(game.buggy?.chassis.z).toBe(expectedDriveLayout.start.z);
+      expect(snapshots.at(-1)).toMatchObject({
+        width: DEFAULT_DRIVING_COURSE_WIDTH,
+        height: DEFAULT_DRIVING_COURSE_HEIGHT,
+        depth: DEFAULT_DRIVING_COURSE_DEPTH,
+      });
+      expect(snapshots.at(-1)?.drive).not.toBeNull();
+
+      // Verify Grass, Sand, Stone sections exist on the expanded world.
+      for (const section of expectedDriveLayout.sections) {
+        const sampleX = Math.floor((section.minX + section.maxX) * 0.5);
+        const sampleZ = Math.floor(expectedDriveLayout.corridor.centerZ);
+        expect(firstDriveWorld.get(sampleX, section.surfaceY, sampleZ)).toBe(section.material);
+      }
+
+      const initialDriveParticles = firstDriveWorld.activeParticles;
+      const sampleSurfaceIdx = firstDriveWorld.indexOf(
+        Math.floor(expectedDriveLayout.start.x),
+        expectedDriveLayout.corridor.surfaceY,
+        Math.floor(expectedDriveLayout.start.z),
+      );
+      const initialStartMaterial = firstDriveWorld.cells[sampleSurfaceIdx];
+      const initialStartShade = firstDriveWorld.shades[sampleSurfaceIdx];
+
+      // Drive forward briefly, then restart Drive: identical seeded terrain/layout and single overlay.
+      expect(key("w")).toBe(true);
+      game.stepOnce();
+      expect(game.buggy?.speed).toBeGreaterThan(0);
+      const firstOverlay = Array.from(mock.overlays)[0];
+      game.resetDemo();
+      expect(game.world).toBe(firstDriveWorld);
+      expect(game.world.tick).toBe(0);
+      expect(game.world.activeParticles).toBe(initialDriveParticles);
+      expect(game.world.cells[sampleSurfaceIdx]).toBe(initialStartMaterial);
+      expect(game.world.shades[sampleSurfaceIdx]).toBe(initialStartShade);
+      expect(mock.overlays.size).toBe(1);
+      expect(Array.from(mock.overlays)[0]).not.toBe(firstOverlay);
+      expect(game.buggy?.chassis.x).toBe(expectedDriveLayout.start.x);
+      expect(game.buggy?.speed).toBe(0);
+      // Old held key was dropped on restart.
+      game.stepOnce();
+      expect(game.buggy?.speed).toBe(0);
+
+      // Leave Drive to Boulder demo: restores 80x64x80 sandbox, framing, boulder, zero overlays, no drive key capture.
+      game.toggleDrive();
+      expect(game.world).toBe(sandboxWorld);
+      expect(game.world.width).toBe(DEFAULT_VOXEL_WORLD_WIDTH);
+      expect(game.world.height).toBe(DEFAULT_VOXEL_WORLD_HEIGHT);
+      expect(game.world.depth).toBe(DEFAULT_VOXEL_WORLD_DEPTH);
+      expect(game.world.chunkSize).toBe(DEFAULT_CHUNK_SIZE);
+      expect(game.world.boulder).not.toBeNull();
+      expect(game.buggy).toBeNull();
+      expect(mock.overlays.size).toBe(0);
+      expect(mock.frameWorldSpy).toHaveBeenLastCalledWith(sandboxWorld);
+      expect(game.camera.current).toEqual(sandboxView);
+      expect(game.camera.bounds).toEqual(sandboxBounds);
+      expect(key("w")).toBe(false);
+      expect(snapshots.at(-1)).toMatchObject({
+        width: DEFAULT_VOXEL_WORLD_WIDTH,
+        height: DEFAULT_VOXEL_WORLD_HEIGHT,
+        depth: DEFAULT_VOXEL_WORLD_DEPTH,
+        drive: null,
+      });
+
+      // Re-enter Drive, then Clear: returns to empty 80x64x80 sandbox ready for painting with no stale input or overlays.
+      game.toggleDrive();
+      expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
+      expect(mock.overlays.size).toBe(1);
+      expect(key("ArrowUp")).toBe(true);
+
+      game.clearWorld();
+      expect(game.world).toBe(sandboxWorld);
+      expect(game.world.width).toBe(DEFAULT_VOXEL_WORLD_WIDTH);
+      expect(game.world.height).toBe(DEFAULT_VOXEL_WORLD_HEIGHT);
+      expect(game.world.depth).toBe(DEFAULT_VOXEL_WORLD_DEPTH);
+      expect(game.world.activeParticles).toBe(0);
+      expect(game.world.boulder).toBeNull();
+      expect(game.buggy).toBeNull();
+      expect(mock.overlays.size).toBe(0);
+      expect(mock.frameWorldSpy).toHaveBeenLastCalledWith(sandboxWorld);
+      expect(game.camera.current).toEqual(sandboxView);
+      expect(key("ArrowUp")).toBe(false);
+      expect(snapshots.at(-1)).toMatchObject({
+        width: DEFAULT_VOXEL_WORLD_WIDTH,
+        height: DEFAULT_VOXEL_WORLD_HEIGHT,
+        depth: DEFAULT_VOXEL_WORLD_DEPTH,
+        activeParticles: 0,
+        drive: null,
+      });
+
+      // Painting onto the cleared sandbox floor works immediately after leaving Drive.
+      mock.setClientRayResolver(() => ({
+        origin: { x: 40.5, y: 30, z: 40.5 },
+        direction: { x: 0, y: -1, z: 0 },
+      }));
+      game.setBrushRadius(1);
+      game.setMaterial(MaterialId.Stone);
+      surface.dispatch("pointerdown", {
+        button: 0,
+        pointerId: 1,
+        clientX: 480,
+        clientY: 300,
+        altKey: false,
+      });
+      surface.dispatch("pointerup", {
+        button: 0,
+        pointerId: 1,
+        clientX: 480,
+        clientY: 300,
+        altKey: false,
+      });
+      expect(game.world.get(40, 0, 40)).toBe(MaterialId.Stone);
+      expect(game.world.activeParticles).toBeGreaterThan(0);
+
+      // One more enter -> leave cycle to verify repeated transitions remain rock-solid.
+      game.toggleDrive();
+      expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
+      expect(mock.overlays.size).toBe(1);
+      game.toggleDrive();
+      expect(game.world).toBe(sandboxWorld);
+      expect(game.world.boulder).not.toBeNull();
+      expect(mock.overlays.size).toBe(0);
     } finally {
       game.dispose();
     }
