@@ -17,6 +17,43 @@ export const DEFAULT_COURSE_SECTION_ORDER: DrivingCourseOrder = [
   MaterialId.Stone,
 ];
 
+/**
+ * Default dimensions and chunk size for the expanded Drive buggy scene (`480 × 32 × 192`).
+ *
+ * Sized around the full-size buggy planning envelope (`70` voxels long × `42` voxels wide,
+ * scaled from the baseline buggy to ~20-voxel-diameter tires):
+ * - `width = 480`: three 160-voxel sections (Grass, Sand, Stone), each >2.2× the 70-voxel
+ *   envelope length, with `start.x = 56.5` (21.5 voxels rear margin, 68.5 voxels forward
+ *   run-up on Grass before Sand).
+ * - `height = 32`: avoids a blanket 3D memory increase while keeping 14 voxels of geological
+ *   strata (`surfaceY = 13`, 4-voxel Sand bed over Earth/Clay/Stone), 6-voxel banks, and
+ *   18 voxels of in-bounds air headroom above the level corridor.
+ * - `depth = 192`: produces a 152-voxel level corridor flanked by 20-voxel gentle banks,
+ *   giving >3.6× the 42-voxel envelope width so the full footprint can turn away from the
+ *   straight line without immediately leaving the map.
+ * - `chunkSize = 16`: keeps the expanded course at 30 × 2 × 12 = 720 chunks (fewer than
+ *   the 80 × 64 × 80 sandbox's 800 chunks) for responsive loading and WebGL2 rendering.
+ */
+export const DEFAULT_DRIVING_COURSE_WIDTH = 480;
+export const DEFAULT_DRIVING_COURSE_HEIGHT = 32;
+export const DEFAULT_DRIVING_COURSE_DEPTH = 192;
+export const DEFAULT_DRIVING_COURSE_CHUNK_SIZE = 16;
+
+/**
+ * Geometric planning envelope (in voxels) for a full-size buggy with ~20-voxel-diameter tires,
+ * scaled proportionally from the baseline buggy (1.2 tire diameter, 3 wheelbase, 2 hub track).
+ */
+export const BUGGY_PLANNING_ENVELOPE = {
+  tireDiameter: 20,
+  wheelbase: 50,
+  track: 100 / 3,
+  length: 70,
+  width: 42,
+} as const;
+
+/** Flanking banks crest (`maxRise = 6` at `0.3` slope) within ~20 voxels, so wider maps expand the flat corridor. */
+const MAX_DEFAULT_BANK_WIDTH = 20;
+
 export interface DrivingCourseOptions {
   /** Target driving-surface height as a fraction of world height (default `0.44`). */
   baseHeightRatio?: number;
@@ -148,7 +185,9 @@ export function computeDrivingCourseLayout(
   );
   const surfaceY = surfaceHeight - 1;
 
-  const defaultCorridorWidth = depth >= 6 ? Math.max(4, Math.round(depth * 0.5)) : depth;
+  const defaultBankWidth =
+    depth >= 6 ? Math.min(Math.floor(depth * 0.25), MAX_DEFAULT_BANK_WIDTH) : 0;
+  const defaultCorridorWidth = depth >= 6 ? Math.max(4, depth - defaultBankWidth * 2) : depth;
   const corridorWidth = clamp(Math.floor(options.corridorWidth ?? defaultCorridorWidth), 1, depth);
   const minZ = Math.floor((depth - corridorWidth) / 2);
   const maxZ = minZ + corridorWidth;
