@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { MATERIALS, MaterialId } from "../sim/materials.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
   DEFAULT_VOXEL_WORLD_HEIGHT,
@@ -35,6 +36,14 @@ export interface CameraPose {
   readonly position: Vec3Like;
   readonly target: Vec3Like;
   readonly fov?: number;
+}
+
+export interface BrushPreviewState {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly radius: number;
+  readonly material: MaterialId;
 }
 
 export interface VoxelRendererStats {
@@ -115,6 +124,8 @@ export interface VoxelWorldRenderer {
   removeOverlay(overlay: VoxelSceneOverlay): void;
   /** Return Three.js scene hooks for overlays, or `null` when running in WebGL fallback mode. */
   getSceneContext(): VoxelSceneContext | null;
+  /** Position and style the 3D brush preview gizmo, or pass `null` to hide it. */
+  setBrushPreview?(preview: BrushPreviewState | null): void;
 }
 
 interface ChunkGpuSlot {
@@ -131,6 +142,9 @@ interface ChunkGpuSlot {
 
 const BACKDROP_HEX = 0x1a2230;
 const GROUND_HEX = 0x242e3e;
+const BUILD_PLATE_BORDER_HEX = 0x6f84a0;
+const BUILD_PLATE_GRID_HEX = 0x4d5e75;
+const ERASE_PREVIEW_HEX = 0xe86a58;
 const KEY_SUN_HEX = 0xfff3de;
 const SKY_FILL_HEX = 0xc4ddf8;
 const GROUND_BOUNCE_HEX = 0x66503e;
@@ -139,8 +153,15 @@ const RIM_LIGHT_HEX = 0x94bce8;
 const DEFAULT_FOV = 38;
 const DEFAULT_SHADOW_MAP_SIZE = 2048;
 const DEFAULT_MAX_DPR = 2;
-const HERO_AZIMUTH = 0.68;
-const HERO_ELEVATION = 0.56;
+
+/** Shared default 3/4 hero diorama framing constants (frames full block + falling boulder cleanly). */
+export const HERO_CAMERA_FRAMING = {
+  azimuth: 0.68,
+  elevation: 0.54,
+  targetYRatio: 0.22,
+  distanceSpanRatio: 2.24,
+} as const;
+
 const SQRT3_HALF = Math.sqrt(3) * 0.5;
 const INITIAL_SLOT_VERTICES = 256;
 const INITIAL_SLOT_INDICES = 384;
@@ -272,6 +293,21 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
   private groundGeometry: THREE.PlaneGeometry | null = null;
   private groundMaterial: THREE.MeshStandardMaterial | null = null;
 
+  private buildPlateBorder: THREE.LineSegments | null = null;
+  private buildPlateBorderGeometry: THREE.BufferGeometry | null = null;
+  private buildPlateBorderMaterial: THREE.LineBasicMaterial | null = null;
+  private buildPlateGrid: THREE.LineSegments | null = null;
+  private buildPlateGridGeometry: THREE.BufferGeometry | null = null;
+  private buildPlateGridMaterial: THREE.LineBasicMaterial | null = null;
+  private buildPlateKey = "";
+
+  private brushPreviewGroup: THREE.Group | null = null;
+  private brushPreviewFillGeo: THREE.BufferGeometry | null = null;
+  private brushPreviewFillMat: THREE.MeshBasicMaterial | null = null;
+  private brushPreviewWireGeo: THREE.BufferGeometry | null = null;
+  private brushPreviewWireMat: THREE.LineBasicMaterial | null = null;
+  private brushPreviewMaterialId: MaterialId | null = null;
+
   private terrainMaterial: THREE.MeshStandardMaterial | null = null;
   private waterMaterial: THREE.MeshPhysicalMaterial | null = null;
   private waterNormalMap: THREE.DataTexture | null = null;
@@ -382,12 +418,16 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
 
   frameWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void {
     const cx = world.width * 0.5;
-    const cy = world.height * 0.14;
+    const cy = world.height * HERO_CAMERA_FRAMING.targetYRatio;
     const cz = world.depth * 0.5;
     const span = Math.max(world.width, world.depth, world.height);
 
-    const distance = span * 1.86;
-    this.setCameraOrbit(HERO_AZIMUTH, HERO_ELEVATION, distance, { x: cx, y: cy, z: cz });
+    const distance = span * HERO_CAMERA_FRAMING.distanceSpanRatio;
+    this.setCameraOrbit(HERO_CAMERA_FRAMING.azimuth, HERO_CAMERA_FRAMING.elevation, distance, {
+      x: cx,
+      y: cy,
+      z: cz,
+    });
     this.fitSceneToWorld(world);
     this.framedWorldKey = `${world.width}x${world.height}x${world.depth}`;
   }
@@ -492,6 +532,31 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     return this.sceneContext;
   }
 
+  setBrushPreview(preview: BrushPreviewState | null): void {
+    if (this.disposed || !this.brushPreviewGroup) {
+      return;
+    }
+    if (!preview) {
+      this.brushPreviewGroup.visible = false;
+      return;
+    }
+
+    this.brushPreviewGroup.visible = true;
+    this.brushPreviewGroup.position.set(preview.x + 0.5, preview.y + 0.5, preview.z + 0.5);
+    const scale = Math.max(0.65, preview.radius + 0.45);
+    this.brushPreviewGroup.scale.setScalar(scale);
+
+    if (this.brushPreviewMaterialId !== preview.material) {
+      this.brushPreviewMaterialId = preview.material;
+      const colorHex =
+        preview.material === MaterialId.Empty
+          ? ERASE_PREVIEW_HEX
+          : MATERIALS[preview.material].swatch;
+      this.brushPreviewFillMat?.color.set(colorHex);
+      this.brushPreviewWireMat?.color.set(colorHex);
+    }
+  }
+
   resize(width: number, height: number, dpr?: number): void {
     if (this.disposed) {
       return;
@@ -593,6 +658,30 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       this.groundMaterial = null;
     }
     this.groundMesh = null;
+
+    this.disposeBuildPlate();
+
+    if (this.brushPreviewGroup) {
+      this.scene?.remove(this.brushPreviewGroup);
+      this.brushPreviewGroup = null;
+    }
+    if (this.brushPreviewFillGeo) {
+      this.brushPreviewFillGeo.dispose();
+      this.brushPreviewFillGeo = null;
+    }
+    if (this.brushPreviewFillMat) {
+      this.brushPreviewFillMat.dispose();
+      this.brushPreviewFillMat = null;
+    }
+    if (this.brushPreviewWireGeo) {
+      this.brushPreviewWireGeo.dispose();
+      this.brushPreviewWireGeo = null;
+    }
+    if (this.brushPreviewWireMat) {
+      this.brushPreviewWireMat.dispose();
+      this.brushPreviewWireMat = null;
+    }
+    this.brushPreviewMaterialId = null;
 
     if (this.terrainMaterial) {
       this.terrainMaterial.dispose();
@@ -762,6 +851,42 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     debrisOverlay.attach(this.sceneContext);
     this.debrisOverlay = debrisOverlay;
 
+    // Lightweight translucent 3D brush preview sphere + wireframe shell (hidden until pointer hover).
+    const brushGroup = new THREE.Group();
+    brushGroup.name = "brush-preview";
+    brushGroup.visible = false;
+    brushGroup.renderOrder = 4;
+
+    const brushFillGeo = new THREE.IcosahedronGeometry(1, 2);
+    const brushFillMat = new THREE.MeshBasicMaterial({
+      color: MATERIALS[MaterialId.Sand].swatch,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+    });
+    const brushFillMesh = new THREE.Mesh(brushFillGeo, brushFillMat);
+    brushFillMesh.renderOrder = 4;
+
+    const brushWireBase = new THREE.IcosahedronGeometry(1, 1);
+    const brushWireGeo = new THREE.WireframeGeometry(brushWireBase);
+    brushWireBase.dispose();
+    const brushWireMat = new THREE.LineBasicMaterial({
+      color: MATERIALS[MaterialId.Sand].swatch,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+    });
+    const brushWireLines = new THREE.LineSegments(brushWireGeo, brushWireMat);
+    brushWireLines.renderOrder = 5;
+
+    brushGroup.add(brushFillMesh, brushWireLines);
+    scene.add(brushGroup);
+    this.brushPreviewGroup = brushGroup;
+    this.brushPreviewFillGeo = brushFillGeo;
+    this.brushPreviewFillMat = brushFillMat;
+    this.brushPreviewWireGeo = brushWireGeo;
+    this.brushPreviewWireMat = brushWireMat;
+
     this.fitSceneToWorld({
       width: DEFAULT_VOXEL_WORLD_WIDTH,
       height: DEFAULT_VOXEL_WORLD_HEIGHT,
@@ -790,6 +915,8 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       this.groundMesh.scale.set(floorSpan, 1, floorSpan);
     }
 
+    this.rebuildBuildPlate(world.width, world.depth);
+
     if (this.keyLight) {
       // Cross-lit from front-left-high relative to the front-right hero camera so strata walls
       // and craters catch strong directional relief and cast grounded shadows to the back-right.
@@ -813,6 +940,116 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       this.rimLight.target.position.set(cx, cy, cz);
       this.rimLight.target.updateMatrixWorld();
     }
+  }
+
+  private rebuildBuildPlate(width: number, depth: number): void {
+    if (!this.scene) {
+      return;
+    }
+    const key = `${width}x${depth}`;
+    if (this.buildPlateKey === key && this.buildPlateBorder && this.buildPlateGrid) {
+      return;
+    }
+    this.disposeBuildPlate();
+    this.buildPlateKey = key;
+
+    // Outer perimeter border framing the [0..width] x [0..depth] buildable voxel footprint.
+    const yBorder = 0.02;
+    const borderPositions = new Float32Array([
+      0,
+      yBorder,
+      0,
+      width,
+      yBorder,
+      0,
+      width,
+      yBorder,
+      0,
+      width,
+      yBorder,
+      depth,
+      width,
+      yBorder,
+      depth,
+      0,
+      yBorder,
+      depth,
+      0,
+      yBorder,
+      depth,
+      0,
+      yBorder,
+      0,
+    ]);
+    const borderGeo = new THREE.BufferGeometry();
+    borderGeo.setAttribute("position", new THREE.BufferAttribute(borderPositions, 3));
+    const borderMat = new THREE.LineBasicMaterial({
+      color: BUILD_PLATE_BORDER_HEX,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    });
+    const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+    borderLines.name = "build-plate-border";
+    this.scene.add(borderLines);
+    this.buildPlateBorder = borderLines;
+    this.buildPlateBorderGeometry = borderGeo;
+    this.buildPlateBorderMaterial = borderMat;
+
+    // Subtle interior 8-voxel grid lines revealed on Clear (C) or bedrock excavations.
+    const step = 8;
+    const yGrid = 0.012;
+    const gridCoords: number[] = [];
+    for (let x = step; x < width; x += step) {
+      gridCoords.push(x, yGrid, 0, x, yGrid, depth);
+    }
+    for (let z = step; z < depth; z += step) {
+      gridCoords.push(0, yGrid, z, width, yGrid, z);
+    }
+    if (gridCoords.length > 0) {
+      const gridGeo = new THREE.BufferGeometry();
+      gridGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(gridCoords), 3));
+      const gridMat = new THREE.LineBasicMaterial({
+        color: BUILD_PLATE_GRID_HEX,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+      });
+      const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+      gridLines.name = "build-plate-grid";
+      this.scene.add(gridLines);
+      this.buildPlateGrid = gridLines;
+      this.buildPlateGridGeometry = gridGeo;
+      this.buildPlateGridMaterial = gridMat;
+    }
+  }
+
+  private disposeBuildPlate(): void {
+    if (this.buildPlateBorder) {
+      this.scene?.remove(this.buildPlateBorder);
+      this.buildPlateBorder = null;
+    }
+    if (this.buildPlateBorderGeometry) {
+      this.buildPlateBorderGeometry.dispose();
+      this.buildPlateBorderGeometry = null;
+    }
+    if (this.buildPlateBorderMaterial) {
+      this.buildPlateBorderMaterial.dispose();
+      this.buildPlateBorderMaterial = null;
+    }
+    if (this.buildPlateGrid) {
+      this.scene?.remove(this.buildPlateGrid);
+      this.buildPlateGrid = null;
+    }
+    if (this.buildPlateGridGeometry) {
+      this.buildPlateGridGeometry.dispose();
+      this.buildPlateGridGeometry = null;
+    }
+    if (this.buildPlateGridMaterial) {
+      this.buildPlateGridMaterial.dispose();
+      this.buildPlateGridMaterial = null;
+    }
+    this.buildPlateKey = "";
   }
 
   private ensureWorldChunkStorage(world: VoxelWorld): void {

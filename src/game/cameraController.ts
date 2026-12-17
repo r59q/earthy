@@ -1,4 +1,8 @@
-import type { Vec3Like, VoxelWorldRenderer } from "../render/voxelRenderer.ts";
+import {
+  HERO_CAMERA_FRAMING,
+  type Vec3Like,
+  type VoxelWorldRenderer,
+} from "../render/voxelRenderer.ts";
 
 export interface WorldDimensions {
   readonly width: number;
@@ -26,8 +30,8 @@ export interface OrbitCameraOptions {
   maxElevation?: number;
 }
 
-const DEFAULT_HERO_AZIMUTH = 0.68;
-const DEFAULT_HERO_ELEVATION = 0.56;
+const DEFAULT_HERO_AZIMUTH: number = HERO_CAMERA_FRAMING.azimuth;
+const DEFAULT_HERO_ELEVATION: number = HERO_CAMERA_FRAMING.elevation;
 const DEFAULT_ROTATE_SPEED = 0.0065;
 const DEFAULT_ZOOM_SPEED = 0.0014;
 const DEFAULT_DAMPING_RATE = 14;
@@ -147,9 +151,9 @@ export class OrbitCameraController {
     const span = Math.max(world.width, world.height, world.depth, 1);
     this.homeAzimuth = DEFAULT_HERO_AZIMUTH;
     this.homeElevation = clamp(DEFAULT_HERO_ELEVATION, this.minElevation, this.maxElevation);
-    this.homeDistance = span * 1.86;
+    this.homeDistance = span * HERO_CAMERA_FRAMING.distanceSpanRatio;
     this.homeTargetX = world.width * 0.5;
-    this.homeTargetY = world.height * 0.14;
+    this.homeTargetY = world.height * HERO_CAMERA_FRAMING.targetYRatio;
     this.homeTargetZ = world.depth * 0.5;
 
     this.minDistance = Math.max(10, span * 0.35);
