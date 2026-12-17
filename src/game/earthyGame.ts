@@ -6,7 +6,7 @@ import {
   type VoxelRendererOptions,
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-import { Buggy } from "../sim/buggy.ts";
+import { Buggy, type BuggyStart } from "../sim/buggy.ts";
 import { MATERIALS, MaterialId } from "../sim/materials.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -90,7 +90,12 @@ export class EarthyGame {
   private readonly stepHz: number;
   private readonly onHudUpdate?: (snapshot: GameHudSnapshot) => void;
   private readonly onRendererFallback?: (reason: string) => void;
-  private drive: { buggy: Buggy; input: DrivingInput; overlay: BuggyMeshOverlay } | null = null;
+  private drive: {
+    start: BuggyStart;
+    buggy: Buggy;
+    input: DrivingInput;
+    overlay: BuggyMeshOverlay;
+  } | null = null;
 
   private readonly rayScratch: MutableRay3D = {
     origin: { x: 0, y: 0, z: 0 },
@@ -274,29 +279,33 @@ export class EarthyGame {
     }
   }
 
+  private spawnBuggy(start: BuggyStart): void {
+    this.endSession();
+    const buggy = new Buggy(this.world, start);
+    const overlay = new BuggyMeshOverlay(buggy);
+    this.drive = { start, buggy, input: new DrivingInput(), overlay };
+    this.renderer.addOverlay(overlay);
+    this.camera.followVehicle(buggy.chassis, true);
+  }
+
   private loadScene(scene: "drive" | "demo" | "empty"): void {
     if (this.disposed) {
       return;
     }
-    if (this.drive || scene === "drive") {
-      this.endSession();
-      if (scene !== "drive") {
+    if (scene === "drive") {
+      this.spawnBuggy(this.world.seedDrivingCourse().start);
+    } else {
+      if (this.drive) {
+        this.endSession();
         this.camera.configureForWorld(this.world, true);
       }
+      if (scene === "demo") {
+        this.world.seedDemoScene();
+      } else {
+        this.world.clear();
+      }
+      this.refreshHoverBrushPreview(false);
     }
-    if (scene === "drive") {
-      const { start } = this.world.seedDrivingCourse();
-      const buggy = new Buggy(this.world, start);
-      const overlay = new BuggyMeshOverlay(buggy);
-      this.drive = { buggy, input: new DrivingInput(), overlay };
-      this.renderer.addOverlay(overlay);
-      this.camera.followVehicle(buggy.chassis, true);
-    } else if (scene === "demo") {
-      this.world.seedDemoScene();
-    } else {
-      this.world.clear();
-    }
-    this.refreshHoverBrushPreview(false);
     this.camera.applyTo(this.renderer);
     this.renderer.render(this.world, 1);
     this.emitHudSnapshot(0, true);
@@ -335,7 +344,12 @@ export class EarthyGame {
     if (this.drive) {
       const { buggy, input } = this.drive;
       buggy.step(input, dtSeconds);
-      this.camera.followVehicle(buggy.chassis);
+      if (buggy.chassis.y < 0) {
+        // Off the finite course. Recover the vehicle without rewinding the world.
+        this.spawnBuggy(this.drive.start);
+      } else {
+        this.camera.followVehicle(buggy.chassis);
+      }
     }
   }
 

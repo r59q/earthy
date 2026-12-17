@@ -683,6 +683,26 @@ function createDrivingSession() {
 }
 
 describe("EarthyGame driving course", () => {
+  it("recovers at rest after driving off the edge without rewinding the world", () => {
+    const { game, mock, layout, runFrame, key } = createDrivingSession();
+    try {
+      game.toggleDrive();
+      const original = game.buggy;
+      key("s");
+      for (let time = 0; time <= 4000 && game.buggy === original; time += 20) {
+        runFrame(time);
+      }
+      expect(game.buggy).not.toBe(original);
+      expect(game.world.tick).toBeGreaterThan(50);
+      expect(mock.overlays.size).toBe(1);
+      game.stepOnce();
+      expect(game.buggy?.chassis.x).toBe(layout.start.x);
+      expect(game.buggy?.speed).toBe(0);
+    } finally {
+      game.dispose();
+    }
+  });
+
   it("renders a single live buggy and removes its overlay on every scene transition", () => {
     const { game, mock, key } = createDrivingSession();
     game.toggleDrive();
