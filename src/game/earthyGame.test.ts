@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  BrushPreviewState,
   CameraPose,
   MutableRay3D,
   Ray3D,
@@ -109,6 +110,7 @@ interface MockRendererHarness {
     target: Vec3Like | undefined;
   }>;
   resizeCalls: Array<{ width: number; height: number; dpr: number | undefined }>;
+  brushPreviews: Array<BrushPreviewState | null>;
   disposeSpy: ReturnType<typeof vi.fn>;
   frameWorldSpy: ReturnType<typeof vi.fn>;
   setClientRayResolver: (resolver: (clientX: number, clientY: number) => Ray3D | null) => void;
@@ -125,6 +127,7 @@ function createMockRenderer(
     target: Vec3Like | undefined;
   }> = [];
   const resizeCalls: Array<{ width: number; height: number; dpr: number | undefined }> = [];
+  const brushPreviews: Array<BrushPreviewState | null> = [];
 
   let cameraPose: { position: Vec3Like; target: Vec3Like; fov: number } = {
     position: { x: 100, y: 80, z: 100 },
@@ -222,6 +225,9 @@ function createMockRenderer(
     getSceneContext(): VoxelSceneContext | null {
       return null;
     },
+    setBrushPreview(preview: BrushPreviewState | null) {
+      brushPreviews.push(preview ? { ...preview } : null);
+    },
   };
 
   return {
@@ -229,6 +235,7 @@ function createMockRenderer(
     renderCalls,
     orbitCalls,
     resizeCalls,
+    brushPreviews,
     disposeSpy,
     frameWorldSpy,
     setClientRayResolver(resolver) {
@@ -553,6 +560,7 @@ describe("EarthyGame — 3D session controller", () => {
 
     // All canvas input listeners are registered before dispose and fully removed after dispose.
     expect(listeners.get("pointerdown")?.size).toBe(1);
+    expect(listeners.get("pointerleave")?.size).toBe(1);
     expect(listeners.get("wheel")?.size).toBe(1);
     expect(listeners.get("contextmenu")?.size).toBe(1);
 
@@ -565,7 +573,70 @@ describe("EarthyGame — 3D session controller", () => {
     expect(listeners.get("pointermove")?.size).toBe(0);
     expect(listeners.get("pointerup")?.size).toBe(0);
     expect(listeners.get("pointercancel")?.size).toBe(0);
+    expect(listeners.get("pointerleave")?.size).toBe(0);
     expect(listeners.get("wheel")?.size).toBe(0);
     expect(listeners.get("contextmenu")?.size).toBe(0);
+  });
+
+  it("updates 3D brush preview on hover and tool changes, and hides it during orbit or leave", () => {
+    stubAnimationFrames();
+    const { canvas, dispatch } = createMockCanvas();
+    const mock = createMockRenderer();
+
+    const game = new EarthyGame({
+      canvas,
+      width: 24,
+      height: 24,
+      depth: 24,
+      seed: 99,
+      renderer: mock.renderer,
+    });
+    game.clearWorld();
+    game.world.set(10, 5, 10, MaterialId.Stone);
+
+    mock.setClientRayResolver(() => ({
+      origin: { x: 10.5, y: 20, z: 10.5 },
+      direction: { x: 0, y: -1, z: 0 },
+    }));
+
+    // Hovering over the stone column places the additive brush preview on the top adjacent voxel.
+    dispatch("pointermove", { pointerId: 1, clientX: 200, clientY: 150 });
+    expect(mock.brushPreviews.at(-1)).toEqual({
+      x: 10,
+      y: 6,
+      z: 10,
+      radius: 3,
+      material: MaterialId.Sand,
+    });
+
+    // Changing brush radius or material refreshes the preview in place.
+    game.setBrushRadius(5);
+    expect(mock.brushPreviews.at(-1)).toEqual({
+      x: 10,
+      y: 6,
+      z: 10,
+      radius: 5,
+      material: MaterialId.Sand,
+    });
+
+    game.setMaterial(MaterialId.Empty);
+    expect(mock.brushPreviews.at(-1)).toEqual({
+      x: 10,
+      y: 5,
+      z: 10,
+      radius: 5,
+      material: MaterialId.Empty,
+    });
+
+    // Starting an orbit drag hides the brush preview; pointerleave also hides it.
+    dispatch("pointerdown", { pointerId: 2, button: 2, clientX: 200, clientY: 150 });
+    expect(mock.brushPreviews.at(-1)).toBeNull();
+    dispatch("pointerup", { pointerId: 2, button: 2, clientX: 200, clientY: 150 });
+    expect(mock.brushPreviews.at(-1)?.material).toBe(MaterialId.Empty);
+
+    dispatch("pointerleave", {});
+    expect(mock.brushPreviews.at(-1)).toBeNull();
+
+    game.dispose();
   });
 });
