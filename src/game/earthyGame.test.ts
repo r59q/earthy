@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
 import type {
   BrushPreviewState,
   CameraPose,
@@ -10,7 +11,9 @@ import type {
   VoxelSceneOverlay,
   VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
+import { Buggy } from "../sim/buggy.ts";
 import { MaterialId } from "../sim/materials.ts";
+import { computeDrivingCourseLayout } from "../sim/voxelCourse.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { EarthyGame, type GameHudSnapshot } from "./earthyGame.ts";
 
@@ -102,6 +105,7 @@ function createMockCanvas(width = 960, height = 600): MockCanvasHarness {
 
 interface MockRendererHarness {
   renderer: VoxelWorldRenderer;
+  overlays: Set<VoxelSceneOverlay>;
   renderCalls: Array<{ tick: number; alpha: number; particles: number }>;
   orbitCalls: Array<{
     azimuth: number;
@@ -128,6 +132,7 @@ function createMockRenderer(
   }> = [];
   const resizeCalls: Array<{ width: number; height: number; dpr: number | undefined }> = [];
   const brushPreviews: Array<BrushPreviewState | null> = [];
+  const overlays = new Set<VoxelSceneOverlay>();
 
   let cameraPose: { position: Vec3Like; target: Vec3Like; fov: number } = {
     position: { x: 100, y: 80, z: 100 },
@@ -157,6 +162,7 @@ function createMockRenderer(
     fallbackReason: options.fallbackReason ?? null,
     stats,
     render(world: VoxelWorld, alpha = 1) {
+      for (const overlay of overlays) overlay.update(world, alpha, 0);
       renderCalls.push({ tick: world.tick, alpha, particles: world.activeParticles });
     },
     resize(width: number, height: number, dpr?: number) {
@@ -220,8 +226,12 @@ function createMockRenderer(
       }
       return ray;
     },
-    addOverlay(_overlay: VoxelSceneOverlay) {},
-    removeOverlay(_overlay: VoxelSceneOverlay) {},
+    addOverlay(overlay: VoxelSceneOverlay) {
+      overlays.add(overlay);
+    },
+    removeOverlay(overlay: VoxelSceneOverlay) {
+      if (overlays.delete(overlay)) overlay.dispose();
+    },
     getSceneContext(): VoxelSceneContext | null {
       return null;
     },
@@ -232,6 +242,7 @@ function createMockRenderer(
 
   return {
     renderer,
+    overlays,
     renderCalls,
     orbitCalls,
     resizeCalls,
@@ -638,5 +649,232 @@ describe("EarthyGame — 3D session controller", () => {
     expect(mock.brushPreviews.at(-1)).toBeNull();
 
     game.dispose();
+  });
+});
+
+function createDrivingSession() {
+  const { runFrame } = stubAnimationFrames();
+  const browser = Object.assign(new EventTarget(), { document: new EventTarget() });
+  vi.stubGlobal("window", browser);
+  const surface = createMockCanvas();
+  const mock = createMockRenderer();
+  const snapshots: GameHudSnapshot[] = [];
+  const game = new EarthyGame({
+    canvas: surface.canvas,
+    width: 60,
+    height: 20,
+    depth: 24,
+    stepHz: 50,
+    seed: 777,
+    renderer: mock.renderer,
+    onHudUpdate: (snapshot) => snapshots.push(snapshot),
+  });
+  game.start();
+  const { width, height, depth, initialSeed } = game.world;
+  const layout = computeDrivingCourseLayout(width, height, depth, initialSeed);
+
+  function key(key: string, type = "keydown", repeat = false): boolean {
+    const event = Object.assign(new Event(type, { cancelable: true }), { key, repeat });
+    browser.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  return { game, mock, snapshots, layout, surface, browser, runFrame, key };
+}
+
+describe("EarthyGame driving course", () => {
+  it("recovers at rest after driving off the edge without rewinding the world", () => {
+    const { game, mock, layout, runFrame, key } = createDrivingSession();
+    try {
+      game.toggleDrive();
+      const original = game.buggy;
+      key("s");
+      for (let time = 0; time <= 4000 && game.buggy === original; time += 20) {
+        runFrame(time);
+      }
+      expect(game.buggy).not.toBe(original);
+      expect(game.world.tick).toBeGreaterThan(50);
+      expect(mock.overlays.size).toBe(1);
+      game.stepOnce();
+      expect(game.buggy?.chassis.x).toBe(layout.start.x);
+      expect(game.buggy?.speed).toBe(0);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("renders a single live buggy and removes its overlay on every scene transition", () => {
+    const { game, mock, key } = createDrivingSession();
+    game.toggleDrive();
+    const [overlay] = mock.overlays;
+    if (!(overlay instanceof BuggyMeshOverlay)) throw new Error("Missing buggy overlay");
+    const dispose = vi.spyOn(overlay, "dispose");
+    key("w");
+    key("a");
+    game.stepOnce();
+    expect(overlay.chassis.position.x).toBe(game.buggy?.chassis.x);
+    expect(overlay.wheels[0]?.rotation.z).toBeLessThan(0);
+    expect(overlay.wheels[0]?.rotation.y).toBeGreaterThan(0);
+    game.resetDemo();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(mock.overlays.has(overlay)).toBe(false);
+    expect(mock.overlays.size).toBe(1);
+    game.toggleDrive();
+    expect(mock.overlays.size).toBe(0);
+    game.toggleDrive();
+    game.clearWorld();
+    expect(mock.overlays.size).toBe(0);
+    game.toggleDrive();
+    game.dispose();
+    expect(mock.overlays.size).toBe(0);
+  });
+
+  it("uses the course start and advances the buggy only on fixed ticks, including paused Step", () => {
+    const { game, mock, snapshots, layout, runFrame, key } = createDrivingSession();
+    try {
+      expect(key("ArrowUp")).toBe(false);
+      game.toggleDrive();
+      const buggy = game.buggy;
+      expect(buggy).toBeInstanceOf(Buggy);
+      const reference = new Buggy(game.world, layout.start);
+      expect(buggy?.chassis).toEqual(reference.chassis);
+      expect(buggy?.wheels).toEqual(reference.wheels);
+      expect(game.world.boulder).toBeNull();
+      expect(key("ArrowUp")).toBe(true);
+      key("d");
+      runFrame(0);
+      runFrame(19);
+      expect(buggy?.speed).toBe(0);
+      runFrame(60);
+      const forwardRight = { throttle: 1, steer: 1, brake: 0 };
+      for (let i = 0; i < 3; i++) {
+        reference.step(forwardRight, 1 / 50);
+      }
+      expect(game.world.tick).toBe(3);
+      expect(buggy?.chassis).toEqual(reference.chassis);
+      expect(buggy?.wheels).toEqual(reference.wheels);
+      game.togglePaused();
+      runFrame(160);
+      expect(buggy?.speed).toBe(reference.speed);
+      expect(buggy?.wheels).toEqual(reference.wheels);
+      key("d", "keyup");
+      key("ArrowLeft");
+      game.stepOnce();
+      reference.step({ ...forwardRight, steer: -1 }, 1 / 50);
+      expect(game.world.tick).toBe(4);
+      expect(buggy?.wheels).toEqual(reference.wheels);
+      expect(mock.renderCalls.at(-1)?.alpha).toBe(1);
+      expect(snapshots.at(-1)?.drive?.speed).toBe(reference.speed);
+      key("ArrowUp", "keyup");
+      key("ArrowLeft", "keyup");
+      key("b");
+      game.stepOnce();
+      expect(buggy?.speed).toBeLessThan(reference.speed);
+      expect(buggy?.wheels[0].steering).toBe(0);
+      game.stepOnce();
+      expect(buggy?.speed).toBe(0);
+      key("b", "keyup");
+      key("s");
+      game.stepOnce();
+      expect(buggy?.speed).toBeLessThan(0);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("follows both live axle transitions with orbit, zoom and view reset available", () => {
+    const { game, mock, layout, surface, runFrame, key } = createDrivingSession();
+    try {
+      game.toggleDrive();
+      const buggy = game.buggy;
+      if (!buggy) throw new Error("Missing drive");
+      const home = game.camera.current;
+      surface.dispatch("pointerdown", { button: 0, pointerId: 5, clientX: 200, clientY: 200 });
+      surface.dispatch("pointermove", { pointerId: 5, clientX: 260, clientY: 180 });
+      surface.dispatch("pointerup", { pointerId: 5 });
+      surface.dispatch("wheel", { deltaY: -120, deltaMode: 0 });
+      expect(game.camera.desired.distance).toBeLessThan(home.distance);
+      expect(game.camera.desired.azimuth).toBeLessThan(home.azimuth);
+      expect(mock.brushPreviews.at(-1)).toBeNull();
+
+      key("w");
+      let time = 0;
+      runFrame(time);
+      for (const boundary of layout.boundaries) {
+        while (buggy.wheels[0].x < boundary.x && time < 8000) {
+          time += 20;
+          runFrame(time);
+        }
+        expect(buggy.wheels.map((w) => w.material)).toEqual([
+          boundary.toMaterial,
+          boundary.toMaterial,
+          boundary.fromMaterial,
+          boundary.fromMaterial,
+        ]);
+        const { x, y, z } = buggy.chassis;
+        expect(mock.orbitCalls.at(-1)?.target).toEqual({ x, y, z });
+      }
+      game.resetView(true);
+      expect(game.camera.current).toEqual({
+        ...home,
+        target: { x: buggy.chassis.x, y: buggy.chassis.y, z: buggy.chassis.z },
+      });
+      key("a");
+      game.stepOnce();
+      expect(game.camera.current.azimuth).toBeCloseTo(home.azimuth - buggy.chassis.heading);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("drops held commands on lost focus, reset, exit, clear and disposal", () => {
+    const { game, snapshots, surface, browser, key } = createDrivingSession();
+    const sandboxView = game.camera.current;
+    surface.dispatch("pointerdown", { button: 0, pointerId: 2, clientX: 3, clientY: 5 });
+    game.toggleDrive();
+    expect(surface.releasePointerCapture).toHaveBeenCalledWith(2);
+    const start = { ...game.buggy?.chassis };
+    const cells = game.world.cells.slice();
+    key("w");
+    key("a");
+    browser.dispatchEvent(new Event("blur"));
+    key("w", "keydown", true);
+    game.stepOnce();
+    expect(game.buggy?.chassis).toEqual(start);
+    expect(game.buggy?.wheels[0].steering).toBe(0);
+    key("s");
+    browser.document.dispatchEvent(new Event("visibilitychange"));
+    game.stepOnce();
+    expect(game.buggy?.speed).toBe(0);
+    key("w");
+    game.stepOnce();
+    expect(game.buggy?.speed).toBeGreaterThan(0);
+    game.resetDemo();
+    expect(snapshots.at(-1)?.paused).toBe(true);
+    expect(game.world.tick).toBe(0);
+    expect(game.world.cells).toEqual(cells);
+    game.stepOnce();
+    expect(game.buggy?.chassis).toEqual(start);
+    key("w");
+    game.toggleDrive();
+    expect(game.buggy).toBeNull();
+    expect(game.world.boulder).not.toBeNull();
+    expect(game.camera.current).toEqual(sandboxView);
+    expect(key("ArrowUp")).toBe(false);
+    game.toggleDrive();
+    game.stepOnce();
+    expect(game.buggy?.speed).toBe(0);
+    key("a");
+    game.clearWorld();
+    expect(game.buggy).toBeNull();
+    expect(game.world.activeParticles).toBe(0);
+    expect(snapshots.at(-1)?.drive).toBeNull();
+    expect(key("a")).toBe(false);
+    surface.dispatch("pointerdown", { button: 0, pointerId: 3 });
+    expect(surface.canvas.dataset.interaction).toBe("paint");
+    game.toggleDrive();
+    game.dispose();
+    expect(game.buggy).toBeNull();
+    expect(key("ArrowRight")).toBe(false);
   });
 });

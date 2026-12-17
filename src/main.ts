@@ -1,6 +1,6 @@
 import "./style.css";
 import { EarthyGame, type GameHudSnapshot } from "./game/earthyGame.ts";
-import { BRUSH_MATERIALS, type MaterialId } from "./sim/materials.ts";
+import { BRUSH_MATERIALS, MATERIALS, MaterialId } from "./sim/materials.ts";
 
 function queryRequired<T extends Element>(selector: string): T {
   const el = document.querySelector<T>(selector);
@@ -11,6 +11,10 @@ function queryRequired<T extends Element>(selector: string): T {
 }
 
 const canvas = queryRequired<HTMLCanvasElement>("#sim-canvas");
+const sceneButton = queryRequired<HTMLButtonElement>("#btn-scene");
+const sandboxTools = queryRequired<HTMLDivElement>("#sandbox-tools");
+const driveControls = queryRequired<HTMLDivElement>("#drive-controls");
+const stageHint = queryRequired<HTMLDivElement>("#stage-hint");
 const materialGroup = queryRequired<HTMLFieldSetElement>("#material-group");
 const brushSlider = queryRequired<HTMLInputElement>("#brush-size");
 const brushValue = queryRequired<HTMLSpanElement>("#brush-size-value");
@@ -64,7 +68,20 @@ function hideRendererFallback(): void {
   fallbackReasonText.textContent = "";
 }
 
+let previousDriving: boolean | undefined;
+
 function updateHud(snapshot: GameHudSnapshot): void {
+  const driving = snapshot.drive !== null;
+  if (previousDriving !== driving) {
+    previousDriving = driving;
+    sandboxTools.hidden = driving;
+    driveControls.hidden = !driving;
+    sceneButton.textContent = driving ? "Boulder demo" : "Drive buggy";
+    canvas.classList.toggle("driving", driving);
+    stageHint.textContent = driving
+      ? "Drag to orbit · Wheel zoom · V reset view · R restart drive"
+      : "Left-drag paint · Right-drag or Alt-drag orbit · Wheel zoom · V reset view";
+  }
   for (const [id, button] of materialButtons) {
     const active = id === snapshot.material;
     button.classList.toggle("is-active", active);
@@ -89,8 +106,15 @@ function updateHud(snapshot: GameHudSnapshot): void {
     : snapshot.fps > 0
       ? `${Math.round(snapshot.fps)} FPS`
       : "-- FPS";
-  const countDisplay = snapshot.activeParticles.toLocaleString("en-US");
-  statsText.textContent = `${fpsDisplay} · ${countDisplay} voxels · ${snapshot.width}×${snapshot.height}×${snapshot.depth}`;
+  if (snapshot.drive) {
+    const surfaces = Array.from(new Set(snapshot.drive.contacts), (id) =>
+      id === MaterialId.Empty ? "Air" : MATERIALS[id].label,
+    );
+    statsText.textContent = `${fpsDisplay} · ${snapshot.drive.speed.toFixed(1)} vx/s · ${surfaces.join(" + ")}`;
+  } else {
+    const countDisplay = snapshot.activeParticles.toLocaleString("en-US");
+    statsText.textContent = `${fpsDisplay} · ${countDisplay} voxels · ${snapshot.width}×${snapshot.height}×${snapshot.depth}`;
+  }
 }
 
 const game = new EarthyGame({
@@ -98,6 +122,8 @@ const game = new EarthyGame({
   onHudUpdate: updateHud,
   onRendererFallback: showRendererFallback,
 });
+
+sceneButton.addEventListener("click", () => game.toggleDrive(), { signal });
 
 for (const [id, button] of materialButtons) {
   button.addEventListener("click", () => game.setMaterial(id), { signal });
@@ -161,16 +187,22 @@ window.addEventListener(
       return;
     }
 
-    const mappedMaterial = shortcutToMaterial.get(event.key);
-    if (mappedMaterial !== undefined) {
-      game.setMaterial(mappedMaterial);
-      return;
+    if (!game.buggy) {
+      const mappedMaterial = shortcutToMaterial.get(event.key);
+      if (mappedMaterial !== undefined) {
+        game.setMaterial(mappedMaterial);
+        return;
+      }
+      if (event.key === "[" || event.key === "]") {
+        game.setBrushRadius(game.radius + (event.key === "[" ? -1 : 1));
+        return;
+      }
     }
 
     switch (event.key.toLowerCase()) {
       case " ":
         event.preventDefault();
-        game.togglePaused();
+        if (!event.repeat) game.togglePaused();
         break;
       case ".":
         game.stepOnce();
@@ -184,12 +216,6 @@ window.addEventListener(
       case "v":
       case "0":
         game.resetView();
-        break;
-      case "[":
-        game.setBrushRadius(game.radius - 1);
-        break;
-      case "]":
-        game.setBrushRadius(game.radius + 1);
         break;
     }
   },

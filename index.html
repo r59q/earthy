@@ -18,7 +18,8 @@
             <span class="brand-dot" aria-hidden="true"></span>
             Earthy
           </span>
-          <span class="brand-subtitle">3D Voxel Sandbox · Press R to reset</span>
+          <button id="btn-scene" class="action-btn" type="button">Drive buggy</button>
+          <span class="brand-subtitle">Press R to reset</span>
         </div>
         <span id="hud-stats" class="stats-pill" aria-live="off">-- FPS</span>
       </header>
@@ -35,32 +36,38 @@
               <p id="webgl-fallback-reason" class="stage-fallback-reason"></p>
             </div>
           </div>
-          <div class="stage-hint">
-            Left-drag paint · Right-drag or Alt-drag orbit · Wheel zoom · V reset view
-          </div>
+          <div class="stage-hint" id="stage-hint"></div>
         </div>
       </main>
 
       <div class="dock" role="toolbar" aria-label="Simulation controls">
-        <fieldset id="material-group" class="dock-group">
-          <legend class="sr-only">Materials</legend>
-        </fieldset>
+        <div id="sandbox-tools" class="dock-group">
+          <fieldset id="material-group" class="dock-group">
+            <legend class="sr-only">Materials</legend>
+          </fieldset>
 
-        <span class="dock-divider" aria-hidden="true"></span>
+          <span class="dock-divider" aria-hidden="true"></span>
 
-        <label class="brush-control" for="brush-size">
-          <span>Brush</span>
-          <input
-            id="brush-size"
-            class="brush-slider"
-            type="range"
-            min="1"
-            max="8"
-            step="1"
-            value="3"
-          />
-          <span id="brush-size-value" class="brush-value">3 vx</span>
-        </label>
+          <label class="brush-control" for="brush-size">
+            <span>Brush</span>
+            <input
+              id="brush-size"
+              class="brush-slider"
+              type="range"
+              min="1"
+              max="8"
+              step="1"
+              value="3"
+            />
+            <span id="brush-size-value" class="brush-value">3 vx</span>
+          </label>
+        </div>
+        <div id="drive-controls" class="dock-group" hidden>
+          <span><kbd>W</kbd> Accelerate</span>
+          <span><kbd>B</kbd> Brake</span>
+          <span><kbd>S</kbd> Reverse</span>
+          <span><kbd>A</kbd> <kbd>D</kbd> Steer left / right</span>
+        </div>
 
         <span class="dock-divider" aria-hidden="true"></span>
 
@@ -72,7 +79,7 @@
           <button id="btn-step" class="action-btn" type="button" title="Step one tick (.)">
             Step
           </button>
-          <button id="btn-reset" class="action-btn" type="button" title="Reset boulder drop (R)">
+          <button id="btn-reset" class="action-btn" type="button" title="Reset current scene (R)">
             Reset
           </button>
           <button id="btn-clear" class="action-btn" type="button" title="Clear world (C)">

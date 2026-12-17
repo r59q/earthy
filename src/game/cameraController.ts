@@ -32,6 +32,7 @@ export interface OrbitCameraOptions {
 
 const DEFAULT_HERO_AZIMUTH: number = HERO_CAMERA_FRAMING.azimuth;
 const DEFAULT_HERO_ELEVATION: number = HERO_CAMERA_FRAMING.elevation;
+const DRIVE_AZIMUTH = -0.8;
 const DEFAULT_ROTATE_SPEED = 0.0065;
 const DEFAULT_ZOOM_SPEED = 0.0014;
 const DEFAULT_DAMPING_RATE = 14;
@@ -159,16 +160,41 @@ export class OrbitCameraController {
     this.minDistance = Math.max(10, span * 0.35);
     this.maxDistance = Math.max(this.homeDistance * 1.5, span * 3.2);
 
-    this.desiredAzimuth = this.homeAzimuth;
-    this.desiredElevation = this.homeElevation;
-    this.desiredDistance = clamp(this.homeDistance, this.minDistance, this.maxDistance);
-    this.desiredTargetX = this.homeTargetX;
-    this.desiredTargetY = this.homeTargetY;
-    this.desiredTargetZ = this.homeTargetZ;
+    this.resetView(snap);
+  }
 
-    if (snap) {
-      this.snapToDesired();
+  /** Keep the orbit relative to the chassis so dragging and zooming still work in motion. */
+  followVehicle(body: Vec3Like & { heading: number }, initial = false): void {
+    // Orbit azimuth runs from +Z toward +X, opposite the vehicle's heading.
+    const azimuth = DRIVE_AZIMUTH - body.heading;
+    const turn = azimuth - this.homeAzimuth;
+    if (
+      !initial &&
+      turn === 0 &&
+      body.x === this.targetX &&
+      body.y === this.targetY &&
+      body.z === this.targetZ
+    ) {
+      return;
     }
+    this.homeAzimuth = azimuth;
+    this.homeTargetX = body.x;
+    this.homeTargetY = body.y;
+    this.homeTargetZ = body.z;
+    if (initial) {
+      this.minDistance = 5;
+      this.maxDistance = 32;
+      this.homeDistance = 9;
+      this.homeElevation = clamp(0.28, this.minElevation, this.maxElevation);
+      this.resetView(true);
+      return;
+    }
+
+    this.azimuth += turn;
+    this.desiredAzimuth += turn;
+    this.targetX = this.desiredTargetX = body.x;
+    this.targetY = this.desiredTargetY = body.y;
+    this.targetZ = this.desiredTargetZ = body.z;
     this.dirty = true;
   }
 
@@ -201,7 +227,7 @@ export class OrbitCameraController {
     this.dirty = true;
   }
 
-  /** Reset camera to the default hero diorama viewpoint (smoothly eased by default). */
+  /** Return to the current scene's home view (smoothly eased by default). */
   resetView(immediate = false): void {
     this.desiredAzimuth = immediate
       ? this.homeAzimuth
