@@ -76,6 +76,10 @@ describe("ThreeVoxelWorldRenderer — fallback, camera hooks, ray unprojection, 
     expect(renderer.isFallback).toBe(true);
     expect(renderer.fallbackReason).toMatch(/WebGL2/i);
     expect(renderer.getSceneContext()).toBeNull();
+    expect(renderer.stats.boulderVisible).toBe(false);
+    expect(renderer.stats.activeClodInstances).toBe(0);
+    expect(renderer.stats.activeEjectaInstances).toBe(0);
+    expect(renderer.stats.activeDustInstances).toBe(0);
     expect(onFallback).toHaveBeenCalledTimes(1);
     expect(dataset.renderFallback).toBe("true");
     expect(attributes.get("aria-label")).toMatch(/WebGL2/i);
