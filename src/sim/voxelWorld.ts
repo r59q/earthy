@@ -263,6 +263,22 @@ export class VoxelWorld implements VoxelDebrisHost {
     return this.debris.dustCount;
   }
 
+  /** Emit a short-lived visual dust/spray particle into the debris pool without mutating voxels. */
+  spawnDust(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    material: MaterialId,
+    shade: number,
+    size: number,
+    maxAge: number,
+  ): void {
+    this.debris.spawnDust(x, y, z, vx, vy, vz, material, shade, size, maxAge);
+  }
+
   /** True while impact ejecta, clods, dust, rim slumping, or post-contact boulder settling is active. */
   get isSettling(): boolean {
     const rock = this.demoBoulder;
