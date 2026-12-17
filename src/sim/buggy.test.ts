@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Buggy, type DrivingCommand } from "./buggy.ts";
+import { Buggy, type DrivingCommand, emitBuggyTireSpray } from "./buggy.ts";
 import { MaterialId } from "./materials.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
 
@@ -231,5 +231,100 @@ describe("Buggy tire contact", () => {
         true,
       );
     }
+  });
+});
+
+describe("Buggy tire spray", () => {
+  it("emits more spray on sand than grass, stays clean cruising on stone, and scuffs when braking", () => {
+    function collectSpray(material: MaterialId, command: DrivingCommand, ticks: number) {
+      const world = flatWorld(material);
+      const beforeCells = world.cells.slice();
+      const buggy = new Buggy(world, START);
+      let spawned = 0;
+      const materials = new Set<MaterialId>();
+
+      const spyTarget = {
+        nextFloat: () => world.nextFloat(),
+        nextInt: (max: number) => world.nextInt(max),
+        spawnDust: (
+          x: number,
+          y: number,
+          z: number,
+          vx: number,
+          vy: number,
+          vz: number,
+          mat: MaterialId,
+          shade: number,
+          size: number,
+          maxAge: number,
+        ) => {
+          spawned += 1;
+          materials.add(mat);
+          world.spawnDust(x, y, z, vx, vy, vz, mat, shade, size, maxAge);
+        },
+      };
+
+      for (let i = 0; i < ticks; i += 1) {
+        buggy.step(command);
+        emitBuggyTireSpray(spyTarget, buggy, command);
+      }
+      expect(world.cells).toEqual(beforeCells);
+      return { world, buggy, spawned, materials };
+    }
+
+    const sand = collectSpray(MaterialId.Sand, FORWARD, 45);
+    const grass = collectSpray(MaterialId.Grass, FORWARD, 45);
+    const stone = collectSpray(MaterialId.Stone, FORWARD, 45);
+
+    expect(sand.spawned).toBeGreaterThan(grass.spawned);
+    expect(grass.spawned).toBeGreaterThan(0);
+    expect(stone.spawned).toBe(0);
+    expect(sand.materials).toEqual(new Set([MaterialId.Sand]));
+    expect(grass.materials.has(MaterialId.Grass)).toBe(true);
+
+    // Braking on stone from speed produces light stone scuff dust.
+    const stoneBeforeBrake = stone.world.dustCount;
+    for (let i = 0; i < 12; i += 1) {
+      stone.buggy.step(BRAKE);
+      emitBuggyTireSpray(stone.world, stone.buggy, BRAKE);
+    }
+    expect(stone.world.dustCount).toBeGreaterThan(stoneBeforeBrake);
+    expect(stone.world.dust.material[0]).toBe(MaterialId.Stone);
+  });
+
+  it("emits nothing at rest or in air and replays deterministically", () => {
+    const worldA = flatWorld(MaterialId.Sand);
+    const worldB = flatWorld(MaterialId.Sand);
+    const a = new Buggy(worldA, START);
+    const b = new Buggy(worldB, START);
+
+    const idle: DrivingCommand = { throttle: 0, brake: 0, steer: 0 };
+    emitBuggyTireSpray(worldA, a, idle);
+    expect(worldA.dustCount).toBe(0);
+
+    // Airborne over empty world emits nothing even under throttle.
+    const empty = new VoxelWorld(16, 8, 16);
+    const falling = new Buggy(empty, START);
+    falling.step(FORWARD);
+    emitBuggyTireSpray(empty, falling, FORWARD);
+    expect(empty.dustCount).toBe(0);
+
+    for (let i = 0; i < 20; i += 1) {
+      worldA.step();
+      a.step(FORWARD);
+      emitBuggyTireSpray(worldA, a, FORWARD);
+
+      worldB.step();
+      b.step(FORWARD);
+      emitBuggyTireSpray(worldB, b, FORWARD);
+    }
+    expect(worldA.dustCount).toBeGreaterThan(0);
+    expect(worldA.dustCount).toBe(worldB.dustCount);
+    expect(worldA.dust.x.slice(0, worldA.dustCount)).toEqual(
+      worldB.dust.x.slice(0, worldB.dustCount),
+    );
+    expect(worldA.dust.material.slice(0, worldA.dustCount)).toEqual(
+      worldB.dust.material.slice(0, worldB.dustCount),
+    );
   });
 });

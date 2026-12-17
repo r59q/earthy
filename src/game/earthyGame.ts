@@ -6,7 +6,7 @@ import {
   type VoxelRendererOptions,
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-import { Buggy, type BuggyStart } from "../sim/buggy.ts";
+import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
 import { MATERIALS, MaterialId } from "../sim/materials.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -347,7 +347,9 @@ export class EarthyGame {
       if (buggy.chassis.y < 0) {
         // Off the finite course. Recover the vehicle without rewinding the world.
         this.spawnBuggy(this.drive.start);
+        this.emitHudSnapshot(0, true);
       } else {
+        emitBuggyTireSpray(this.world, buggy, input, dtSeconds);
         this.camera.followVehicle(buggy.chassis);
       }
     }

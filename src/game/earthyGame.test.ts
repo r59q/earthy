@@ -684,7 +684,7 @@ function createDrivingSession() {
 
 describe("EarthyGame driving course", () => {
   it("recovers at rest after driving off the edge without rewinding the world", () => {
-    const { game, mock, layout, runFrame, key } = createDrivingSession();
+    const { game, mock, snapshots, layout, runFrame, key } = createDrivingSession();
     try {
       game.toggleDrive();
       const original = game.buggy;
@@ -695,6 +695,7 @@ describe("EarthyGame driving course", () => {
       expect(game.buggy).not.toBe(original);
       expect(game.world.tick).toBeGreaterThan(50);
       expect(mock.overlays.size).toBe(1);
+      expect(snapshots.at(-1)?.drive?.speed).toBe(0);
       game.stepOnce();
       expect(game.buggy?.chassis.x).toBe(layout.start.x);
       expect(game.buggy?.speed).toBe(0);
@@ -876,5 +877,32 @@ describe("EarthyGame driving course", () => {
     game.dispose();
     expect(game.buggy).toBeNull();
     expect(key("ArrowRight")).toBe(false);
+  });
+
+  it("emits live tire spray while driving and clears it on reset and scene exit", () => {
+    const { game, runFrame, key } = createDrivingSession();
+    try {
+      game.toggleDrive();
+      expect(game.world.dustCount).toBe(0);
+      key("w");
+      for (let time = 0; time <= 1600; time += 20) {
+        runFrame(time);
+      }
+      expect(game.world.dustCount).toBeGreaterThan(0);
+
+      game.resetDemo();
+      expect(game.world.dustCount).toBe(0);
+
+      key("w");
+      for (let time = 1620; time <= 2600; time += 20) {
+        runFrame(time);
+      }
+      expect(game.world.dustCount).toBeGreaterThan(0);
+
+      game.toggleDrive();
+      expect(game.world.dustCount).toBe(0);
+    } finally {
+      game.dispose();
+    }
   });
 });

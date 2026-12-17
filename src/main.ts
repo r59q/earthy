@@ -110,7 +110,8 @@ function updateHud(snapshot: GameHudSnapshot): void {
     const surfaces = Array.from(new Set(snapshot.drive.contacts), (id) =>
       id === MaterialId.Empty ? "Air" : MATERIALS[id].label,
     );
-    statsText.textContent = `${fpsDisplay} · ${snapshot.drive.speed.toFixed(1)} vx/s · ${surfaces.join(" + ")}`;
+    const speed = Math.abs(snapshot.drive.speed) < 0.05 ? 0 : snapshot.drive.speed;
+    statsText.textContent = `${fpsDisplay} · ${speed.toFixed(1)} vx/s · ${surfaces.join(" + ")}`;
   } else {
     const countDisplay = snapshot.activeParticles.toLocaleString("en-US");
     statsText.textContent = `${fpsDisplay} · ${countDisplay} voxels · ${snapshot.width}×${snapshot.height}×${snapshot.depth}`;
