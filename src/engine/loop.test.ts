@@ -86,28 +86,38 @@ describe("FixedTimestepLoop", () => {
     loop.stop();
   });
 
-  it("skips simulation updates while paused and supports single-stepping", () => {
+  it("skips simulation updates while paused, forwards interpolation alpha, and supports single-stepping", () => {
     const manual = createManualScheduler();
     let updateCount = 0;
+    const alphas: number[] = [];
 
     const loop = new FixedTimestepLoop(
       {
         update: () => {
           updateCount += 1;
         },
-        render: () => {},
+        render: (alpha) => {
+          alphas.push(alpha);
+        },
       },
-      { stepHz: 60, scheduler: manual.scheduler },
+      { stepHz: 50, scheduler: manual.scheduler },
     );
 
     loop.start();
-    loop.setPaused(true);
     manual.tick(0);
-    manual.tick(100);
+    // 10ms elapsed at 50Hz (20ms/step) -> fractional alpha = 0.5 with 0 simulation steps.
+    manual.tick(10);
     expect(updateCount).toBe(0);
+    expect(alphas.at(-1)).toBeCloseTo(0.5, 6);
+
+    loop.setPaused(true);
+    manual.tick(110);
+    expect(updateCount).toBe(0);
+    expect(alphas.at(-1)).toBe(1);
 
     loop.stepOnce();
     expect(updateCount).toBe(1);
+    expect(alphas.at(-1)).toBe(1);
 
     loop.togglePaused();
     expect(loop.isPaused).toBe(false);

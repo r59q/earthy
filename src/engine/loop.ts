@@ -7,6 +7,8 @@ export interface LoopStats {
   fps: number;
   stepsLastFrame: number;
   paused: boolean;
+  /** Clamped frame delta in seconds from the scheduler timestamp (0 on the initial frame). */
+  frameDeltaSeconds: number;
 }
 
 export interface LoopScheduler {
@@ -101,13 +103,14 @@ export class FixedTimestepLoop {
     return this.paused;
   }
 
-  /** Advance exactly one fixed simulation tick and render immediately. */
+  /** Advance exactly one fixed simulation tick and render the new authoritative state immediately. */
   stepOnce(): void {
     this.callbacks.update(this.stepSeconds);
-    this.callbacks.render(0, {
+    this.callbacks.render(1, {
       fps: this.smoothedFps,
       stepsLastFrame: 1,
       paused: this.paused,
+      frameDeltaSeconds: this.stepSeconds,
     });
   }
 
@@ -117,8 +120,10 @@ export class FixedTimestepLoop {
     }
 
     let steps = 0;
+    let frameDeltaSeconds = 0;
     if (this.lastTimestampMs !== null) {
       const rawDeltaMs = Math.max(0, timestampMs - this.lastTimestampMs);
+      frameDeltaSeconds = Math.min(rawDeltaMs, this.maxDeltaMs) * 0.001;
       if (rawDeltaMs > 0) {
         const instantFps = 1000 / rawDeltaMs;
         this.smoothedFps =
@@ -142,12 +147,13 @@ export class FixedTimestepLoop {
     }
 
     this.lastTimestampMs = timestampMs;
-    const alpha = this.paused ? 0 : this.accumulatorMs / this.stepMs;
+    const alpha = this.paused ? 1 : this.accumulatorMs / this.stepMs;
 
     this.callbacks.render(alpha, {
       fps: this.smoothedFps,
       stepsLastFrame: steps,
       paused: this.paused,
+      frameDeltaSeconds,
     });
 
     this.rafHandle = this.scheduler.requestFrame(this.onFrame);

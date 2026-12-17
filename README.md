@@ -1,8 +1,8 @@
 # Earthy
 
-**Earthy** is a browser-based voxel and particle simulation sandbox exploring material science, emergent physics, and crisp arcade feel.
+**Earthy** is a browser-based 3D voxel and particle simulation sandbox exploring material science, emergent physical interactions, and crisp arcade feel.
 
-On launch, a boulder falls onto a square of grass, earth, clay and stone. It punches through the soft grass and earth, launches layered ballistic ejecta onto the crater rims, and embeds in the denser clay above the stone bedrock. The scene stays interactive after the debris settles. Reset starts a fresh drop and preserves the current pause state. Clear removes the entire scene so you can paint on an empty canvas.
+On launch, a sculpted 3D boulder falls onto a stratified 3D diorama of grass, earth, clay, and stone. It punches through the soft grass and earth, carves an irregular 3D crater while launching tumbling multi-voxel clods, ballistic ejecta, and dust clouds onto the rims, and embeds in the denser clay above intact stone bedrock. The scene stays live and interactive after settling: orbit around the crater to inspect exposed strata, pour 3D sand or water, sculpt stone, or carve beneath the resting boulder. Reset starts a fresh drop while preserving the current camera angle and pause state. Clear removes the entire scene so you can paint onto an empty 3D stage.
 
 ## Quick Start
 
@@ -17,16 +17,18 @@ Open the local URL printed by Vite (by default `http://localhost:5173`).
 
 ## Controls
 
-| Input                 | Action                              |
-| --------------------- | ----------------------------------- |
-| Left-click & drag     | Paint selected material             |
-| Right-click & drag    | Erase particles                     |
-| `1` / `2` / `3` / `4` | Select Sand / Water / Stone / Erase |
-| `[` / `]`             | Decrease / increase brush size      |
-| `Space`               | Pause or resume simulation          |
-| `.`                   | Step forward one simulation tick    |
-| `R`                   | Reset the boulder drop              |
-| `C`                   | Clear the world                     |
+| Input                                       | Action                                      |
+| ------------------------------------------- | ------------------------------------------- |
+| Left-click & drag                           | Apply active 3D brush (paint or erase)      |
+| Right-drag, Middle-drag, or Alt + Left-drag | Smoothly orbit 3D camera around the diorama |
+| Mouse wheel                                 | Zoom 3D camera in / out                     |
+| `V` / `0`                                   | Reset camera to default hero diorama angle  |
+| `1` / `2` / `3` / `4`                       | Select Sand / Water / Stone / Erase         |
+| `[` / `]`                                   | Decrease / increase 3D brush voxel radius   |
+| `Space`                                     | Pause or resume simulation                  |
+| `.`                                         | Step forward one simulation tick            |
+| `R`                                         | Reset the 3D boulder drop                   |
+| `C`                                         | Clear the 3D world                          |
 
 ## Scripts
 
@@ -62,12 +64,12 @@ earthy/
 ├── docker-compose.yml  # Production service attached to external `proxy` network
 ├── index.html          # Browser entry shell
 ├── src/
-│   ├── engine/         # Fixed-timestep simulation loop
-│   ├── sim/            # Material specs & cellular particle world (DOM-free)
-│   ├── render/         # Decoupled Canvas2D pixel-buffer renderer
-│   ├── game/           # Interactive sandbox controller & pointer input
-│   ├── main.ts         # Thin bootstrap & HUD wiring
-│   └── style.css       # Clean dark studio UI styling
+│   ├── engine/         # Fixed-timestep simulation loop (DOM-free)
+│   ├── sim/            # Material specs, 3D voxel world, terrain, debris, & boulder physics (DOM-free)
+│   ├── render/         # Decoupled Three.js WebGL2 chunked voxel, boulder, & instanced debris renderer
+│   ├── game/           # Interactive 3D session controller, orbit camera, & 3D DDA raycasting
+│   ├── main.ts         # Thin browser bootstrap, HUD bindings, & HMR cleanup
+│   └── style.css       # Minimal dark studio UI styling & responsive 3D viewport
 ├── biome.json          # Linter and formatter config
 ├── tsconfig.json       # Strict TypeScript config
 └── vite.config.ts      # Vite and Vitest config

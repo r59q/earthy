@@ -18,7 +18,13 @@ const pauseButton = queryRequired<HTMLButtonElement>("#btn-pause");
 const stepButton = queryRequired<HTMLButtonElement>("#btn-step");
 const resetButton = queryRequired<HTMLButtonElement>("#btn-reset");
 const clearButton = queryRequired<HTMLButtonElement>("#btn-clear");
+const viewButton = queryRequired<HTMLButtonElement>("#btn-view");
 const statsText = queryRequired<HTMLSpanElement>("#hud-stats");
+const fallbackBanner = queryRequired<HTMLDivElement>("#webgl-fallback");
+const fallbackReasonText = queryRequired<HTMLParagraphElement>("#webgl-fallback-reason");
+
+const uiAbortController = new AbortController();
+const { signal } = uiAbortController;
 
 const materialButtons = new Map<MaterialId, HTMLButtonElement>();
 const shortcutToMaterial = new Map<string, MaterialId>();
@@ -48,6 +54,16 @@ for (const spec of BRUSH_MATERIALS) {
   shortcutToMaterial.set(spec.shortcut, spec.id);
 }
 
+function showRendererFallback(reason: string): void {
+  fallbackReasonText.textContent = reason;
+  fallbackBanner.hidden = false;
+}
+
+function hideRendererFallback(): void {
+  fallbackBanner.hidden = true;
+  fallbackReasonText.textContent = "";
+}
+
 function updateHud(snapshot: GameHudSnapshot): void {
   for (const [id, button] of materialButtons) {
     const active = id === snapshot.material;
@@ -56,11 +72,17 @@ function updateHud(snapshot: GameHudSnapshot): void {
   }
 
   brushSlider.value = String(snapshot.brushRadius);
-  brushValue.textContent = `${snapshot.brushRadius}px`;
+  brushValue.textContent = `${snapshot.brushRadius} vx`;
 
   pauseButton.textContent = snapshot.paused ? "Resume" : "Pause";
   pauseButton.classList.toggle("is-active", snapshot.paused);
   pauseButton.setAttribute("aria-pressed", String(snapshot.paused));
+
+  if (snapshot.rendererFallback !== null) {
+    showRendererFallback(snapshot.rendererFallback);
+  } else {
+    hideRendererFallback();
+  }
 
   const fpsDisplay = snapshot.paused
     ? "PAUSED"
@@ -68,79 +90,122 @@ function updateHud(snapshot: GameHudSnapshot): void {
       ? `${Math.round(snapshot.fps)} FPS`
       : "-- FPS";
   const countDisplay = snapshot.activeParticles.toLocaleString("en-US");
-  statsText.textContent = `${fpsDisplay} · ${countDisplay} particles · ${snapshot.width}×${snapshot.height}`;
+  statsText.textContent = `${fpsDisplay} · ${countDisplay} voxels · ${snapshot.width}×${snapshot.height}×${snapshot.depth}`;
 }
 
 const game = new EarthyGame({
   canvas,
   onHudUpdate: updateHud,
+  onRendererFallback: showRendererFallback,
 });
 
 for (const [id, button] of materialButtons) {
-  button.addEventListener("click", () => game.setMaterial(id));
+  button.addEventListener("click", () => game.setMaterial(id), { signal });
 }
 
-brushSlider.addEventListener("input", () => {
-  game.setBrushRadius(Number(brushSlider.value));
-});
+brushSlider.addEventListener(
+  "input",
+  () => {
+    game.setBrushRadius(Number(brushSlider.value));
+  },
+  { signal },
+);
 
-pauseButton.addEventListener("click", () => {
-  game.togglePaused();
-});
+pauseButton.addEventListener(
+  "click",
+  () => {
+    game.togglePaused();
+  },
+  { signal },
+);
 
-stepButton.addEventListener("click", () => {
-  game.stepOnce();
-});
+stepButton.addEventListener(
+  "click",
+  () => {
+    game.stepOnce();
+  },
+  { signal },
+);
 
-resetButton.addEventListener("click", () => {
-  game.resetDemo();
-});
+resetButton.addEventListener(
+  "click",
+  () => {
+    game.resetDemo();
+  },
+  { signal },
+);
 
-clearButton.addEventListener("click", () => {
-  game.clearWorld();
-});
+clearButton.addEventListener(
+  "click",
+  () => {
+    game.clearWorld();
+  },
+  { signal },
+);
 
-window.addEventListener("keydown", (event) => {
-  if (event.metaKey || event.ctrlKey || event.altKey) {
-    return;
-  }
-  if (event.target instanceof HTMLInputElement && event.key === " ") {
-    return;
-  }
+viewButton.addEventListener(
+  "click",
+  () => {
+    game.resetView();
+  },
+  { signal },
+);
 
-  const mappedMaterial = shortcutToMaterial.get(event.key);
-  if (mappedMaterial !== undefined) {
-    game.setMaterial(mappedMaterial);
-    return;
-  }
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+    if (event.target instanceof HTMLInputElement && event.key === " ") {
+      return;
+    }
 
-  switch (event.key.toLowerCase()) {
-    case " ":
-      event.preventDefault();
-      game.togglePaused();
-      break;
-    case ".":
-      game.stepOnce();
-      break;
-    case "r":
-      game.resetDemo();
-      break;
-    case "c":
-      game.clearWorld();
-      break;
-    case "[":
-      game.setBrushRadius(game.radius - 1);
-      break;
-    case "]":
-      game.setBrushRadius(game.radius + 1);
-      break;
-  }
-});
+    const mappedMaterial = shortcutToMaterial.get(event.key);
+    if (mappedMaterial !== undefined) {
+      game.setMaterial(mappedMaterial);
+      return;
+    }
+
+    switch (event.key.toLowerCase()) {
+      case " ":
+        event.preventDefault();
+        game.togglePaused();
+        break;
+      case ".":
+        game.stepOnce();
+        break;
+      case "r":
+        game.resetDemo();
+        break;
+      case "c":
+        game.clearWorld();
+        break;
+      case "v":
+      case "0":
+        game.resetView();
+        break;
+      case "[":
+        game.setBrushRadius(game.radius - 1);
+        break;
+      case "]":
+        game.setBrushRadius(game.radius + 1);
+        break;
+    }
+  },
+  { signal },
+);
 
 game.start();
 
 if (import.meta.hot) {
+  import.meta.hot.accept();
   import.meta.hot.dispose(() => {
+    uiAbortController.abort();
     game.dispose();
+    for (const button of materialButtons.values()) {
+      button.remove();
+    }
+    materialButtons.clear();
   });
 }
