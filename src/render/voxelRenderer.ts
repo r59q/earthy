@@ -5,6 +5,8 @@ import {
   DEFAULT_VOXEL_WORLD_WIDTH,
   type VoxelWorld,
 } from "../sim/voxelWorld.ts";
+import { BoulderMeshOverlay, clampRenderAlpha } from "./boulderMesh.ts";
+import { VoxelDebrisOverlay } from "./debrisInstancer.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import {
   ChunkMeshScratch,
@@ -41,6 +43,10 @@ export interface VoxelRendererStats {
   readonly activeWaterChunks: number;
   readonly lastRebuiltChunks: number;
   readonly totalRebuiltChunks: number;
+  readonly boulderVisible: boolean;
+  readonly activeClodInstances: number;
+  readonly activeEjectaInstances: number;
+  readonly activeDustInstances: number;
 }
 
 /**
@@ -276,6 +282,8 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
   private activeWaterCount = 0;
 
   private readonly overlays = new Set<VoxelSceneOverlay>();
+  private boulderOverlay: BoulderMeshOverlay | null = null;
+  private debrisOverlay: VoxelDebrisOverlay | null = null;
 
   private viewportWidth: number;
   private viewportHeight: number;
@@ -365,6 +373,10 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       activeWaterChunks: this.activeWaterCount,
       lastRebuiltChunks: this.rebuildQueue.lastRebuiltCount,
       totalRebuiltChunks: this.rebuildQueue.totalRebuiltCount,
+      boulderVisible: this.boulderOverlay?.isVisible ?? false,
+      activeClodInstances: this.debrisOverlay?.activeClodInstances ?? 0,
+      activeEjectaInstances: this.debrisOverlay?.activeEjectaInstances ?? 0,
+      activeDustInstances: this.debrisOverlay?.activeDustInstances ?? 0,
     };
   }
 
@@ -539,8 +551,12 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       );
     }
 
+    const clampedAlpha = clampRenderAlpha(alpha);
+    this.boulderOverlay?.update(world, clampedAlpha, this.elapsedSeconds);
+    this.debrisOverlay?.update(world, clampedAlpha, this.elapsedSeconds);
+
     for (const overlay of this.overlays) {
-      overlay.update(world, alpha, this.elapsedSeconds);
+      overlay.update(world, clampedAlpha, this.elapsedSeconds);
     }
 
     this.webglRenderer.render(this.scene, this.camera);
@@ -551,6 +567,15 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       return;
     }
     this.disposed = true;
+
+    if (this.boulderOverlay) {
+      this.boulderOverlay.dispose();
+      this.boulderOverlay = null;
+    }
+    if (this.debrisOverlay) {
+      this.debrisOverlay.dispose();
+      this.debrisOverlay = null;
+    }
 
     for (const overlay of this.overlays) {
       overlay.dispose();
@@ -728,6 +753,14 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       normalMap: this.waterNormalMap,
       normalScale: new THREE.Vector2(0.2, 0.2),
     });
+
+    const boulderOverlay = new BoulderMeshOverlay(this.palette);
+    boulderOverlay.attach(this.sceneContext);
+    this.boulderOverlay = boulderOverlay;
+
+    const debrisOverlay = new VoxelDebrisOverlay(this.palette);
+    debrisOverlay.attach(this.sceneContext);
+    this.debrisOverlay = debrisOverlay;
 
     this.fitSceneToWorld({
       width: DEFAULT_VOXEL_WORLD_WIDTH,
