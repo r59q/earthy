@@ -133,7 +133,7 @@ body {
   display: grid;
   place-items: center;
   padding: 24px;
-  background: radial-gradient(circle at 50% 35%, rgba(26, 34, 48, 0.96), rgba(12, 15, 19, 0.98));
+  background: radial-gradient(circle at 50% 35%, #1a2230, #0c0f13);
   z-index: 2;
 }
 

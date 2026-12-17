@@ -199,6 +199,7 @@ window.addEventListener(
 game.start();
 
 if (import.meta.hot) {
+  import.meta.hot.accept();
   import.meta.hot.dispose(() => {
     uiAbortController.abort();
     game.dispose();
