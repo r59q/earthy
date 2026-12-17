@@ -7,6 +7,8 @@ export interface LoopStats {
   fps: number;
   stepsLastFrame: number;
   paused: boolean;
+  /** Clamped frame delta in seconds from the scheduler timestamp (0 on the initial frame). */
+  frameDeltaSeconds: number;
 }
 
 export interface LoopScheduler {
@@ -108,6 +110,7 @@ export class FixedTimestepLoop {
       fps: this.smoothedFps,
       stepsLastFrame: 1,
       paused: this.paused,
+      frameDeltaSeconds: this.stepSeconds,
     });
   }
 
@@ -117,8 +120,10 @@ export class FixedTimestepLoop {
     }
 
     let steps = 0;
+    let frameDeltaSeconds = 0;
     if (this.lastTimestampMs !== null) {
       const rawDeltaMs = Math.max(0, timestampMs - this.lastTimestampMs);
+      frameDeltaSeconds = Math.min(rawDeltaMs, this.maxDeltaMs) * 0.001;
       if (rawDeltaMs > 0) {
         const instantFps = 1000 / rawDeltaMs;
         this.smoothedFps =
@@ -148,6 +153,7 @@ export class FixedTimestepLoop {
       fps: this.smoothedFps,
       stepsLastFrame: steps,
       paused: this.paused,
+      frameDeltaSeconds,
     });
 
     this.rafHandle = this.scheduler.requestFrame(this.onFrame);
