@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Earthy — Particle &amp; Material Sandbox</title>
+    <title>Earthy — 3D Voxel &amp; Material Sandbox</title>
     <link
       rel="icon"
       type="image/svg+xml"
@@ -18,7 +18,7 @@
             <span class="brand-dot" aria-hidden="true"></span>
             Earthy
           </span>
-          <span class="brand-subtitle">Boulder impact · Press R to reset</span>
+          <span class="brand-subtitle">3D Voxel Sandbox · Press R to reset</span>
         </div>
         <span id="hud-stats" class="stats-pill" aria-live="off">-- FPS</span>
       </header>
@@ -27,9 +27,17 @@
         <div class="stage-frame">
           <canvas
             id="sim-canvas"
-            aria-label="Earthy interactive particle simulation canvas"
+            aria-label="Earthy interactive 3D voxel simulation canvas"
           ></canvas>
-          <div class="stage-hint">Left-drag to paint · Right-drag to erase · Space to pause</div>
+          <div id="webgl-fallback" class="stage-fallback" role="alert" hidden>
+            <div class="stage-fallback-card">
+              <h2 class="stage-fallback-title">3D WebGL Renderer Unavailable</h2>
+              <p id="webgl-fallback-reason" class="stage-fallback-reason"></p>
+            </div>
+          </div>
+          <div class="stage-hint">
+            Left-drag paint · Right-drag or Alt-drag orbit · Wheel zoom · V reset view
+          </div>
         </div>
       </main>
 
@@ -47,17 +55,17 @@
             class="brush-slider"
             type="range"
             min="1"
-            max="12"
+            max="8"
             step="1"
-            value="4"
+            value="3"
           />
-          <span id="brush-size-value" class="brush-value">4px</span>
+          <span id="brush-size-value" class="brush-value">3 vx</span>
         </label>
 
         <span class="dock-divider" aria-hidden="true"></span>
 
         <fieldset class="dock-group">
-          <legend class="sr-only">Playback</legend>
+          <legend class="sr-only">Playback &amp; Camera</legend>
           <button id="btn-pause" class="action-btn" type="button" title="Pause or resume (Space)">
             Pause
           </button>
@@ -67,8 +75,16 @@
           <button id="btn-reset" class="action-btn" type="button" title="Reset boulder drop (R)">
             Reset
           </button>
-          <button id="btn-clear" class="action-btn" type="button" title="Clear canvas (C)">
+          <button id="btn-clear" class="action-btn" type="button" title="Clear world (C)">
             Clear
+          </button>
+          <button
+            id="btn-view"
+            class="action-btn"
+            type="button"
+            title="Reset 3D camera view (V or 0)"
+          >
+            Reset View
           </button>
         </fieldset>
       </div>
