@@ -94,3 +94,142 @@ describe("Buggy driving", () => {
     }
   });
 });
+
+describe("Buggy tire contact", () => {
+  it("travels measurably farther on grass than sand and farthest on stone under equal input", () => {
+    function distanceOn(material: MaterialId): number {
+      const buggy = new Buggy(flatWorld(material), START);
+      drive(buggy, FORWARD, 60);
+      return buggy.chassis.x - START.x;
+    }
+
+    const sand = distanceOn(MaterialId.Sand);
+    const grass = distanceOn(MaterialId.Grass);
+    const stone = distanceOn(MaterialId.Stone);
+    expect(sand).toBeGreaterThan(1);
+    expect(grass).toBeGreaterThan(sand + 0.5);
+    expect(stone).toBeGreaterThan(grass + 0.5);
+  });
+
+  it("uses each tire's live material for the very next acceleration", () => {
+    const world = flatWorld(MaterialId.Sand);
+    const mixed = new Buggy(world, START);
+    const sand = new Buggy(flatWorld(MaterialId.Sand), START);
+    const stone = new Buggy(flatWorld(MaterialId.Stone), START);
+    // Change only the two right tire columns. The chassis still sits over sand.
+    world.set(9, 0, 11, MaterialId.Stone);
+    world.set(6, 0, 11, MaterialId.Stone);
+    mixed.step(FORWARD);
+    sand.step(FORWARD);
+    stone.step(FORWARD);
+    expect(mixed.wheels.map((wheel) => wheel.material)).toEqual([
+      MaterialId.Sand,
+      MaterialId.Stone,
+      MaterialId.Sand,
+      MaterialId.Stone,
+    ]);
+    expect(mixed.speed).toBeCloseTo((sand.speed + stone.speed) / 2, 10);
+  });
+
+  it("reports the new height and material as each axle crosses a one-voxel step", () => {
+    const world = flatWorld(MaterialId.Grass);
+    for (let x = 10; x < world.width; x += 1) {
+      for (let z = 0; z < world.depth; z += 1) {
+        world.set(x, 1, z, MaterialId.Stone);
+      }
+    }
+    const buggy = new Buggy(world, START);
+    const initialY = buggy.chassis.y;
+    let straddled = false;
+    for (let tick = 0; tick < 60; tick += 1) {
+      buggy.step(FORWARD);
+      for (const wheel of buggy.wheels) {
+        const raised = wheel.x >= 10;
+        expect(wheel.grounded).toBe(true);
+        expect(wheel.material).toBe(raised ? MaterialId.Stone : MaterialId.Grass);
+        expect(wheel.y - wheel.radius).toBeCloseTo(raised ? 2 : 1);
+      }
+      const [front, , rear] = buggy.wheels;
+      if (front.x >= 10 && rear.x < 10) {
+        straddled = true;
+        expect(buggy.chassis.pitch).toBeGreaterThan(0);
+        expect(buggy.chassis.bank).toBe(0);
+        expect(buggy.chassis.y).toBeCloseTo(initialY + 0.5);
+      }
+    }
+    expect(straddled).toBe(true);
+    expect(buggy.chassis.y).toBeCloseTo(initialY + 1);
+    expect(buggy.chassis.pitch).toBe(0);
+  });
+
+  it("loses support over a hole and recovers when the column is filled", () => {
+    const world = flatWorld(MaterialId.Grass);
+    const buggy = new Buggy(world, START);
+    const [fl, fr, rl, rr] = buggy.wheels;
+    world.set(9, 0, 9, MaterialId.Empty);
+    buggy.step(FORWARD);
+    expect(fl.grounded).toBe(false);
+    expect(fl.material).toBe(MaterialId.Empty);
+    expect(fl.roll).toBe(0);
+    for (const wheel of [fr, rl, rr]) {
+      expect(wheel.grounded).toBe(true);
+      expect(wheel.roll).toBeGreaterThan(0);
+    }
+    world.set(9, 0, 9, MaterialId.Stone);
+    buggy.step(FORWARD);
+    expect(fl.material).toBe(MaterialId.Stone);
+    expect(fl.grounded).toBe(true);
+    expect(fl.roll).toBeGreaterThan(0);
+  });
+
+  it("banks on a side slope and loses contact when the ground drops out of reach", () => {
+    const world = flatWorld(MaterialId.Stone);
+    for (const x of [6, 9]) {
+      world.set(x, 1, 9, MaterialId.Grass);
+      world.set(x, 2, 9, MaterialId.Water);
+      world.set(x, 1, 11, MaterialId.Stone);
+      world.set(x, 2, 11, MaterialId.Stone);
+    }
+    const buggy = new Buggy(world, { ...START, y: 2 });
+    const [fl, fr, rl, rr] = buggy.wheels;
+    expect(fl.material).toBe(MaterialId.Grass);
+    expect(fl.y - fl.radius).toBeCloseTo(2);
+    expect(buggy.chassis.bank).toBeGreaterThan(0);
+    expect(buggy.chassis.pitch).toBe(0);
+
+    for (const x of [6, 9]) {
+      world.set(x, 1, 9, MaterialId.Empty);
+    }
+    buggy.step(BRAKE);
+    expect(fl.grounded).toBe(false);
+    expect(rl.grounded).toBe(false);
+    expect(fr.grounded).toBe(true);
+    expect(rr.grounded).toBe(true);
+  });
+
+  it("treats the world edge as open air, including fractional negative coordinates", () => {
+    const buggy = new Buggy(flatWorld(MaterialId.Stone), { ...START, x: 1.25 });
+    const [fl, fr, rl, rr] = buggy.wheels;
+    expect(fl.grounded && fr.grounded).toBe(true);
+    expect(rl.x).toBeCloseTo(-0.25);
+    expect(rl.grounded).toBe(false);
+    expect(rr.grounded).toBe(false);
+
+    drive(buggy, REVERSE, 90);
+    expect(fl.x).toBeLessThan(0);
+    const speed = buggy.speed;
+    const height = buggy.chassis.y;
+    drive(buggy, { ...REVERSE, steer: 1 }, 60);
+    expect(buggy.chassis.y).toBeLessThan(height);
+    expect(buggy.chassis.heading).toBe(0);
+    expect(Math.abs(buggy.speed)).toBeLessThan(Math.abs(speed));
+    expect(Object.values(buggy.chassis).every(Number.isFinite)).toBe(true);
+    for (const wheel of buggy.wheels) {
+      expect(wheel.grounded).toBe(false);
+      expect(wheel.material).toBe(MaterialId.Empty);
+      expect([wheel.x, wheel.y, wheel.z, wheel.steering, wheel.roll].every(Number.isFinite)).toBe(
+        true,
+      );
+    }
+  });
+});
