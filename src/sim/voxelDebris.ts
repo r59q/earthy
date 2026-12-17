@@ -1,6 +1,22 @@
 import type { Boulder3D } from "./boulder3d.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 import {
+  type BallisticLaunchResult,
+  type BallisticSweepResult,
+  CLOD_BOUNCE_PROFILE,
+  CLOD_LAUNCH_PROFILE,
+  commitBallisticStep,
+  computeBallisticLaunch,
+  type ExcavationBatchContext,
+  type MutableVec3,
+  type RadialDirectionResult,
+  reflectBallisticBounce,
+  rotateVectorByQuaternion,
+  SPRAY_BOUNCE_PROFILE,
+  SPRAY_LAUNCH_PROFILE,
+  sweepBallisticParticle,
+} from "./voxelBallistics.ts";
+import {
   CLOD_MAX_VOXELS,
   ClodPool,
   DustPool,
@@ -209,15 +225,43 @@ export class VoxelDebrisSystem {
   private readonly clodBucketStamp = new Uint32Array(CLOD_BUCKET_COUNT);
   private batchEpoch = 0;
   private batchClodStart = 0;
-  private batchOriginX = 0;
-  private batchOriginY = 0;
-  private batchOriginZ = 0;
-  private batchSurfaceY = 0;
-  private batchCraterRadius = 1;
-  private batchSpeed = 0;
-  private batchMaxRange = 0;
-  private batchMinY = 0;
-  private batchBoulderRadius = 0;
+  private readonly batch: ExcavationBatchContext = {
+    originX: 0,
+    originY: 0,
+    originZ: 0,
+    surfaceY: 0,
+    craterRadius: 1,
+    speed: 0,
+    boulderRadius: 0,
+    maxRange: 0,
+    minY: 0,
+  };
+
+  // Pre-allocated scratch holders for zero-allocation ballistic and quaternion math.
+  private readonly radialScratch: RadialDirectionResult = { x: 1, z: 0, horizDist: 0 };
+  private readonly launchScratch: BallisticLaunchResult = {
+    spawnX: 0,
+    spawnY: 0,
+    spawnZ: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    dirX: 1,
+    dirZ: 0,
+  };
+  private readonly sweepScratch: BallisticSweepResult = {
+    outcome: "airborne",
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    hitCellX: 0,
+    hitCellY: 0,
+    hitCellZ: 0,
+  };
+  private readonly rotatedOffsetScratch: MutableVec3 = { x: 0, y: 0, z: 0 };
 
   // Bounded queue + per-voxel flags for 3D rim settling and overhang slumping.
   private readonly debrisQueue = new Uint32Array(MAX_DEBRIS_QUEUE);
@@ -335,15 +379,15 @@ export class VoxelDebrisSystem {
       this.batchEpoch = 1;
     }
     this.batchClodStart = this.clodPool.count;
-    this.batchOriginX = originX;
-    this.batchOriginY = originY;
-    this.batchOriginZ = originZ;
-    this.batchSurfaceY = surfaceY;
-    this.batchCraterRadius = Math.max(1, craterRadius);
-    this.batchSpeed = speed;
-    this.batchBoulderRadius = boulderRadius;
-    this.batchMaxRange = maxRange;
-    this.batchMinY = minY;
+    this.batch.originX = originX;
+    this.batch.originY = originY;
+    this.batch.originZ = originZ;
+    this.batch.surfaceY = surfaceY;
+    this.batch.craterRadius = Math.max(1, craterRadius);
+    this.batch.speed = speed;
+    this.batch.boulderRadius = boulderRadius;
+    this.batch.maxRange = maxRange;
+    this.batch.minY = minY;
   }
 
   /** Add one excavated voxel to the active batch (grouped into a clod or launched as spray). */
@@ -372,7 +416,7 @@ export class VoxelDebrisSystem {
     if (this.tryAppendToBatchClod(x, y, z, material, shade)) {
       return;
     }
-    this.depositVoxel(host, x, y, z, material, shade, this.batchMaxRange, this.batchMinY);
+    this.depositVoxel(host, x, y, z, material, shade, this.batch.maxRange, this.batch.minY);
   }
 
   /** Finalize all clods assembled during the current excavation batch and launch them in 360°. */
@@ -556,79 +600,34 @@ export class VoxelDebrisSystem {
       }
     }
 
-    const dir = this.computeRadialDirection(host, cx, cz);
-    const dirX = dir.x;
-    const dirZ = dir.z;
-    const horizDist = dir.horizDist;
+    const massFactor = Math.max(0.68, 1 - (count - 2) * 0.045);
+    const mobility = Math.max(0.58, 1 - avgHardness * 0.32) * massFactor;
+    const launch = computeBallisticLaunch(
+      host,
+      host.width,
+      host.height,
+      host.depth,
+      this.batch,
+      cx,
+      cy,
+      cz,
+      mobility,
+      false,
+      EJECTA_GRAVITY,
+      CLOD_LAUNCH_PROFILE,
+      this.radialScratch,
+      this.launchScratch,
+    );
 
-    // Squeeze deeply buried core clods outward past the boulder's shoulder so they visibly erupt.
-    let spawnX = cx;
-    let spawnY = cy;
-    let spawnZ = cz;
-    const br = this.batchBoulderRadius;
-    if (br > 0) {
-      const lat = horizDist / Math.max(1, br);
-      if (lat < 0.75) {
-        const push = br * (0.78 + host.nextFloat() * 0.36);
-        spawnX = this.batchOriginX + dirX * push;
-        spawnZ = this.batchOriginZ + dirZ * push;
-      }
-      spawnY = Math.max(cy, this.batchOriginY + br * (0.15 + host.nextFloat() * 0.45));
-    }
-
-    let vx: number;
-    let vy: number;
-    let vz: number;
-
-    if (this.batchMaxRange > 0) {
-      // Bounded direct impact: craft 360° arcs that clear the rim and land within `2 * radius`.
-      const rimOffset = Math.max(1.2, this.batchCraterRadius * 0.48);
-      const targetDist = Math.min(
-        this.batchMaxRange - 0.75,
-        Math.max(
-          1.4,
-          rimOffset + horizDist * 0.35 + host.nextFloat() * this.batchCraterRadius * 0.65,
-        ),
-      );
-      const flightTime = Math.max(
-        0.2,
-        Math.min(0.46, 0.18 + this.batchCraterRadius * 0.022 + host.nextFloat() * 0.1),
-      );
-      const horizSpeed = targetDist / flightTime;
-      vx = dirX * horizSpeed;
-      vz = dirZ * horizSpeed;
-      vy = 0.5 * EJECTA_GRAVITY * flightTime + 8 + host.nextFloat() * 24;
-    } else {
-      // Boulder crash: heavy clods arc outward across 360° onto the surrounding rim mounds.
-      const massFactor = Math.max(0.68, 1 - (count - 2) * 0.045);
-      const mobility = Math.max(0.58, 1 - avgHardness * 0.32) * massFactor;
-      const speedScale = Math.min(1.25, Math.max(0.75, this.batchSpeed / 65));
-      const latRatio = Math.min(1.5, horizDist / Math.max(1, this.batchCraterRadius));
-      const depthBoost = Math.max(0, (this.batchSurfaceY - this.batchOriginY) * 1.15);
-
-      const horizSpeed = (16 + latRatio * 14 + host.nextFloat() * 18) * speedScale * mobility;
-      vx = dirX * horizSpeed;
-      vz = dirZ * horizSpeed;
-      vy =
-        (36 + depthBoost + (1 - Math.min(0.6, latRatio * 0.35)) * 18 + host.nextFloat() * 24) *
-        speedScale *
-        mobility;
-    }
-
-    // Clamp spawn inside world bounds horizontally so edge impacts stay valid.
-    spawnX = Math.max(0.5, Math.min(host.width - 0.5, spawnX));
-    spawnZ = Math.max(0.5, Math.min(host.depth - 0.5, spawnZ));
-    spawnY = Math.max(0.5, Math.min(host.height - 0.5, spawnY));
-
-    clodData.x[c] = spawnX;
-    clodData.y[c] = spawnY;
-    clodData.z[c] = spawnZ;
-    clodData.previousX[c] = spawnX;
-    clodData.previousY[c] = spawnY;
-    clodData.previousZ[c] = spawnZ;
-    clodData.vx[c] = vx;
-    clodData.vy[c] = vy;
-    clodData.vz[c] = vz;
+    clodData.x[c] = launch.spawnX;
+    clodData.y[c] = launch.spawnY;
+    clodData.z[c] = launch.spawnZ;
+    clodData.previousX[c] = launch.spawnX;
+    clodData.previousY[c] = launch.spawnY;
+    clodData.previousZ[c] = launch.spawnZ;
+    clodData.vx[c] = launch.vx;
+    clodData.vy[c] = launch.vy;
+    clodData.vz[c] = launch.vz;
 
     clodData.qx[c] = 0;
     clodData.qy[c] = 0;
@@ -641,31 +640,31 @@ export class VoxelDebrisSystem {
 
     // Tumbling angular velocity coupled with outward motion plus organic spin jitter.
     const spinBase = 3.5 + host.nextFloat() * 7.5;
-    clodData.wx[c] = dirZ * spinBase + (host.nextFloat() - 0.5) * 4.5;
+    clodData.wx[c] = launch.dirZ * spinBase + (host.nextFloat() - 0.5) * 4.5;
     clodData.wy[c] = (host.nextFloat() - 0.5) * 6.0;
-    clodData.wz[c] = -dirX * spinBase + (host.nextFloat() - 0.5) * 4.5;
+    clodData.wz[c] = -launch.dirX * spinBase + (host.nextFloat() - 0.5) * 4.5;
 
     clodData.radius[c] = maxRadius;
     clodData.age[c] = 0;
     clodData.bounces[c] = count >= 3 ? 1 + host.nextInt(2) : 1;
-    clodData.craterX[c] = this.batchOriginX;
-    clodData.craterZ[c] = this.batchOriginZ;
-    clodData.craterRadius[c] = this.batchCraterRadius + 1.5;
-    clodData.surfaceY[c] = this.batchSurfaceY;
-    clodData.maxRange[c] = this.batchMaxRange;
-    clodData.minY[c] = this.batchMinY;
+    clodData.craterX[c] = this.batch.originX;
+    clodData.craterZ[c] = this.batch.originZ;
+    clodData.craterRadius[c] = this.batch.craterRadius + 1.5;
+    clodData.surfaceY[c] = this.batch.surfaceY;
+    clodData.maxRange[c] = this.batch.maxRange;
+    clodData.minY[c] = this.batch.minY;
 
     // Emit a short-lived fine dust puff from the launch of cohesive clods.
     if (host.nextInt(2) === 0) {
       const repMat = (clodVoxels.voxelMaterial[base] ?? MaterialId.Earth) as MaterialId;
       const repShade = clodVoxels.voxelShade[base] ?? 0;
       this.spawnDust(
-        spawnX,
-        spawnY,
-        spawnZ,
-        vx * 0.45 + (host.nextFloat() - 0.5) * 14,
-        vy * 0.5 + 8 + host.nextFloat() * 14,
-        vz * 0.45 + (host.nextFloat() - 0.5) * 14,
+        launch.spawnX,
+        launch.spawnY,
+        launch.spawnZ,
+        launch.vx * 0.45 + (host.nextFloat() - 0.5) * 14,
+        launch.vy * 0.5 + 8 + host.nextFloat() * 14,
+        launch.vz * 0.45 + (host.nextFloat() - 0.5) * 14,
         repMat,
         repShade,
         0.35 + host.nextFloat() * 0.45,
@@ -682,142 +681,58 @@ export class VoxelDebrisSystem {
     material: MaterialId,
     shade: number,
   ): void {
-    const cx = x + 0.5;
-    const cy = y + 0.5;
-    const cz = z + 0.5;
-    const dir = this.computeRadialDirection(host, cx, cz);
-    const dirX = dir.x;
-    const dirZ = dir.z;
-    const horizDist = dir.horizDist;
-
-    let spawnX = cx;
-    let spawnY = cy;
-    let spawnZ = cz;
-    const br = this.batchBoulderRadius;
-    if (br > 0) {
-      const lat = horizDist / Math.max(1, br);
-      if (lat < 0.7) {
-        const push = br * (0.72 + host.nextFloat() * 0.4);
-        spawnX = this.batchOriginX + dirX * push;
-        spawnZ = this.batchOriginZ + dirZ * push;
-      }
-      spawnY = Math.max(cy, this.batchOriginY + br * (0.1 + host.nextFloat() * 0.5));
-    }
-
-    let vx: number;
-    let vy: number;
-    let vz: number;
-
-    if (this.batchMaxRange > 0) {
-      const rimOffset = Math.max(1.2, this.batchCraterRadius * 0.45);
-      const targetDist = Math.min(
-        this.batchMaxRange - 0.5,
-        Math.max(
-          1.3,
-          rimOffset + horizDist * 0.4 + host.nextFloat() * this.batchCraterRadius * 0.78,
-        ),
-      );
-      const flightTime = Math.max(
-        0.18,
-        Math.min(0.45, 0.16 + this.batchCraterRadius * 0.024 + host.nextFloat() * 0.1),
-      );
-      const horizSpeed = targetDist / flightTime;
-      vx = dirX * horizSpeed;
-      vz = dirZ * horizSpeed;
-      vy = 0.5 * EJECTA_GRAVITY * flightTime + 10 + host.nextFloat() * 30;
-    } else {
-      const hardness = MATERIALS[material].hardness;
-      const mobility = Math.max(0.6, 1 - hardness * 0.34);
-      const speedScale = Math.min(1.25, Math.max(0.75, this.batchSpeed / 65));
-      const isSoft = material === MaterialId.Grass || material === MaterialId.Earth;
-      const burst = isSoft && host.nextInt(6) === 0 ? 1.22 : 1.0;
-      const latRatio = Math.min(1.5, horizDist / Math.max(1, this.batchCraterRadius));
-      const depthBoost = Math.max(0, (this.batchSurfaceY - this.batchOriginY) * 1.15);
-
-      const horizSpeed =
-        (20 + latRatio * 18 + host.nextFloat() * 24) * speedScale * mobility * burst;
-      vx = dirX * horizSpeed;
-      vz = dirZ * horizSpeed;
-      vy =
-        (42 + depthBoost + (1 - Math.min(0.65, latRatio * 0.4)) * 24 + host.nextFloat() * 30) *
-        speedScale *
-        mobility *
-        burst;
-    }
-
-    spawnX = Math.max(0.5, Math.min(host.width - 0.5, spawnX));
-    spawnZ = Math.max(0.5, Math.min(host.depth - 0.5, spawnZ));
-    spawnY = Math.max(0.5, Math.min(host.height - 0.5, spawnY));
+    const hardness = MATERIALS[material].hardness;
+    const mobility = Math.max(0.6, 1 - hardness * 0.34);
+    const isSoft = material === MaterialId.Grass || material === MaterialId.Earth;
+    const launch = computeBallisticLaunch(
+      host,
+      host.width,
+      host.height,
+      host.depth,
+      this.batch,
+      x + 0.5,
+      y + 0.5,
+      z + 0.5,
+      mobility,
+      isSoft,
+      EJECTA_GRAVITY,
+      SPRAY_LAUNCH_PROFILE,
+      this.radialScratch,
+      this.launchScratch,
+    );
 
     this.ejectaPool.spawn(
-      spawnX,
-      spawnY,
-      spawnZ,
-      vx,
-      vy,
-      vz,
+      launch.spawnX,
+      launch.spawnY,
+      launch.spawnZ,
+      launch.vx,
+      launch.vy,
+      launch.vz,
       material,
       shade,
       host.nextBit(),
-      this.batchOriginX,
-      this.batchOriginZ,
-      this.batchCraterRadius + 1.5,
-      this.batchSurfaceY,
-      this.batchMaxRange,
-      this.batchMinY,
+      this.batch.originX,
+      this.batch.originZ,
+      this.batch.craterRadius + 1.5,
+      this.batch.surfaceY,
+      this.batch.maxRange,
+      this.batch.minY,
     );
 
     if (host.nextInt(5) === 0) {
       this.spawnDust(
-        spawnX,
-        spawnY,
-        spawnZ,
-        vx * 0.55 + (host.nextFloat() - 0.5) * 16,
-        vy * 0.55 + 10 + host.nextFloat() * 14,
-        vz * 0.55 + (host.nextFloat() - 0.5) * 16,
+        launch.spawnX,
+        launch.spawnY,
+        launch.spawnZ,
+        launch.vx * 0.55 + (host.nextFloat() - 0.5) * 16,
+        launch.vy * 0.55 + 10 + host.nextFloat() * 14,
+        launch.vz * 0.55 + (host.nextFloat() - 0.5) * 16,
         material,
         shade,
         0.25 + host.nextFloat() * 0.35,
         15 + host.nextInt(20),
       );
     }
-  }
-
-  // Scratch return holder for computeRadialDirection (zero allocation).
-  private readonly radialScratch = { x: 1, z: 0, horizDist: 0 };
-
-  private computeRadialDirection(
-    host: VoxelDebrisHost,
-    cx: number,
-    cz: number,
-  ): { x: number; z: number; horizDist: number } {
-    const ox = cx - this.batchOriginX;
-    const oz = cz - this.batchOriginZ;
-    const horizDist = Math.hypot(ox, oz);
-
-    let angle: number;
-    if (horizDist > 0.15) {
-      angle = Math.atan2(oz, ox) + (host.nextFloat() - 0.5) * 0.45;
-    } else {
-      // Near the center axis: spread evenly across 360°, biasing inward if right against a world edge.
-      let biasX = 0;
-      let biasZ = 0;
-      if (this.batchOriginX < 1.5) biasX = 1;
-      else if (this.batchOriginX > host.width - 1.5) biasX = -1;
-      if (this.batchOriginZ < 1.5) biasZ = 1;
-      else if (this.batchOriginZ > host.depth - 1.5) biasZ = -1;
-
-      if (biasX !== 0 || biasZ !== 0) {
-        angle = Math.atan2(biasZ, biasX) + (host.nextFloat() - 0.5) * 1.1;
-      } else {
-        angle = host.nextFloat() * Math.PI * 2;
-      }
-    }
-
-    this.radialScratch.x = Math.cos(angle);
-    this.radialScratch.z = Math.sin(angle);
-    this.radialScratch.horizDist = horizDist;
-    return this.radialScratch;
   }
 
   private stepDust(dt: number): void {
@@ -855,6 +770,7 @@ export class VoxelDebrisSystem {
   private stepEjecta(host: VoxelDebrisHost, dt: number): void {
     const drag = 1 / (1 + EJECTA_AIR_DRAG * dt);
     const e = this.ejectaPool.data;
+    const sweep = this.sweepScratch;
     let i = 0;
     while (i < this.ejectaPool.count) {
       const age = (e.age[i] ?? 0) + 1;
@@ -885,160 +801,69 @@ export class VoxelDebrisSystem {
       e.previousY[i] = y;
       e.previousZ[i] = z;
 
-      let vx = (e.vx[i] ?? 0) * drag;
-      let vy = (e.vy[i] ?? 0) - EJECTA_GRAVITY * dt;
-      let vz = (e.vz[i] ?? 0) * drag;
       let bounces = e.bounces[i] ?? 0;
-      const craterX = e.craterX[i] ?? 0;
-      const craterZ = e.craterZ[i] ?? 0;
-      const craterRadius = e.craterRadius[i] ?? 0;
-      const surfaceY = e.surfaceY[i] ?? 0;
+      const outcome = sweepBallisticParticle(host, e, i, dt, drag, EJECTA_GRAVITY, 2, sweep);
 
-      const dx = vx * dt;
-      const dy = vy * dt;
-      const dz = vz * dt;
-      const dist = Math.hypot(dx, dy, dz);
-      const substeps = Math.min(16, Math.max(1, Math.ceil(dist / 0.75)));
-      const stepX = dx / substeps;
-      const stepY = dy / substeps;
-      const stepZ = dz / substeps;
-
-      let removed = false;
-      let prevX = x;
-      let prevY = y;
-      let prevZ = z;
-
-      for (let s = 1; s <= substeps; s += 1) {
-        let nx = x + stepX * s;
-        const ny = y + stepY * s;
-        let nz = z + stepZ * s;
-
-        if (maxRange > 0) {
-          const rx = nx - craterX;
-          const rz = nz - craterZ;
-          const rDist = Math.hypot(rx, rz);
-          if (rDist > maxRange) {
-            const k = maxRange / rDist;
-            nx = craterX + rx * k;
-            nz = craterZ + rz * k;
-            vx = 0;
-            vz = 0;
-          }
-        }
-
-        if (nx < 0 || nx >= host.width || nz < 0 || nz >= host.depth) {
-          this.ejectaPool.removeAt(i);
-          removed = true;
-          break;
-        }
-
-        if (ny < 0) {
-          if (minY <= 0) {
-            this.depositVoxel(
-              host,
-              Math.floor(prevX),
-              0,
-              Math.floor(prevZ),
-              mat,
-              shade,
-              maxRange,
-              minY,
-            );
-          }
-          this.ejectaPool.removeAt(i);
-          removed = true;
-          break;
-        }
-
-        const cellX = Math.floor(nx);
-        const cellY = Math.floor(ny);
-        const cellZ = Math.floor(nz);
-
-        const horizCraterDist = Math.hypot(nx - craterX, nz - craterZ);
-        const escapingCrater = vy > 0 && ny <= surfaceY + 2 && horizCraterDist <= craterRadius + 6;
-
-        if (cellY < host.height && !escapingCrater) {
-          if (maxRange > 0 && cellY < minY) {
-            // Bounded direct impact over a void: drops cleanly out of local simulation.
-            this.ejectaPool.removeAt(i);
-            removed = true;
-            break;
-          }
-
-          const hitSolid = host.cells[host.indexOf(cellX, cellY, cellZ)] !== MaterialId.Empty;
-          if (hitSolid) {
-            const speed = Math.hypot(vx, vy, vz);
-            if (bounces > 0 && speed > MIN_SPRAY_BOUNCE_SPEED) {
-              // Landing bounce & scatter across 3D azimuth.
-              const prevCellX = Math.floor(prevX);
-              const prevCellY = Math.floor(prevY);
-              const prevCellZ = Math.floor(prevZ);
-              const restitution = 0.22 + host.nextFloat() * 0.12;
-              if (cellY !== prevCellY) {
-                vy = Math.abs(vy) * restitution + 5;
-                vx = vx * 0.58 + (host.nextFloat() - 0.5) * 18;
-                vz = vz * 0.58 + (host.nextFloat() - 0.5) * 18;
-              } else if (cellX !== prevCellX) {
-                vx = -vx * restitution;
-                vy = Math.max(vy * 0.5, 6);
-                vz = vz * 0.7 + (host.nextFloat() - 0.5) * 12;
-              } else if (cellZ !== prevCellZ) {
-                vz = -vz * restitution;
-                vy = Math.max(vy * 0.5, 6);
-                vx = vx * 0.7 + (host.nextFloat() - 0.5) * 12;
-              } else {
-                vy = Math.abs(vy) * restitution + 5;
-              }
-              bounces -= 1;
-              if (host.nextInt(3) === 0) {
-                this.spawnDust(
-                  prevX,
-                  prevY,
-                  prevZ,
-                  (host.nextFloat() - 0.5) * 12,
-                  6 + host.nextFloat() * 10,
-                  (host.nextFloat() - 0.5) * 12,
-                  mat,
-                  shade,
-                  0.25,
-                  14 + host.nextInt(12),
-                );
-              }
-              break;
-            }
-
-            this.depositVoxel(
-              host,
-              Math.floor(prevX),
-              Math.floor(prevY),
-              Math.floor(prevZ),
-              mat,
-              shade,
-              maxRange,
-              minY,
-            );
-            this.ejectaPool.removeAt(i);
-            removed = true;
-            break;
-          }
-        }
-
-        prevX = nx;
-        prevY = ny;
-        prevZ = nz;
+      if (outcome === "out_of_bounds") {
+        this.ejectaPool.removeAt(i);
+        continue;
       }
 
-      if (!removed) {
-        e.x[i] = prevX;
-        e.y[i] = prevY;
-        e.z[i] = prevZ;
-        e.vx[i] = vx;
-        e.vy[i] = vy;
-        e.vz[i] = vz;
-        e.bounces[i] = bounces;
-        e.age[i] = age;
-        i += 1;
+      if (outcome === "hit_floor") {
+        if (minY <= 0) {
+          this.depositVoxel(
+            host,
+            Math.floor(sweep.x),
+            0,
+            Math.floor(sweep.z),
+            mat,
+            shade,
+            maxRange,
+            minY,
+          );
+        }
+        this.ejectaPool.removeAt(i);
+        continue;
       }
+
+      if (outcome === "hit_solid") {
+        const speed = Math.hypot(sweep.vx, sweep.vy, sweep.vz);
+        if (bounces > 0 && speed > MIN_SPRAY_BOUNCE_SPEED) {
+          // Landing bounce & scatter across 3D azimuth.
+          reflectBallisticBounce(host, sweep, SPRAY_BOUNCE_PROFILE);
+          bounces -= 1;
+          if (host.nextInt(3) === 0) {
+            this.spawnDust(
+              sweep.x,
+              sweep.y,
+              sweep.z,
+              (host.nextFloat() - 0.5) * 12,
+              6 + host.nextFloat() * 10,
+              (host.nextFloat() - 0.5) * 12,
+              mat,
+              shade,
+              0.25,
+              14 + host.nextInt(12),
+            );
+          }
+        } else {
+          this.depositVoxel(
+            host,
+            Math.floor(sweep.x),
+            Math.floor(sweep.y),
+            Math.floor(sweep.z),
+            mat,
+            shade,
+            maxRange,
+            minY,
+          );
+          this.ejectaPool.removeAt(i);
+          continue;
+        }
+      }
+
+      commitBallisticStep(e, i, sweep, bounces, age);
+      i += 1;
     }
   }
 
@@ -1046,6 +871,7 @@ export class VoxelDebrisSystem {
     const drag = 1 / (1 + CLOD_AIR_DRAG * dt);
     const c = this.clodPool.data;
     const voxels = this.clodPool.voxels;
+    const sweep = this.sweepScratch;
     let i = 0;
     while (i < this.clodPool.count) {
       const age = (c.age[i] ?? 0) + 1;
@@ -1069,165 +895,83 @@ export class VoxelDebrisSystem {
       c.previousQz[i] = c.qz[i] ?? 0;
       c.previousQw[i] = c.qw[i] ?? 1;
 
-      let vx = (c.vx[i] ?? 0) * drag;
-      let vy = (c.vy[i] ?? 0) - EJECTA_GRAVITY * dt;
-      let vz = (c.vz[i] ?? 0) * drag;
-      let bounces = c.bounces[i] ?? 0;
-      const craterX = c.craterX[i] ?? 0;
-      const craterZ = c.craterZ[i] ?? 0;
-      const craterRadius = c.craterRadius[i] ?? 0;
-      const surfaceY = c.surfaceY[i] ?? 0;
-
       this.integrateClodOrientation(i, dt);
 
-      const dx = vx * dt;
-      const dy = vy * dt;
-      const dz = vz * dt;
-      const dist = Math.hypot(dx, dy, dz);
-      const substeps = Math.min(16, Math.max(1, Math.ceil(dist / 0.75)));
-      const stepX = dx / substeps;
-      const stepY = dy / substeps;
-      const stepZ = dz / substeps;
+      let bounces = c.bounces[i] ?? 0;
+      const outcome = sweepBallisticParticle(host, c, i, dt, drag, EJECTA_GRAVITY, 2.5, sweep);
 
-      let removed = false;
-      let prevX = x;
-      let prevY = y;
-      let prevZ = z;
-
-      for (let s = 1; s <= substeps; s += 1) {
-        let nx = x + stepX * s;
-        const ny = y + stepY * s;
-        let nz = z + stepZ * s;
-
-        if (maxRange > 0) {
-          const rx = nx - craterX;
-          const rz = nz - craterZ;
-          const rDist = Math.hypot(rx, rz);
-          if (rDist > maxRange) {
-            const k = maxRange / rDist;
-            nx = craterX + rx * k;
-            nz = craterZ + rz * k;
-            vx = 0;
-            vz = 0;
-          }
-        }
-
-        if (nx < 0 || nx >= host.width || nz < 0 || nz >= host.depth) {
-          this.clodPool.removeAt(i);
-          removed = true;
-          break;
-        }
-
-        if (ny < 0) {
-          if (minY <= 0) {
-            this.depositClod(host, i, prevX, 0.5, prevZ, maxRange, minY);
-          }
-          this.clodPool.removeAt(i);
-          removed = true;
-          break;
-        }
-
-        const cellX = Math.floor(nx);
-        const cellY = Math.floor(ny);
-        const cellZ = Math.floor(nz);
-
-        const horizCraterDist = Math.hypot(nx - craterX, nz - craterZ);
-        const escapingCrater =
-          vy > 0 && ny <= surfaceY + 2.5 && horizCraterDist <= craterRadius + 6;
-
-        if (cellY < host.height && !escapingCrater) {
-          if (maxRange > 0 && cellY < minY) {
-            this.clodPool.removeAt(i);
-            removed = true;
-            break;
-          }
-
-          const hitSolid = host.cells[host.indexOf(cellX, cellY, cellZ)] !== MaterialId.Empty;
-          if (hitSolid) {
-            const speed = Math.hypot(vx, vy, vz);
-            const count = c.voxelCount[i] ?? 0;
-
-            if (
-              bounces > 0 &&
-              speed > CLOD_SHATTER_SPEED &&
-              count >= 3 &&
-              this.ejectaPool.count + count <= MAX_VOXEL_EJECTA
-            ) {
-              // High-energy landing shatters the clod into core deposit + bouncing sprays + dust burst!
-              this.shatterClod(host, i, prevX, prevY, prevZ, vx, vy, vz, maxRange, minY);
-              this.clodPool.removeAt(i);
-              removed = true;
-              break;
-            }
-
-            if (bounces > 0 && speed > MIN_CLOD_BOUNCE_SPEED) {
-              // Tumbling heavy clod bounce with scatter and fresh spin.
-              const prevCellX = Math.floor(prevX);
-              const prevCellY = Math.floor(prevY);
-              const prevCellZ = Math.floor(prevZ);
-              const restitution = 0.2 + host.nextFloat() * 0.1;
-              if (cellY !== prevCellY) {
-                vy = Math.abs(vy) * restitution + 4;
-                vx = vx * 0.52 + (host.nextFloat() - 0.5) * 14;
-                vz = vz * 0.52 + (host.nextFloat() - 0.5) * 14;
-              } else if (cellX !== prevCellX) {
-                vx = -vx * restitution;
-                vy = Math.max(vy * 0.45, 5);
-                vz = vz * 0.65 + (host.nextFloat() - 0.5) * 10;
-              } else if (cellZ !== prevCellZ) {
-                vz = -vz * restitution;
-                vy = Math.max(vy * 0.45, 5);
-                vx = vx * 0.65 + (host.nextFloat() - 0.5) * 10;
-              } else {
-                vy = Math.abs(vy) * restitution + 4;
-              }
-
-              c.wx[i] = (host.nextFloat() - 0.5) * 11;
-              c.wy[i] = (host.nextFloat() - 0.5) * 8;
-              c.wz[i] = (host.nextFloat() - 0.5) * 11;
-              bounces -= 1;
-
-              const base = i * CLOD_MAX_VOXELS;
-              const repMat = (voxels.voxelMaterial[base] ?? MaterialId.Earth) as MaterialId;
-              const repShade = voxels.voxelShade[base] ?? 0;
-              this.spawnDust(
-                prevX,
-                prevY,
-                prevZ,
-                (host.nextFloat() - 0.5) * 14,
-                8 + host.nextFloat() * 12,
-                (host.nextFloat() - 0.5) * 14,
-                repMat,
-                repShade,
-                0.4,
-                16 + host.nextInt(16),
-              );
-              break;
-            }
-
-            this.depositClod(host, i, prevX, prevY, prevZ, maxRange, minY);
-            this.clodPool.removeAt(i);
-            removed = true;
-            break;
-          }
-        }
-
-        prevX = nx;
-        prevY = ny;
-        prevZ = nz;
+      if (outcome === "out_of_bounds") {
+        this.clodPool.removeAt(i);
+        continue;
       }
 
-      if (!removed) {
-        c.x[i] = prevX;
-        c.y[i] = prevY;
-        c.z[i] = prevZ;
-        c.vx[i] = vx;
-        c.vy[i] = vy;
-        c.vz[i] = vz;
-        c.bounces[i] = bounces;
-        c.age[i] = age;
-        i += 1;
+      if (outcome === "hit_floor") {
+        if (minY <= 0) {
+          this.depositClod(host, i, sweep.x, 0.5, sweep.z, maxRange, minY);
+        }
+        this.clodPool.removeAt(i);
+        continue;
       }
+
+      if (outcome === "hit_solid") {
+        const speed = Math.hypot(sweep.vx, sweep.vy, sweep.vz);
+        const count = c.voxelCount[i] ?? 0;
+
+        if (
+          bounces > 0 &&
+          speed > CLOD_SHATTER_SPEED &&
+          count >= 3 &&
+          this.ejectaPool.count + count <= MAX_VOXEL_EJECTA
+        ) {
+          // High-energy landing shatters the clod into core deposit + bouncing sprays + dust burst!
+          this.shatterClod(
+            host,
+            i,
+            sweep.x,
+            sweep.y,
+            sweep.z,
+            sweep.vx,
+            sweep.vy,
+            sweep.vz,
+            maxRange,
+            minY,
+          );
+          this.clodPool.removeAt(i);
+          continue;
+        }
+
+        if (bounces > 0 && speed > MIN_CLOD_BOUNCE_SPEED) {
+          // Tumbling heavy clod bounce with scatter and fresh spin.
+          reflectBallisticBounce(host, sweep, CLOD_BOUNCE_PROFILE);
+          c.wx[i] = (host.nextFloat() - 0.5) * 11;
+          c.wy[i] = (host.nextFloat() - 0.5) * 8;
+          c.wz[i] = (host.nextFloat() - 0.5) * 11;
+          bounces -= 1;
+
+          const base = i * CLOD_MAX_VOXELS;
+          const repMat = (voxels.voxelMaterial[base] ?? MaterialId.Earth) as MaterialId;
+          const repShade = voxels.voxelShade[base] ?? 0;
+          this.spawnDust(
+            sweep.x,
+            sweep.y,
+            sweep.z,
+            (host.nextFloat() - 0.5) * 14,
+            8 + host.nextFloat() * 12,
+            (host.nextFloat() - 0.5) * 14,
+            repMat,
+            repShade,
+            0.4,
+            16 + host.nextInt(16),
+          );
+        } else {
+          this.depositClod(host, i, sweep.x, sweep.y, sweep.z, maxRange, minY);
+          this.clodPool.removeAt(i);
+          continue;
+        }
+      }
+
+      commitBallisticStep(c, i, sweep, bounces, age);
+      i += 1;
     }
   }
 
@@ -1309,12 +1053,10 @@ export class VoxelDebrisSystem {
       const mat = (clodVoxels.voxelMaterial[base + k] ?? MaterialId.Earth) as MaterialId;
       const shade = clodVoxels.voxelShade[base + k] ?? 0;
 
-      const tx = 2 * (qy * lz - qz * ly);
-      const ty = 2 * (qz * lx - qx * lz);
-      const tz = 2 * (qx * ly - qy * lx);
-      const wx = px + lx + qw * tx + (qy * tz - qz * ty);
-      const wy = py + ly + qw * ty + (qz * tx - qx * tz);
-      const wz = pz + lz + qw * tz + (qx * ty - qy * tx);
+      const rot = rotateVectorByQuaternion(qx, qy, qz, qw, lx, ly, lz, this.rotatedOffsetScratch);
+      const wx = px + rot.x;
+      const wy = py + rot.y;
+      const wz = pz + rot.z;
 
       if (k < coreKeep) {
         this.depositVoxel(
@@ -1409,18 +1151,13 @@ export class VoxelDebrisSystem {
       const shade = clodVoxels.voxelShade[base + k] ?? 0;
 
       // Rotate local clod offset by current tumbling quaternion so landed chunks keep 3D orientation.
-      const tx = 2 * (qy * lz - qz * ly);
-      const ty = 2 * (qz * lx - qx * lz);
-      const tz = 2 * (qx * ly - qy * lx);
-      const rx = lx + qw * tx + (qy * tz - qz * ty);
-      const ry = ly + qw * ty + (qz * tx - qx * tz);
-      const rz = lz + qw * tz + (qx * ty - qy * tx);
+      const rot = rotateVectorByQuaternion(qx, qy, qz, qw, lx, ly, lz, this.rotatedOffsetScratch);
 
       this.depositVoxel(
         host,
-        Math.floor(px + rx),
-        Math.floor(py + ry),
-        Math.floor(pz + rz),
+        Math.floor(px + rot.x),
+        Math.floor(py + rot.y),
+        Math.floor(pz + rot.z),
         mat,
         shade,
         maxRange,
