@@ -7,6 +7,8 @@ import {
 } from "./boulder3d.ts";
 import { isMobileMaterial, MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import { hash3D, SeededRng } from "./prng.ts";
+import { stepVoxelCellular, type VoxelCellularHost, WATER_DISPERSION } from "./voxelCellular.ts";
+import { type ChunkBounds, VoxelChunkTracker } from "./voxelChunks.ts";
 import {
   type DrivingCourseLayout,
   type DrivingCourseOptions,
@@ -21,12 +23,13 @@ import {
 } from "./voxelDebris.ts";
 import { seedStratifiedTerrain, type TerrainSeedOptions } from "./voxelTerrain.ts";
 
+export type { ChunkBounds };
+
 export const DEFAULT_VOXEL_WORLD_WIDTH = 80;
 export const DEFAULT_VOXEL_WORLD_HEIGHT = 64;
 export const DEFAULT_VOXEL_WORLD_DEPTH = 80;
 export const DEFAULT_CHUNK_SIZE = 8;
 
-const WATER_DISPERSION = 4;
 const MAX_IMPACT_RADIUS = 16;
 
 export interface VoxelImpactRequest {
@@ -40,71 +43,6 @@ export interface VoxelDemoOptions extends TerrainSeedOptions {
   /** Override the demo boulder radius in voxels (default scales cleanly with world size). */
   boulderRadius?: number;
 }
-
-export interface ChunkBounds {
-  readonly minX: number;
-  readonly maxX: number;
-  readonly minY: number;
-  readonly maxY: number;
-  readonly minZ: number;
-  readonly maxZ: number;
-}
-
-const PERM_INDICES: readonly (readonly [number, number, number, number])[] = [
-  [0, 1, 2, 3],
-  [0, 1, 3, 2],
-  [0, 2, 1, 3],
-  [0, 2, 3, 1],
-  [0, 3, 1, 2],
-  [0, 3, 2, 1],
-  [1, 0, 2, 3],
-  [1, 0, 3, 2],
-  [1, 2, 0, 3],
-  [1, 2, 3, 0],
-  [1, 3, 0, 2],
-  [1, 3, 2, 0],
-  [2, 0, 1, 3],
-  [2, 0, 3, 1],
-  [2, 1, 0, 3],
-  [2, 1, 3, 0],
-  [2, 3, 0, 1],
-  [2, 3, 1, 0],
-  [3, 0, 1, 2],
-  [3, 0, 2, 1],
-  [3, 1, 0, 2],
-  [3, 1, 2, 0],
-  [3, 2, 0, 1],
-  [3, 2, 1, 0],
-];
-
-function buildOffsetPermutations(
-  offsets: readonly (readonly [dx: number, dz: number])[],
-): Int8Array {
-  const table = new Int8Array(PERM_INDICES.length * 8);
-  let cursor = 0;
-  for (const perm of PERM_INDICES) {
-    for (const dirIndex of perm) {
-      const offset = offsets[dirIndex];
-      table[cursor++] = offset?.[0] ?? 0;
-      table[cursor++] = offset?.[1] ?? 0;
-    }
-  }
-  return table;
-}
-
-const CARDINAL_PERMS = buildOffsetPermutations([
-  [1, 0],
-  [-1, 0],
-  [0, 1],
-  [0, -1],
-]);
-
-const DIAGONAL_PERMS = buildOffsetPermutations([
-  [1, 1],
-  [-1, 1],
-  [1, -1],
-  [-1, -1],
-]);
 
 /**
  * DOM-free, deterministic 3D voxel simulation world backed by flat typed arrays.
@@ -121,7 +59,7 @@ const DIAGONAL_PERMS = buildOffsetPermutations([
  * - `get(x, y, z)` returns `MaterialId.Stone` out-of-bounds (solid containment for cellular rules).
  * - `inBounds(x, y, z)` and direct `cells` reads let collision systems treat out-of-bounds as open air.
  */
-export class VoxelWorld implements VoxelDebrisHost {
+export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost {
   readonly width: number;
   readonly height: number;
   readonly depth: number;
@@ -137,19 +75,9 @@ export class VoxelWorld implements VoxelDebrisHost {
 
   readonly cells: Uint8Array;
   readonly shades: Uint8Array;
+  readonly updatedAt: Uint32Array;
 
-  private readonly updatedAt: Uint32Array;
-  private readonly dirtyChunks: Uint8Array;
-  private dirtyChunkTotal = 0;
-
-  private activeChunks: Uint8Array;
-  private nextActiveChunks: Uint8Array;
-  private activeLayerCounts: Uint16Array;
-  private nextActiveLayerCounts: Uint16Array;
-  private activeChunkTotal = 0;
-  private nextActiveChunkTotal = 0;
-  private lastStepVisitedChunkCount = 0;
-
+  private readonly chunks: VoxelChunkTracker;
   private readonly rng: SeededRng;
   private readonly debris: VoxelDebrisSystem;
   private demoBoulder: Boulder3D | null = null;
@@ -185,21 +113,16 @@ export class VoxelWorld implements VoxelDebrisHost {
     this.strideY = width * depth;
     this.size = width * height * depth;
 
-    this.chunkSize = chunkSize;
-    this.chunksX = Math.ceil(width / chunkSize);
-    this.chunksY = Math.ceil(height / chunkSize);
-    this.chunksZ = Math.ceil(depth / chunkSize);
-    this.chunkCount = this.chunksX * this.chunksY * this.chunksZ;
+    this.chunks = new VoxelChunkTracker(width, height, depth, chunkSize);
+    this.chunkSize = this.chunks.chunkSize;
+    this.chunksX = this.chunks.chunksX;
+    this.chunksY = this.chunks.chunksY;
+    this.chunksZ = this.chunks.chunksZ;
+    this.chunkCount = this.chunks.chunkCount;
 
     this.cells = new Uint8Array(this.size);
     this.shades = new Uint8Array(this.size);
     this.updatedAt = new Uint32Array(this.size);
-
-    this.dirtyChunks = new Uint8Array(this.chunkCount);
-    this.activeChunks = new Uint8Array(this.chunkCount);
-    this.nextActiveChunks = new Uint8Array(this.chunkCount);
-    this.activeLayerCounts = new Uint16Array(this.chunksY);
-    this.nextActiveLayerCounts = new Uint16Array(this.chunksY);
 
     this.rng = new SeededRng(seed);
     this.debris = new VoxelDebrisSystem(this.size);
@@ -283,16 +206,16 @@ export class VoxelWorld implements VoxelDebrisHost {
   }
 
   get dirtyChunkCount(): number {
-    return this.dirtyChunkTotal;
+    return this.chunks.dirtyChunkCount;
   }
 
   get activeChunkCount(): number {
-    return this.activeChunkTotal;
+    return this.chunks.activeChunkCount;
   }
 
   /** Number of active chunks scanned during the most recent `step()` call. */
   get lastStepVisitedChunks(): number {
-    return this.lastStepVisitedChunkCount;
+    return this.chunks.lastStepVisitedChunks;
   }
 
   resetRng(seed = this.rng.initialSeed): void {
@@ -379,9 +302,9 @@ export class VoxelWorld implements VoxelDebrisHost {
     const paletteSize = MATERIALS[material].palette.length;
     this.shades[idx] = paletteSize > 1 ? this.rng.nextInt(paletteSize) : 0;
 
-    this.markDirtyForVoxel(x, y, z);
+    this.chunks.markDirtyForVoxel(x, y, z);
     if (isMobileMaterial(material) || material === MaterialId.Empty || isMobileMaterial(previous)) {
-      this.wakeCurrentForVoxel(x, y, z);
+      this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
     }
   }
 
@@ -465,19 +388,13 @@ export class VoxelWorld implements VoxelDebrisHost {
     this.cells.fill(MaterialId.Empty);
     this.shades.fill(0);
     this.updatedAt.fill(0);
-    this.activeChunks.fill(0);
-    this.nextActiveChunks.fill(0);
-    this.activeLayerCounts.fill(0);
-    this.nextActiveLayerCounts.fill(0);
-    this.activeChunkTotal = 0;
-    this.nextActiveChunkTotal = 0;
-    this.lastStepVisitedChunkCount = 0;
+    this.chunks.resetActivity();
     this.impactSurfaceY = 0;
     this.currentTick = 0;
     this.particleCount = 0;
 
     if (hadParticles) {
-      this.markAllChunksDirty();
+      this.chunks.markAllChunksDirty();
     }
   }
 
@@ -652,96 +569,46 @@ export class VoxelWorld implements VoxelDebrisHost {
   }
 
   inChunkBounds(cx: number, cy: number, cz: number): boolean {
-    return (
-      cx >= 0 && cx < this.chunksX && cy >= 0 && cy < this.chunksY && cz >= 0 && cz < this.chunksZ
-    );
+    return this.chunks.inChunkBounds(cx, cy, cz);
   }
 
   chunkIndexOf(cx: number, cy: number, cz: number): number {
-    return (cy * this.chunksZ + cz) * this.chunksX + cx;
+    return this.chunks.chunkIndexOf(cx, cy, cz);
   }
 
   getChunkBounds(cx: number, cy: number, cz: number): ChunkBounds {
-    const minX = cx * this.chunkSize;
-    const minY = cy * this.chunkSize;
-    const minZ = cz * this.chunkSize;
-    return {
-      minX,
-      maxX: Math.min(this.width, minX + this.chunkSize),
-      minY,
-      maxY: Math.min(this.height, minY + this.chunkSize),
-      minZ,
-      maxZ: Math.min(this.depth, minZ + this.chunkSize),
-    };
+    return this.chunks.getChunkBounds(cx, cy, cz);
   }
 
   isChunkDirty(cx: number, cy: number, cz: number): boolean {
-    if (!this.inChunkBounds(cx, cy, cz)) {
-      return false;
-    }
-    return this.dirtyChunks[this.chunkIndexOf(cx, cy, cz)] !== 0;
+    return this.chunks.isChunkDirty(cx, cy, cz);
   }
 
   isChunkActive(cx: number, cy: number, cz: number): boolean {
-    if (!this.inChunkBounds(cx, cy, cz)) {
-      return false;
-    }
-    return this.activeChunks[this.chunkIndexOf(cx, cy, cz)] !== 0;
+    return this.chunks.isChunkActive(cx, cy, cz);
   }
 
   markChunkDirty(cx: number, cy: number, cz: number): void {
-    if (!this.inChunkBounds(cx, cy, cz)) {
-      return;
-    }
-    const idx = this.chunkIndexOf(cx, cy, cz);
-    if (this.dirtyChunks[idx] === 0) {
-      this.dirtyChunks[idx] = 1;
-      this.dirtyChunkTotal += 1;
-    }
+    this.chunks.markChunkDirty(cx, cy, cz);
   }
 
   markAllChunksDirty(): void {
-    this.dirtyChunks.fill(1);
-    this.dirtyChunkTotal = this.chunkCount;
+    this.chunks.markAllChunksDirty();
   }
 
   clearDirtyChunk(cx: number, cy: number, cz: number): void {
-    if (!this.inChunkBounds(cx, cy, cz)) {
-      return;
-    }
-    const idx = this.chunkIndexOf(cx, cy, cz);
-    if (this.dirtyChunks[idx] !== 0) {
-      this.dirtyChunks[idx] = 0;
-      this.dirtyChunkTotal -= 1;
-    }
+    this.chunks.clearDirtyChunk(cx, cy, cz);
   }
 
   clearDirtyChunks(): void {
-    if (this.dirtyChunkTotal === 0) {
-      return;
-    }
-    this.dirtyChunks.fill(0);
-    this.dirtyChunkTotal = 0;
+    this.chunks.clearDirtyChunks();
   }
 
   /** Visit every currently dirty chunk without allocating intermediate arrays. */
   forEachDirtyChunk(
     callback: (cx: number, cy: number, cz: number, chunkIndex: number) => void,
   ): void {
-    if (this.dirtyChunkTotal === 0) {
-      return;
-    }
-    let idx = 0;
-    for (let cy = 0; cy < this.chunksY; cy += 1) {
-      for (let cz = 0; cz < this.chunksZ; cz += 1) {
-        for (let cx = 0; cx < this.chunksX; cx += 1) {
-          if (this.dirtyChunks[idx] !== 0) {
-            callback(cx, cy, cz, idx);
-          }
-          idx += 1;
-        }
-      }
-    }
+    this.chunks.forEachDirtyChunk(callback);
   }
 
   /**
@@ -751,38 +618,20 @@ export class VoxelWorld implements VoxelDebrisHost {
   consumeDirtyChunks(
     callback: (cx: number, cy: number, cz: number, chunkIndex: number) => void,
   ): number {
-    if (this.dirtyChunkTotal === 0) {
-      return 0;
-    }
-    let consumed = 0;
-    let idx = 0;
-    for (let cy = 0; cy < this.chunksY; cy += 1) {
-      for (let cz = 0; cz < this.chunksZ; cz += 1) {
-        for (let cx = 0; cx < this.chunksX; cx += 1) {
-          if (this.dirtyChunks[idx] !== 0) {
-            this.dirtyChunks[idx] = 0;
-            consumed += 1;
-            callback(cx, cy, cz, idx);
-          }
-          idx += 1;
-        }
-      }
-    }
-    this.dirtyChunkTotal = 0;
-    return consumed;
+    return this.chunks.consumeDirtyChunks(callback);
   }
 
   /** Advance the 3D cellular, debris, and boulder simulation by one fixed step (zero heap allocations). */
   step(dtSeconds = 1 / 60): void {
     this.currentTick += 1;
-    this.lastStepVisitedChunkCount = 0;
+    this.chunks.beginStep();
 
     if (this.debris.isActive) {
       this.debris.step(this, dtSeconds);
     }
 
-    if (this.activeChunkTotal > 0) {
-      this.stepCellularChunks();
+    if (this.chunks.activeChunkCount > 0) {
+      stepVoxelCellular(this, this.chunks, this.currentTick);
     }
 
     if (this.demoBoulder) {
@@ -813,9 +662,9 @@ export class VoxelWorld implements VoxelDebrisHost {
     this.shades[idx] = shade;
     this.updatedAt[idx] = this.currentTick;
     this.particleCount += 1;
-    this.markDirtyForVoxel(x, y, z);
+    this.chunks.markDirtyForVoxel(x, y, z);
     if (isMobileMaterial(material)) {
-      this.wakeCurrentForVoxel(x, y, z);
+      this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
     }
     return true;
   }
@@ -832,8 +681,8 @@ export class VoxelWorld implements VoxelDebrisHost {
     targetIdx: number,
   ): void {
     this.swapVoxels(sx, sy, sz, sourceIdx, tx, ty, tz, targetIdx, this.currentTick);
-    this.wakeCurrentForVoxel(sx, sy, sz);
-    this.wakeCurrentForVoxel(tx, ty, tz);
+    this.chunks.wakeCurrentForVoxel(sx, sy, sz, WATER_DISPERSION);
+    this.chunks.wakeCurrentForVoxel(tx, ty, tz, WATER_DISPERSION);
   }
 
   /** @internal Host callback for {@link VoxelDebrisSystem}. */
@@ -846,92 +695,35 @@ export class VoxelWorld implements VoxelDebrisHost {
     return this.updatedAt[idx] === this.currentTick;
   }
 
-  private stepCellularChunks(): void {
-    const stamp = this.currentTick;
-    // Cycle across all 4 horizontal sweep directions over 4 ticks to eliminate bias.
-    const xForward = (stamp & 1) === 1;
-    const zForward = ((stamp >> 1) & 1) === 1;
-    const chunkSize = this.chunkSize;
+  /** @internal Host callback for {@link stepVoxelCellular}. */
+  swapVoxels(
+    ax: number,
+    ay: number,
+    az: number,
+    aIdx: number,
+    bx: number,
+    by: number,
+    bz: number,
+    bIdx: number,
+    stamp: number,
+  ): void {
+    const matA = this.cells[aIdx] ?? MaterialId.Empty;
+    const matB = this.cells[bIdx] ?? MaterialId.Empty;
+    this.cells[aIdx] = matB;
+    this.cells[bIdx] = matA;
 
-    this.lastStepVisitedChunkCount = this.activeChunkTotal;
+    const shadeA = this.shades[aIdx] ?? 0;
+    const shadeB = this.shades[bIdx] ?? 0;
+    this.shades[aIdx] = shadeB;
+    this.shades[bIdx] = shadeA;
 
-    const czStart = zForward ? 0 : this.chunksZ - 1;
-    const czEnd = zForward ? this.chunksZ : -1;
-    const czStep = zForward ? 1 : -1;
+    this.updatedAt[aIdx] = stamp;
+    this.updatedAt[bIdx] = stamp;
 
-    const cxStart = xForward ? 0 : this.chunksX - 1;
-    const cxEnd = xForward ? this.chunksX : -1;
-    const cxStep = xForward ? 1 : -1;
-
-    for (let cy = 0; cy < this.chunksY; cy += 1) {
-      if ((this.activeLayerCounts[cy] ?? 0) === 0) {
-        continue;
-      }
-
-      const yMin = cy * chunkSize;
-      const yMax = Math.min(this.height, yMin + chunkSize);
-      const chunkLayerBase = cy * this.chunksZ;
-
-      for (let y = yMin; y < yMax; y += 1) {
-        const yOffset = y * this.strideY;
-
-        for (let cz = czStart; cz !== czEnd; cz += czStep) {
-          const zMin = cz * chunkSize;
-          const zMax = Math.min(this.depth, zMin + chunkSize);
-          const chunkRowBase = (chunkLayerBase + cz) * this.chunksX;
-
-          for (let cx = cxStart; cx !== cxEnd; cx += cxStep) {
-            if (this.activeChunks[chunkRowBase + cx] === 0) {
-              continue;
-            }
-
-            const xMin = cx * chunkSize;
-            const xMax = Math.min(this.width, xMin + chunkSize);
-
-            const zStart = zForward ? zMin : zMax - 1;
-            const zEnd = zForward ? zMax : zMin - 1;
-            const zStep = zForward ? 1 : -1;
-
-            const xStart = xForward ? xMin : xMax - 1;
-            const xEnd = xForward ? xMax : xMin - 1;
-            const xStep = xForward ? 1 : -1;
-
-            for (let z = zStart; z !== zEnd; z += zStep) {
-              const rowOffset = yOffset + z * this.strideZ;
-              for (let x = xStart; x !== xEnd; x += xStep) {
-                const idx = rowOffset + x;
-                if (this.updatedAt[idx] === stamp) {
-                  continue;
-                }
-                const material = (this.cells[idx] ?? MaterialId.Empty) as MaterialId;
-                if (material === MaterialId.Empty) {
-                  continue;
-                }
-                const phase = MATERIALS[material].phase;
-                if (phase === "powder") {
-                  this.stepPowder(x, y, z, idx, material, stamp);
-                } else if (phase === "liquid") {
-                  this.stepLiquid(x, y, z, idx, material, stamp);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    const prevActive = this.activeChunks;
-    this.activeChunks = this.nextActiveChunks;
-    this.nextActiveChunks = prevActive;
-    this.nextActiveChunks.fill(0);
-
-    const prevLayers = this.activeLayerCounts;
-    this.activeLayerCounts = this.nextActiveLayerCounts;
-    this.nextActiveLayerCounts = prevLayers;
-    this.nextActiveLayerCounts.fill(0);
-
-    this.activeChunkTotal = this.nextActiveChunkTotal;
-    this.nextActiveChunkTotal = 0;
+    this.chunks.markDirtyForVoxel(ax, ay, az);
+    this.chunks.markDirtyForVoxel(bx, by, bz);
+    this.chunks.wakeNextForVoxel(ax, ay, az, WATER_DISPERSION);
+    this.chunks.wakeNextForVoxel(bx, by, bz, WATER_DISPERSION);
   }
 
   private readonly handleBoulderPenetration: Boulder3DPenetrationHandler = (
@@ -1186,331 +978,7 @@ export class VoxelWorld implements VoxelDebrisHost {
     this.cells[idx] = MaterialId.Empty;
     this.shades[idx] = 0;
     this.particleCount -= 1;
-    this.markDirtyForVoxel(x, y, z);
-    this.wakeCurrentForVoxel(x, y, z);
-  }
-
-  private stepPowder(
-    x: number,
-    y: number,
-    z: number,
-    idx: number,
-    material: MaterialId,
-    stamp: number,
-  ): void {
-    if (y === 0) {
-      return;
-    }
-    const belowY = y - 1;
-
-    // 1. Fall straight down into air or sink through lighter liquids.
-    if (this.tryDisplace(x, y, z, idx, x, belowY, z, material, stamp)) {
-      return;
-    }
-
-    // 2. Slide down cardinal slopes (±X, ±Z) in uniformly random order.
-    const cardinalBase = this.rng.nextInt(PERM_INDICES.length) * 8;
-    for (let k = 0; k < 8; k += 2) {
-      const dx = CARDINAL_PERMS[cardinalBase + k] ?? 0;
-      const dz = CARDINAL_PERMS[cardinalBase + k + 1] ?? 0;
-      if (this.tryDisplace(x, y, z, idx, x + dx, belowY, z + dz, material, stamp)) {
-        return;
-      }
-    }
-
-    // 3. Slide down corner diagonals (±X, ±Z) for natural 3D conical piling.
-    const diagBase = this.rng.nextInt(PERM_INDICES.length) * 8;
-    for (let k = 0; k < 8; k += 2) {
-      const dx = DIAGONAL_PERMS[diagBase + k] ?? 0;
-      const dz = DIAGONAL_PERMS[diagBase + k + 1] ?? 0;
-      const tx = x + dx;
-      const tz = z + dz;
-      // Avoid squeezing through a sealed diagonal solid corner.
-      if (
-        !this.isPassableByDensity(tx, y, z, material) &&
-        !this.isPassableByDensity(x, y, tz, material)
-      ) {
-        continue;
-      }
-      if (this.tryDisplace(x, y, z, idx, tx, belowY, tz, material, stamp)) {
-        return;
-      }
-    }
-  }
-
-  private stepLiquid(
-    x: number,
-    y: number,
-    z: number,
-    idx: number,
-    material: MaterialId,
-    stamp: number,
-  ): void {
-    if (y > 0) {
-      const belowY = y - 1;
-      if (this.tryDisplace(x, y, z, idx, x, belowY, z, material, stamp)) {
-        return;
-      }
-
-      const cardinalDownBase = this.rng.nextInt(PERM_INDICES.length) * 8;
-      for (let k = 0; k < 8; k += 2) {
-        const dx = CARDINAL_PERMS[cardinalDownBase + k] ?? 0;
-        const dz = CARDINAL_PERMS[cardinalDownBase + k + 1] ?? 0;
-        if (this.tryDisplace(x, y, z, idx, x + dx, belowY, z + dz, material, stamp)) {
-          return;
-        }
-      }
-
-      const diagDownBase = this.rng.nextInt(PERM_INDICES.length) * 8;
-      for (let k = 0; k < 8; k += 2) {
-        const dx = DIAGONAL_PERMS[diagDownBase + k] ?? 0;
-        const dz = DIAGONAL_PERMS[diagDownBase + k + 1] ?? 0;
-        const tx = x + dx;
-        const tz = z + dz;
-        if (
-          !this.isPassableByDensity(tx, y, z, material) &&
-          !this.isPassableByDensity(x, y, tz, material)
-        ) {
-          continue;
-        }
-        if (this.tryDisplace(x, y, z, idx, tx, belowY, tz, material, stamp)) {
-          return;
-        }
-      }
-    }
-
-    // Flow laterally across both X and Z axes in uniformly random order.
-    const flowBase = this.rng.nextInt(PERM_INDICES.length) * 8;
-    for (let k = 0; k < 8; k += 2) {
-      const dx = CARDINAL_PERMS[flowBase + k] ?? 0;
-      const dz = CARDINAL_PERMS[flowBase + k + 1] ?? 0;
-      if (this.tryFlowHorizontally(x, y, z, idx, dx, dz, stamp)) {
-        return;
-      }
-    }
-  }
-
-  private tryFlowHorizontally(
-    x: number,
-    y: number,
-    z: number,
-    sourceIdx: number,
-    dx: number,
-    dz: number,
-    stamp: number,
-  ): boolean {
-    let targetX = x;
-    let targetZ = z;
-    let targetIdx = sourceIdx;
-
-    for (let dist = 1; dist <= WATER_DISPERSION; dist += 1) {
-      const nx = x + dx * dist;
-      const nz = z + dz * dist;
-      if (!this.inBounds(nx, y, nz)) {
-        break;
-      }
-      const nextIdx = this.indexOf(nx, y, nz);
-      if (this.cells[nextIdx] !== MaterialId.Empty) {
-        break;
-      }
-      targetX = nx;
-      targetZ = nz;
-      targetIdx = nextIdx;
-
-      // Stop at the edge of a drop-off so water pours into depressions naturally.
-      if (y > 0 && this.cells[nextIdx - this.strideY] === MaterialId.Empty) {
-        break;
-      }
-    }
-
-    if (targetIdx === sourceIdx) {
-      return false;
-    }
-
-    this.swapVoxels(x, y, z, sourceIdx, targetX, y, targetZ, targetIdx, stamp);
-    return true;
-  }
-
-  private isPassableByDensity(
-    x: number,
-    y: number,
-    z: number,
-    sourceMaterial: MaterialId,
-  ): boolean {
-    if (!this.inBounds(x, y, z)) {
-      return false;
-    }
-    const mat = (this.cells[this.indexOf(x, y, z)] ?? MaterialId.Empty) as MaterialId;
-    if (mat === MaterialId.Empty) {
-      return true;
-    }
-    const spec = MATERIALS[mat];
-    return spec.phase === "liquid" && MATERIALS[sourceMaterial].density > spec.density;
-  }
-
-  private tryDisplace(
-    sx: number,
-    sy: number,
-    sz: number,
-    sourceIdx: number,
-    tx: number,
-    ty: number,
-    tz: number,
-    sourceMaterial: MaterialId,
-    stamp: number,
-  ): boolean {
-    if (!this.inBounds(tx, ty, tz)) {
-      return false;
-    }
-    const targetIdx = this.indexOf(tx, ty, tz);
-    const targetMaterial = (this.cells[targetIdx] ?? MaterialId.Empty) as MaterialId;
-    if (targetMaterial === MaterialId.Empty) {
-      this.swapVoxels(sx, sy, sz, sourceIdx, tx, ty, tz, targetIdx, stamp);
-      return true;
-    }
-
-    const sourceSpec = MATERIALS[sourceMaterial];
-    const targetSpec = MATERIALS[targetMaterial];
-    if (targetSpec.phase === "liquid" && sourceSpec.density > targetSpec.density) {
-      this.swapVoxels(sx, sy, sz, sourceIdx, tx, ty, tz, targetIdx, stamp);
-      return true;
-    }
-
-    return false;
-  }
-
-  private swapVoxels(
-    ax: number,
-    ay: number,
-    az: number,
-    aIdx: number,
-    bx: number,
-    by: number,
-    bz: number,
-    bIdx: number,
-    stamp: number,
-  ): void {
-    const matA = this.cells[aIdx] ?? MaterialId.Empty;
-    const matB = this.cells[bIdx] ?? MaterialId.Empty;
-    this.cells[aIdx] = matB;
-    this.cells[bIdx] = matA;
-
-    const shadeA = this.shades[aIdx] ?? 0;
-    const shadeB = this.shades[bIdx] ?? 0;
-    this.shades[aIdx] = shadeB;
-    this.shades[bIdx] = shadeA;
-
-    this.updatedAt[aIdx] = stamp;
-    this.updatedAt[bIdx] = stamp;
-
-    this.markDirtyForVoxel(ax, ay, az);
-    this.markDirtyForVoxel(bx, by, bz);
-    this.wakeNextForVoxel(ax, ay, az);
-    this.wakeNextForVoxel(bx, by, bz);
-  }
-
-  private markDirtyForVoxel(x: number, y: number, z: number): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
-
-    this.markChunkDirtyUnchecked(cx, cy, cz);
-
-    if (lx === 0 && cx > 0) {
-      this.markChunkDirtyUnchecked(cx - 1, cy, cz);
-    }
-    if (lx === cs - 1 && cx + 1 < this.chunksX) {
-      this.markChunkDirtyUnchecked(cx + 1, cy, cz);
-    }
-
-    if (ly === 0 && cy > 0) {
-      this.markChunkDirtyUnchecked(cx, cy - 1, cz);
-    }
-    if (ly === cs - 1 && cy + 1 < this.chunksY) {
-      this.markChunkDirtyUnchecked(cx, cy + 1, cz);
-    }
-
-    if (lz === 0 && cz > 0) {
-      this.markChunkDirtyUnchecked(cx, cy, cz - 1);
-    }
-    if (lz === cs - 1 && cz + 1 < this.chunksZ) {
-      this.markChunkDirtyUnchecked(cx, cy, cz + 1);
-    }
-  }
-
-  private markChunkDirtyUnchecked(cx: number, cy: number, cz: number): void {
-    const idx = this.chunkIndexOf(cx, cy, cz);
-    if (this.dirtyChunks[idx] === 0) {
-      this.dirtyChunks[idx] = 1;
-      this.dirtyChunkTotal += 1;
-    }
-  }
-
-  private wakeCurrentForVoxel(x: number, y: number, z: number): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
-    const hMargin = Math.min(WATER_DISPERSION, cs);
-
-    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
-    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
-    const minCy = ly === 0 && cy > 0 ? cy - 1 : cy;
-    const maxCy = ly === cs - 1 && cy + 1 < this.chunksY ? cy + 1 : cy;
-    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
-    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
-
-    for (let ny = minCy; ny <= maxCy; ny += 1) {
-      for (let nz = minCz; nz <= maxCz; nz += 1) {
-        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
-        for (let nx = minCx; nx <= maxCx; nx += 1) {
-          const idx = rowBase + nx;
-          if (this.activeChunks[idx] === 0) {
-            this.activeChunks[idx] = 1;
-            this.activeLayerCounts[ny] = (this.activeLayerCounts[ny] ?? 0) + 1;
-            this.activeChunkTotal += 1;
-          }
-        }
-      }
-    }
-  }
-
-  private wakeNextForVoxel(x: number, y: number, z: number): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
-    const hMargin = Math.min(WATER_DISPERSION, cs);
-
-    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
-    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
-    const minCy = ly === 0 && cy > 0 ? cy - 1 : cy;
-    const maxCy = ly === cs - 1 && cy + 1 < this.chunksY ? cy + 1 : cy;
-    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
-    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
-
-    for (let ny = minCy; ny <= maxCy; ny += 1) {
-      for (let nz = minCz; nz <= maxCz; nz += 1) {
-        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
-        for (let nx = minCx; nx <= maxCx; nx += 1) {
-          const idx = rowBase + nx;
-          if (this.nextActiveChunks[idx] === 0) {
-            this.nextActiveChunks[idx] = 1;
-            this.nextActiveLayerCounts[ny] = (this.nextActiveLayerCounts[ny] ?? 0) + 1;
-            this.nextActiveChunkTotal += 1;
-          }
-        }
-      }
-    }
+    this.chunks.markDirtyForVoxel(x, y, z);
+    this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
   }
 }
