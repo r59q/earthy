@@ -1,15 +1,43 @@
 import { describe, expect, it } from "vitest";
-import { Buggy, type DrivingCommand, emitBuggyTireSpray } from "./buggy.ts";
+import {
+  BUGGY_CONTACT_PATCH_HALF_LENGTH,
+  BUGGY_CONTACT_PATCH_HALF_WIDTH,
+  BUGGY_RIDE_HEIGHT,
+  BUGGY_SUSPENSION_TRAVEL,
+  BUGGY_TRACK,
+  BUGGY_WHEEL_RADIUS,
+  BUGGY_WHEEL_WIDTH,
+  BUGGY_WHEELBASE,
+  Buggy,
+  type DrivingCommand,
+  emitBuggyTireSpray,
+} from "./buggy.ts";
 import { MATERIALS, MaterialId, type MaterialSpec } from "./materials.ts";
+import {
+  BUGGY_PLANNING_ENVELOPE,
+  DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+  DEFAULT_DRIVING_COURSE_DEPTH,
+  DEFAULT_DRIVING_COURSE_HEIGHT,
+  DEFAULT_DRIVING_COURSE_WIDTH,
+} from "./voxelCourse.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
 
-const START = { x: 8.25, y: 1, z: 10.5, heading: 0 };
-const FORWARD = { throttle: 1, brake: 0, steer: 0 };
-const BRAKE = { throttle: 0, brake: 1, steer: 0 };
-const REVERSE = { throttle: -1, brake: 0, steer: 0 };
+const FLAT_WIDTH = 220;
+const FLAT_HEIGHT = 20;
+const FLAT_DEPTH = 180;
+const START = { x: 64.25, y: 1, z: 80.5, heading: 0 };
+const FORWARD: DrivingCommand = { throttle: 1, brake: 0, steer: 0 };
+const BRAKE: DrivingCommand = { throttle: 0, brake: 1, steer: 0 };
+const REVERSE: DrivingCommand = { throttle: -1, brake: 0, steer: 0 };
+const IDLE: DrivingCommand = { throttle: 0, brake: 0, steer: 0 };
 
-function flatWorld(material: MaterialId): VoxelWorld {
-  const world = new VoxelWorld(32, 8, 20);
+function flatWorld(
+  material: MaterialId,
+  width = FLAT_WIDTH,
+  height = FLAT_HEIGHT,
+  depth = FLAT_DEPTH,
+): VoxelWorld {
+  const world = new VoxelWorld(width, height, depth, 0x517cc1b7, 16);
   for (let z = 0; z < world.depth; z += 1) {
     for (let x = 0; x < world.width; x += 1) {
       world.set(x, 0, z, material);
@@ -18,14 +46,113 @@ function flatWorld(material: MaterialId): VoxelWorld {
   return world;
 }
 
-function drive(buggy: Buggy, command: DrivingCommand, ticks: number): void {
-  for (let i = 0; i < ticks; i += 1) {
-    buggy.step(command);
+function fillBox(
+  world: VoxelWorld,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  minZ: number,
+  maxZ: number,
+  material: MaterialId,
+): void {
+  for (let y = minY; y <= maxY; y += 1) {
+    for (let z = minZ; z <= maxZ; z += 1) {
+      for (let x = minX; x <= maxX; x += 1) {
+        if (world.inBounds(x, y, z)) {
+          world.set(x, y, z, material);
+        }
+      }
+    }
   }
 }
 
+function drive(buggy: Buggy, command: DrivingCommand, ticks: number, dtSeconds = 1 / 60): void {
+  for (let i = 0; i < ticks; i += 1) {
+    buggy.step(command, dtSeconds);
+  }
+}
+
+function expectValidPose(buggy: Buggy): void {
+  expect(Object.values(buggy.chassis).every(Number.isFinite)).toBe(true);
+  expect(Number.isFinite(buggy.speed)).toBe(true);
+  for (const wheel of buggy.wheels) {
+    expect(
+      [wheel.x, wheel.y, wheel.z, wheel.steering, wheel.roll, wheel.grip].every(Number.isFinite),
+    ).toBe(true);
+    expect(wheel.grounded).toBe(wheel.contact.count > 0);
+    expect(wheel.contact.count).toBeGreaterThanOrEqual(0);
+    expect(wheel.contact.grip).toBeGreaterThanOrEqual(0);
+    expect(wheel.contact.grip).toBeLessThanOrEqual(1);
+    expect(Number.isFinite(wheel.contact.contactY)).toBe(true);
+  }
+}
+
+describe("Buggy scale and default driving course", () => {
+  it("matches the 20-voxel tire proportions and starts supported at rest in the first section of the expanded default course", () => {
+    const world = new VoxelWorld(
+      DEFAULT_DRIVING_COURSE_WIDTH,
+      DEFAULT_DRIVING_COURSE_HEIGHT,
+      DEFAULT_DRIVING_COURSE_DEPTH,
+      0x517cc1b7,
+      DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+    );
+    const layout = world.seedDrivingCourse();
+    const buggy = new Buggy(world, layout.start);
+    const [fl, fr, rl] = buggy.wheels;
+
+    expect(BUGGY_WHEEL_RADIUS * 2).toBeCloseTo(BUGGY_PLANNING_ENVELOPE.tireDiameter, 5);
+    expect(BUGGY_WHEELBASE).toBeCloseTo(BUGGY_PLANNING_ENVELOPE.wheelbase, 5);
+    expect(BUGGY_TRACK).toBeCloseTo(BUGGY_PLANNING_ENVELOPE.track, 5);
+    expect(BUGGY_WHEELBASE + BUGGY_WHEEL_RADIUS * 2).toBeLessThanOrEqual(
+      BUGGY_PLANNING_ENVELOPE.length,
+    );
+    expect(BUGGY_TRACK + BUGGY_WHEEL_WIDTH).toBeLessThanOrEqual(BUGGY_PLANNING_ENVELOPE.width);
+
+    expect(buggy.speed).toBe(0);
+    expect(buggy.chassis.x).toBe(layout.start.x);
+    expect(buggy.chassis.z).toBe(layout.start.z);
+    expect(buggy.chassis.y).toBeCloseTo(layout.start.y + BUGGY_RIDE_HEIGHT, 6);
+    expect(buggy.chassis.pitch).toBe(0);
+    expect(buggy.chassis.bank).toBe(0);
+
+    expect(fl.x - rl.x).toBeCloseTo(BUGGY_WHEELBASE, 6);
+    expect(fr.z - fl.z).toBeCloseTo(BUGGY_TRACK, 6);
+
+    const firstSection = layout.sections[0];
+    for (const wheel of buggy.wheels) {
+      expect(wheel.radius).toBe(BUGGY_WHEEL_RADIUS);
+      expect(wheel.width).toBe(BUGGY_WHEEL_WIDTH);
+      expect(wheel.grounded).toBe(true);
+      expect(wheel.material).toBe(firstSection.material);
+      expect(wheel.grip).toBeCloseTo(MATERIALS[firstSection.material].tireGrip, 6);
+      expect(wheel.y - wheel.radius).toBeCloseTo(layout.start.y, 6);
+      expect(wheel.contact.count).toBeGreaterThan(20);
+      expect(wheel.contact.minX).toBeGreaterThanOrEqual(firstSection.minX);
+      expect(wheel.contact.maxX).toBeLessThan(firstSection.maxX);
+      expect(wheel.contact.minZ).toBeGreaterThanOrEqual(firstSection.minZ);
+      expect(wheel.contact.maxZ).toBeLessThan(firstSection.maxZ);
+    }
+
+    // Traverses Grass -> Sand -> Stone across the default course at fixed ticks.
+    const seenSections = new Set<MaterialId>([fl.material]);
+    for (let tick = 0; tick < 600; tick += 1) {
+      buggy.step(FORWARD);
+      if (fl.grounded) {
+        seenSections.add(fl.material);
+      }
+      if (rl.grounded && rl.material === MaterialId.Stone) {
+        break;
+      }
+    }
+    expect(seenSections).toEqual(new Set([MaterialId.Grass, MaterialId.Sand, MaterialId.Stone]));
+    expect(buggy.wheels.every((wheel) => wheel.material === MaterialId.Stone)).toBe(true);
+    expectValidPose(buggy);
+  });
+});
+
 describe("Buggy driving", () => {
-  it("drives along the starting heading, brakes to rest and reverses wheel roll", () => {
+  it("drives along the starting heading, brakes to rest and reverses wheel roll at the 20-voxel tire scale", () => {
     const buggy = new Buggy(flatWorld(MaterialId.Stone), { ...START, heading: Math.PI / 2 });
     const body = buggy.chassis;
     const [fl, fr, rl] = buggy.wheels;
@@ -33,37 +160,42 @@ describe("Buggy driving", () => {
     expect(fl.x).toBeGreaterThan(fr.x);
     expect(fl.z).toBeGreaterThan(rl.z);
     expect(body.y).toBeGreaterThan(fl.y);
+
     drive(buggy, FORWARD, 45);
-    expect(body.x).toBeCloseTo(START.x);
-    expect(body.z).toBeGreaterThan(START.z + 1);
+    expect(body.x).toBeCloseTo(START.x, 5);
+    expect(body.z).toBeGreaterThan(START.z + 10);
     expect(buggy.speed).toBeGreaterThan(0);
     for (const wheel of buggy.wheels) {
-      expect(wheel.radius).toBeGreaterThan(0);
-      expect(wheel.roll * wheel.radius).toBeCloseTo(body.z - START.z);
-      expect(wheel.y - wheel.radius).toBeCloseTo(START.y);
+      expect(wheel.radius).toBe(BUGGY_WHEEL_RADIUS);
+      expect(wheel.roll * wheel.radius).toBeCloseTo(body.z - START.z, 5);
+      expect(wheel.y - wheel.radius).toBeCloseTo(START.y, 5);
     }
 
     const speed = buggy.speed;
     buggy.step(BRAKE);
     expect(buggy.speed).toBeLessThan(speed);
     expect(buggy.speed).toBeGreaterThan(0);
-    drive(buggy, BRAKE, 30);
+    drive(buggy, BRAKE, 40);
     expect(buggy.speed).toBe(0);
+
     const stoppedZ = body.z;
     const stoppedRoll = fl.roll;
     drive(buggy, BRAKE, 5);
     expect(body.z).toBe(stoppedZ);
+
     drive(buggy, REVERSE, 30);
     expect(buggy.speed).toBeLessThan(0);
     expect(body.z).toBeLessThan(stoppedZ);
     expect(fl.roll).toBeLessThan(stoppedRoll);
-    drive(buggy, BRAKE, 30);
+
+    drive(buggy, BRAKE, 40);
     expect(buggy.speed).toBe(0);
+    expectValidPose(buggy);
   });
 
   it.each([-1, 1])("turns with steer %i and rolls the outside tires farther", (steer) => {
     const buggy = new Buggy(flatWorld(MaterialId.Grass), START);
-    drive(buggy, { ...FORWARD, steer }, 45);
+    drive(buggy, { ...FORWARD, steer }, 60);
     const { heading, x, z } = buggy.chassis;
     const [fl, fr, rl, rr] = buggy.wheels;
     expect(x).toBeGreaterThan(START.x);
@@ -78,9 +210,10 @@ describe("Buggy driving", () => {
     expect(Math.atan2(fl.z - rl.z, fl.x - rl.x)).toBeCloseTo(heading);
     expect((fl.x + rr.x) / 2).toBeCloseTo(x);
     expect((fl.z + rr.z) / 2).toBeCloseTo(z);
+    expectValidPose(buggy);
   });
 
-  it("replays the same commands with identical chassis and wheel state at every tick", () => {
+  it("replays the same commands with identical chassis, wheel, and contact footprint state at every tick", () => {
     const a = new Buggy(flatWorld(MaterialId.Sand), START);
     const b = new Buggy(flatWorld(MaterialId.Sand), START);
     for (const command of [FORWARD, { ...FORWARD, steer: 0.6 }, BRAKE, { ...REVERSE, steer: -1 }]) {
@@ -95,7 +228,7 @@ describe("Buggy driving", () => {
   });
 });
 
-describe("Buggy tire contact", () => {
+describe("Buggy multi-voxel tire contact", () => {
   it("travels measurably farther on grass than sand and farthest on stone under equal input", () => {
     function distanceOn(material: MaterialId): number {
       const buggy = new Buggy(flatWorld(material), START);
@@ -106,131 +239,388 @@ describe("Buggy tire contact", () => {
     const sand = distanceOn(MaterialId.Sand);
     const grass = distanceOn(MaterialId.Grass);
     const stone = distanceOn(MaterialId.Stone);
-    expect(sand).toBeGreaterThan(1);
-    expect(grass).toBeGreaterThan(sand + 0.5);
-    expect(stone).toBeGreaterThan(grass + 0.5);
+    expect(sand).toBeGreaterThan(5);
+    expect(grass).toBeGreaterThan(sand + 2);
+    expect(stone).toBeGreaterThan(grass + 2);
   });
 
-  it("uses each tire's live material for the very next acceleration", () => {
+  it("bridges a small depression under the hub using surrounding support, but loses contact over a hole wider than the tire patch", () => {
+    const world = flatWorld(MaterialId.Grass);
+    const buggy = new Buggy(world, START);
+    const [fl, fr, rl, rr] = buggy.wheels;
+    const hubX = Math.floor(fl.x);
+    const hubZ = Math.floor(fl.z);
+    const initialHubY = fl.y;
+    const initialCount = fl.contact.count;
+
+    // Carve a 3×3 depression directly under the front-left hub while leaving the rest of the patch intact.
+    fillBox(world, hubX - 1, hubX + 1, 0, 0, hubZ - 1, hubZ + 1, MaterialId.Empty);
+    buggy.step(IDLE);
+
+    expect(fl.grounded).toBe(true);
+    expect(fl.material).toBe(MaterialId.Grass);
+    expect(fl.y).toBeCloseTo(initialHubY, 6);
+    expect(fl.contact.count).toBeGreaterThan(0);
+    expect(fl.contact.count).toBeLessThan(initialCount);
+    // The carved hub column itself is excluded from the supported footprint.
+    let foundHubHole = false;
+    for (let i = 0; i < fl.contact.count; i += 1) {
+      if (fl.contact.cellX[i] === hubX && fl.contact.cellZ[i] === hubZ) {
+        foundHubHole = true;
+      }
+    }
+    expect(foundHubHole).toBe(false);
+
+    // Widen the hole beyond the full oriented tire contact patch -> front-left loses contact cleanly.
+    const holeHalfX = Math.ceil(BUGGY_CONTACT_PATCH_HALF_LENGTH) + 2;
+    const holeHalfZ = Math.ceil(BUGGY_CONTACT_PATCH_HALF_WIDTH) + 2;
+    fillBox(
+      world,
+      hubX - holeHalfX,
+      hubX + holeHalfX,
+      0,
+      0,
+      hubZ - holeHalfZ,
+      hubZ + holeHalfZ,
+      MaterialId.Empty,
+    );
+    buggy.step(FORWARD);
+
+    expect(fl.grounded).toBe(false);
+    expect(fl.material).toBe(MaterialId.Empty);
+    expect(fl.contact.count).toBe(0);
+    expect(fl.grip).toBe(0);
+    expect(fl.roll).toBe(0);
+    for (const wheel of [fr, rl, rr]) {
+      expect(wheel.grounded).toBe(true);
+      expect(wheel.roll).toBeGreaterThan(0);
+    }
+
+    // Refilling the hole under the front-left tire restores contact and roll on the very next tick.
+    fillBox(
+      world,
+      hubX - holeHalfX,
+      hubX + holeHalfX,
+      0,
+      0,
+      hubZ - holeHalfZ,
+      hubZ + holeHalfZ,
+      MaterialId.Stone,
+    );
+    buggy.step(FORWARD);
+    expect(fl.grounded).toBe(true);
+    expect(fl.material).toBe(MaterialId.Stone);
+    expect(fl.contact.count).toBeGreaterThan(0);
+    expect(fl.roll).toBeGreaterThan(0);
+    expectValidPose(buggy);
+  });
+
+  it("supports a tire from off-center terrain when the hub center column is empty", () => {
+    const world = flatWorld(MaterialId.Grass);
+    const buggy = new Buggy(world, START);
+    const [fl] = buggy.wheels;
+    const hubX = Math.floor(fl.x);
+    const hubZ = Math.floor(fl.z);
+
+    // Clear the entire front-left tire area, then leave only a lateral off-center Stone strip at v ≈ +3.
+    fillBox(world, hubX - 8, hubX + 8, 0, 0, hubZ - 8, hubZ + 8, MaterialId.Empty);
+    fillBox(world, hubX - 2, hubX + 2, 0, 0, hubZ + 2, hubZ + 3, MaterialId.Stone);
+    buggy.step(IDLE);
+
+    expect(world.get(hubX, 0, hubZ)).toBe(MaterialId.Empty);
+    expect(fl.grounded).toBe(true);
+    expect(fl.material).toBe(MaterialId.Stone);
+    expect(fl.grip).toBeCloseTo(MATERIALS[MaterialId.Stone].tireGrip, 6);
+    expect(fl.y - fl.radius).toBeCloseTo(1, 6);
+    expect(fl.contact.count).toBeGreaterThan(0);
+    for (let i = 0; i < fl.contact.count; i += 1) {
+      expect(fl.contact.cellMaterial[i]).toBe(MaterialId.Stone);
+      expect(fl.contact.cellZ[i]).toBeGreaterThanOrEqual(hubZ + 2);
+    }
+
+    // Move off-center support to the curved longitudinal leading edge (u ≈ +4.5): tire stays supported but dips slightly along the cylinder arc.
+    fillBox(world, hubX - 8, hubX + 8, 0, 0, hubZ - 8, hubZ + 8, MaterialId.Empty);
+    fillBox(world, hubX + 4, hubX + 4, 0, 0, hubZ - 2, hubZ + 2, MaterialId.Clay);
+    buggy.step(IDLE);
+
+    expect(fl.grounded).toBe(true);
+    expect(fl.material).toBe(MaterialId.Clay);
+    expect(fl.y - fl.radius).toBeLessThan(1);
+    expect(fl.y - fl.radius).toBeGreaterThan(0);
+    expectValidPose(buggy);
+  });
+
+  it("reflects live material changes across the tire patch in traction and material even when the center column stays unchanged", () => {
     const world = flatWorld(MaterialId.Sand);
     const mixed = new Buggy(world, START);
     const sand = new Buggy(flatWorld(MaterialId.Sand), START);
     const stone = new Buggy(flatWorld(MaterialId.Stone), START);
-    // Change only the two right tire columns. The chassis still sits over sand.
-    world.set(9, 0, 11, MaterialId.Stone);
-    world.set(6, 0, 11, MaterialId.Stone);
+
+    // Replace the right-side tire patches with Stone while deliberately keeping each right hub's center column as Sand.
+    for (const wheel of [mixed.wheels[1], mixed.wheels[3]]) {
+      const hubX = Math.floor(wheel.x);
+      const hubZ = Math.floor(wheel.z);
+      fillBox(world, hubX - 6, hubX + 6, 0, 0, hubZ - 5, hubZ + 5, MaterialId.Stone);
+      world.set(hubX, 0, hubZ, MaterialId.Sand);
+    }
+
     mixed.step(FORWARD);
     sand.step(FORWARD);
     stone.step(FORWARD);
+
+    // Dominant material on right wheels switches to Stone despite Sand directly under each hub.
     expect(mixed.wheels.map((wheel) => wheel.material)).toEqual([
       MaterialId.Sand,
       MaterialId.Stone,
       MaterialId.Sand,
       MaterialId.Stone,
     ]);
-    expect(mixed.speed).toBeCloseTo((sand.speed + stone.speed) / 2, 10);
+    // Because one column in each right patch is still Sand, mixed acceleration sits strictly between pure Sand and pure Stone.
+    expect(mixed.speed).toBeGreaterThan(sand.speed);
+    expect(mixed.speed).toBeLessThan(stone.speed);
+    expect(mixed.wheels[1].grip).toBeGreaterThan(MATERIALS[MaterialId.Sand].tireGrip);
+    expect(mixed.wheels[1].grip).toBeLessThan(MATERIALS[MaterialId.Stone].tireGrip);
   });
 
-  it("reports the new height and material as each axle crosses a one-voxel step", () => {
-    const world = flatWorld(MaterialId.Grass);
-    for (let x = 10; x < world.width; x += 1) {
-      for (let z = 0; z < world.depth; z += 1) {
-        world.set(x, 1, z, MaterialId.Stone);
-      }
+  it("rotates the front tire contact patch with steering angle", () => {
+    const world = flatWorld(MaterialId.Empty);
+    // Keep rear wheels and front-right wheel solidly supported on flat Grass so chassis height stays fixed.
+    const probe = new Buggy(flatWorld(MaterialId.Grass), START);
+    const [fl, fr, rl, rr] = probe.wheels;
+    for (const wheel of [fr, rl, rr]) {
+      const cx = Math.floor(wheel.x);
+      const cz = Math.floor(wheel.z);
+      fillBox(world, cx - 8, cx + 8, 0, 0, cz - 8, cz + 8, MaterialId.Grass);
     }
+
+    // Place a Stone pad at local offset (+2.5, +5.2) from the unsteered front-left hub:
+    // outside unsteered |v| <= 4, inside when steered right (+30°), outside when steered left (-30°).
+    const padX = Math.floor(fl.x + 2.5);
+    const padZ = Math.floor(fl.z + 5.2);
+    world.set(padX, 0, padZ, MaterialId.Stone);
+
+    const buggy = new Buggy(world, START);
+    const frontLeft = buggy.wheels[0];
+    expect(frontLeft.grounded).toBe(false);
+    expect(frontLeft.contact.count).toBe(0);
+
+    // Steering right rotates the leading-right corner of the patch onto the Stone pad.
+    buggy.step({ throttle: 0, brake: 0, steer: 1 });
+    expect(frontLeft.steering).toBeGreaterThan(0);
+    expect(frontLeft.grounded).toBe(true);
+    expect(frontLeft.material).toBe(MaterialId.Stone);
+    expect(frontLeft.contact.count).toBe(1);
+    expect(frontLeft.contact.cellX[0]).toBe(padX);
+    expect(frontLeft.contact.cellZ[0]).toBe(padZ);
+
+    // Steering left rotates the patch away from the pad again.
+    buggy.step({ throttle: 0, brake: 0, steer: -1 });
+    expect(frontLeft.steering).toBeLessThan(0);
+    expect(frontLeft.grounded).toBe(false);
+    expect(frontLeft.contact.count).toBe(0);
+    expectValidPose(buggy);
+  });
+
+  it("climbs steps and ramps smoothly across the tire patch and updates chassis pitch", () => {
+    const world = flatWorld(MaterialId.Grass);
+    const stepX = 110;
+    fillBox(world, stepX, world.width - 1, 1, 1, 0, world.depth - 1, MaterialId.Stone);
+
     const buggy = new Buggy(world, START);
     const initialY = buggy.chassis.y;
+    let sawPartialClimb = false;
     let straddled = false;
-    for (let tick = 0; tick < 60; tick += 1) {
+
+    for (let tick = 0; tick < 180; tick += 1) {
       buggy.step(FORWARD);
+      const [fl, fr, rl, rr] = buggy.wheels;
       for (const wheel of buggy.wheels) {
-        const raised = wheel.x >= 10;
         expect(wheel.grounded).toBe(true);
-        expect(wheel.material).toBe(raised ? MaterialId.Stone : MaterialId.Grass);
-        expect(wheel.y - wheel.radius).toBeCloseTo(raised ? 2 : 1);
+        const bottom = wheel.y - wheel.radius;
+        expect(bottom).toBeGreaterThanOrEqual(1 - 1e-6);
+        expect(bottom).toBeLessThanOrEqual(2 + 1e-6);
+        if (bottom > 1.05 && bottom < 1.95) {
+          sawPartialClimb = true;
+        }
       }
-      const [front, , rear] = buggy.wheels;
-      if (front.x >= 10 && rear.x < 10) {
+      if (fl.x >= stepX + 3 && rl.x < stepX - 6) {
         straddled = true;
+        expect(fl.material).toBe(MaterialId.Stone);
+        expect(fr.material).toBe(MaterialId.Stone);
+        expect(rl.material).toBe(MaterialId.Grass);
+        expect(rr.material).toBe(MaterialId.Grass);
         expect(buggy.chassis.pitch).toBeGreaterThan(0);
-        expect(buggy.chassis.bank).toBe(0);
-        expect(buggy.chassis.y).toBeCloseTo(initialY + 0.5);
+        expect(buggy.chassis.bank).toBeCloseTo(0, 6);
+        expect(buggy.chassis.y).toBeCloseTo(initialY + 0.5, 5);
+      }
+      if (rl.x >= stepX + 6) {
+        break;
       }
     }
+
+    expect(sawPartialClimb).toBe(true);
     expect(straddled).toBe(true);
-    expect(buggy.chassis.y).toBeCloseTo(initialY + 1);
-    expect(buggy.chassis.pitch).toBe(0);
+    expect(buggy.chassis.y).toBeCloseTo(initialY + 1, 5);
+    expect(buggy.chassis.pitch).toBeCloseTo(0, 6);
+    expect(buggy.wheels.every((wheel) => wheel.material === MaterialId.Stone)).toBe(true);
+    expectValidPose(buggy);
   });
 
-  it("loses support over a hole and recovers when the column is filled", () => {
-    const world = flatWorld(MaterialId.Grass);
-    const buggy = new Buggy(world, START);
-    const [fl, fr, rl, rr] = buggy.wheels;
-    world.set(9, 0, 9, MaterialId.Empty);
-    buggy.step(FORWARD);
-    expect(fl.grounded).toBe(false);
-    expect(fl.material).toBe(MaterialId.Empty);
-    expect(fl.roll).toBe(0);
-    for (const wheel of [fr, rl, rr]) {
-      expect(wheel.grounded).toBe(true);
-      expect(wheel.roll).toBeGreaterThan(0);
-    }
-    world.set(9, 0, 9, MaterialId.Stone);
-    buggy.step(FORWARD);
-    expect(fl.material).toBe(MaterialId.Stone);
-    expect(fl.grounded).toBe(true);
-    expect(fl.roll).toBeGreaterThan(0);
-  });
+  it("banks on a side slope, ignores liquid over solid, and loses contact when ground drops beyond suspension reach", () => {
+    const world = flatWorld(MaterialId.Stone, FLAT_WIDTH, 24, FLAT_DEPTH);
+    const probe = new Buggy(world, START);
+    const [fl, fr, rl, rr] = probe.wheels;
 
-  it("banks on a side slope and loses contact when the ground drops out of reach", () => {
-    const world = flatWorld(MaterialId.Stone);
-    for (const x of [6, 9]) {
-      world.set(x, 1, 9, MaterialId.Grass);
-      world.set(x, 2, 9, MaterialId.Water);
-      world.set(x, 1, 11, MaterialId.Stone);
-      world.set(x, 2, 11, MaterialId.Stone);
+    // Raise left side to y=2 (surfaceTop=3) with Water above it, and right side to y=6 (surfaceTop=7).
+    for (const wheel of [fl, rl]) {
+      const cx = Math.floor(wheel.x);
+      const cz = Math.floor(wheel.z);
+      fillBox(world, cx - 8, cx + 8, 1, 2, cz - 8, cz + 8, MaterialId.Grass);
+      fillBox(world, cx - 8, cx + 8, 3, 4, cz - 8, cz + 8, MaterialId.Water);
     }
-    const buggy = new Buggy(world, { ...START, y: 2 });
-    const [fl, fr, rl, rr] = buggy.wheels;
-    expect(fl.material).toBe(MaterialId.Grass);
-    expect(fl.y - fl.radius).toBeCloseTo(2);
+    for (const wheel of [fr, rr]) {
+      const cx = Math.floor(wheel.x);
+      const cz = Math.floor(wheel.z);
+      fillBox(world, cx - 8, cx + 8, 1, 6, cz - 8, cz + 8, MaterialId.Stone);
+    }
+
+    const buggy = new Buggy(world, { ...START, y: 5 });
+    const [bfl, bfr, brl, brr] = buggy.wheels;
+    expect(bfl.grounded).toBe(true);
+    expect(bfl.material).toBe(MaterialId.Grass);
+    expect(bfl.y - bfl.radius).toBeCloseTo(3, 5);
+    expect(bfr.y - bfr.radius).toBeCloseTo(7, 5);
     expect(buggy.chassis.bank).toBeGreaterThan(0);
-    expect(buggy.chassis.pitch).toBe(0);
+    expect(buggy.chassis.pitch).toBeCloseTo(0, 6);
 
-    for (const x of [6, 9]) {
-      world.set(x, 1, 9, MaterialId.Empty);
-    }
-    buggy.step(BRAKE);
-    expect(fl.grounded).toBe(false);
-    expect(rl.grounded).toBe(false);
-    expect(fr.grounded).toBe(true);
-    expect(rr.grounded).toBe(true);
-  });
-
-  it("treats the world edge as open air, including fractional negative coordinates", () => {
-    const buggy = new Buggy(flatWorld(MaterialId.Stone), { ...START, x: 1.25 });
-    const [fl, fr, rl, rr] = buggy.wheels;
-    expect(fl.grounded && fr.grounded).toBe(true);
-    expect(rl.x).toBeCloseTo(-0.25);
-    expect(rl.grounded).toBe(false);
-    expect(rr.grounded).toBe(false);
-
-    drive(buggy, REVERSE, 90);
-    expect(fl.x).toBeLessThan(0);
-    const speed = buggy.speed;
-    const height = buggy.chassis.y;
-    drive(buggy, { ...REVERSE, steer: 1 }, 60);
-    expect(buggy.chassis.y).toBeLessThan(height);
-    expect(buggy.chassis.heading).toBe(0);
-    expect(Math.abs(buggy.speed)).toBeLessThan(Math.abs(speed));
-    expect(Object.values(buggy.chassis).every(Number.isFinite)).toBe(true);
-    for (const wheel of buggy.wheels) {
-      expect(wheel.grounded).toBe(false);
-      expect(wheel.material).toBe(MaterialId.Empty);
-      expect([wheel.x, wheel.y, wheel.z, wheel.steering, wheel.roll].every(Number.isFinite)).toBe(
-        true,
+    // Raise the right side past BUGGY_SUSPENSION_TRAVEL above the left side so left tires drop out of reach.
+    for (const wheel of [bfr, brr]) {
+      const cx = Math.floor(wheel.x);
+      const cz = Math.floor(wheel.z);
+      fillBox(
+        world,
+        cx - 8,
+        cx + 8,
+        7,
+        3 + BUGGY_SUSPENSION_TRAVEL + 2,
+        cz - 8,
+        cz + 8,
+        MaterialId.Stone,
       );
     }
+    buggy.step(BRAKE);
+    expect(bfl.grounded).toBe(false);
+    expect(brl.grounded).toBe(false);
+    expect(bfl.contact.count).toBe(0);
+    expect(brl.contact.count).toBe(0);
+    expect(bfr.grounded).toBe(true);
+    expect(brr.grounded).toBe(true);
+    expectValidPose(buggy);
+  });
+
+  it("treats out-of-bounds space as open air and recovers cleanly after falling onto lower terrain", () => {
+    // Position rear hubs slightly past x=0 so the rear patches are still partially over the edge,
+    // then reverse until rear and front patches completely clear the world edge.
+    const world = flatWorld(MaterialId.Stone);
+    const buggy = new Buggy(world, { ...START, x: 24.75 });
+    const [fl, fr, rl, rr] = buggy.wheels;
+    expect(fl.grounded && fr.grounded).toBe(true);
+    expect(rl.x).toBeCloseTo(-0.25, 5);
+    // Front edge of the rear tire patch still overlaps x = 0..4 (off-center ledge support).
+    expect(rl.grounded).toBe(true);
+    expect(rr.grounded).toBe(true);
+
+    // Move just past the patch half-length into negative X -> rear tires lose contact completely.
+    const pastEdge = new Buggy(world, { ...START, x: 18.5 });
+    expect(pastEdge.wheels[0].grounded && pastEdge.wheels[1].grounded).toBe(true);
+    expect(pastEdge.wheels[2].x).toBeCloseTo(-6.5, 5);
+    expect(pastEdge.wheels[2].grounded).toBe(false);
+    expect(pastEdge.wheels[3].grounded).toBe(false);
+
+    // Reverse completely off the world into open air.
+    drive(pastEdge, REVERSE, 140);
+    expect(pastEdge.wheels[0].x).toBeLessThan(-BUGGY_CONTACT_PATCH_HALF_LENGTH);
+    const speed = pastEdge.speed;
+    const height = pastEdge.chassis.y;
+    drive(pastEdge, { ...REVERSE, steer: 1 }, 30);
+    expect(pastEdge.chassis.y).toBeLessThan(height);
+    expect(pastEdge.chassis.heading).toBe(0);
+    expect(Math.abs(pastEdge.speed)).toBeLessThan(Math.abs(speed));
+    for (const wheel of pastEdge.wheels) {
+      expect(wheel.grounded).toBe(false);
+      expect(wheel.material).toBe(MaterialId.Empty);
+      expect(wheel.contact.count).toBe(0);
+    }
+    expectValidPose(pastEdge);
+
+    // Freefall from well above terrain and land cleanly without snapping prematurely.
+    const dropBuggy = new Buggy(world, { ...START, y: 18 });
+    expect(dropBuggy.wheels.every((w) => !w.grounded)).toBe(true);
+    let stayedAirborneWhileHigh = false;
+    let landed = false;
+    for (let tick = 0; tick < 120; tick += 1) {
+      dropBuggy.step(IDLE);
+      if (dropBuggy.chassis.y - BUGGY_RIDE_HEIGHT > 1.5) {
+        expect(dropBuggy.wheels.every((w) => !w.grounded)).toBe(true);
+        stayedAirborneWhileHigh = true;
+      }
+      if (dropBuggy.wheels.every((w) => w.grounded)) {
+        landed = true;
+        break;
+      }
+    }
+    expect(stayedAirborneWhileHigh).toBe(true);
+    expect(landed).toBe(true);
+    expect(dropBuggy.chassis.y).toBeCloseTo(1 + BUGGY_RIDE_HEIGHT, 5);
+    expectValidPose(dropBuggy);
+  });
+
+  it("exposes an accurate supported footprint that agrees directly with terrain excavation", () => {
+    const world = flatWorld(MaterialId.Earth, FLAT_WIDTH, 16, FLAT_DEPTH);
+    fillBox(world, 0, world.width - 1, 1, 2, 0, world.depth - 1, MaterialId.Grass);
+    const buggy = new Buggy(world, { ...START, y: 3, heading: 0.35 });
+    buggy.step({ throttle: 0, brake: 0, steer: 0.5 });
+
+    const [fl] = buggy.wheels;
+    const { contact } = fl;
+    expect(contact.count).toBeGreaterThan(20);
+    expect(contact.heading).toBeCloseTo(buggy.chassis.heading + fl.steering, 6);
+    expect(fl.y - fl.radius).toBeCloseTo(3, 6);
+
+    // Every reported supporting column lies inside the reported bounds and oriented patch and matches live terrain.
+    for (let i = 0; i < contact.count; i += 1) {
+      const cx = contact.cellX[i] ?? -1;
+      const cy = contact.cellY[i] ?? -1;
+      const cz = contact.cellZ[i] ?? -1;
+      const mat = (contact.cellMaterial[i] ?? MaterialId.Empty) as MaterialId;
+      const u = contact.cellU[i] ?? 0;
+      const v = contact.cellV[i] ?? 0;
+      expect(cx).toBeGreaterThanOrEqual(contact.minX);
+      expect(cx).toBeLessThanOrEqual(contact.maxX);
+      expect(cz).toBeGreaterThanOrEqual(contact.minZ);
+      expect(cz).toBeLessThanOrEqual(contact.maxZ);
+      expect(Math.abs(u)).toBeLessThanOrEqual(contact.halfLength + 1e-5);
+      expect(Math.abs(v)).toBeLessThanOrEqual(contact.halfWidth + 1e-5);
+      expect(world.get(cx, cy, cz)).toBe(mat);
+      expect(mat).toBe(MaterialId.Grass);
+    }
+
+    // Excavating the exact supporting footprint columns lowers the wheel onto the next layer on the very next tick.
+    const snapshotX = Array.from(contact.cellX.subarray(0, contact.count));
+    const snapshotY = Array.from(contact.cellY.subarray(0, contact.count));
+    const snapshotZ = Array.from(contact.cellZ.subarray(0, contact.count));
+    for (let i = 0; i < snapshotX.length; i += 1) {
+      const sx = snapshotX[i];
+      const sy = snapshotY[i];
+      const sz = snapshotZ[i];
+      if (sx !== undefined && sy !== undefined && sz !== undefined) {
+        world.set(sx, sy, sz, MaterialId.Empty);
+      }
+    }
+    buggy.step({ throttle: 0, brake: 0, steer: 0.5 });
+    expect(fl.grounded).toBe(true);
+    expect(fl.y - fl.radius).toBeLessThan(3);
+    expectValidPose(buggy);
   });
 
   it("reads tire grip and liquid non-support directly from MaterialSpec for custom materials", () => {
@@ -265,20 +655,25 @@ describe("Buggy tire contact", () => {
       const highGripBuggy = new Buggy(flatWorld(highGripSolid), START);
       drive(lowGripBuggy, FORWARD, 45);
       drive(highGripBuggy, FORWARD, 45);
-      expect(highGripBuggy.chassis.x).toBeGreaterThan(lowGripBuggy.chassis.x + 1);
+      expect(highGripBuggy.chassis.x).toBeGreaterThan(lowGripBuggy.chassis.x + 5);
 
       // Tires ignore custom liquid voxels just like Water and rest on the solid layer beneath.
       const submergedWorld = flatWorld(highGripSolid);
-      for (let z = 0; z < submergedWorld.depth; z += 1) {
-        for (let x = 0; x < submergedWorld.width; x += 1) {
-          submergedWorld.set(x, 1, z, customLiquid);
-        }
-      }
+      fillBox(
+        submergedWorld,
+        0,
+        submergedWorld.width - 1,
+        1,
+        1,
+        0,
+        submergedWorld.depth - 1,
+        customLiquid,
+      );
       const wadingBuggy = new Buggy(submergedWorld, START);
       for (const wheel of wadingBuggy.wheels) {
         expect(wheel.grounded).toBe(true);
         expect(wheel.material).toBe(highGripSolid);
-        expect(wheel.y - wheel.radius).toBeCloseTo(1);
+        expect(wheel.y - wheel.radius).toBeCloseTo(1, 5);
       }
     } finally {
       delete registry[lowGripSolid];
@@ -352,12 +747,11 @@ describe("Buggy tire spray", () => {
     const a = new Buggy(worldA, START);
     const b = new Buggy(worldB, START);
 
-    const idle: DrivingCommand = { throttle: 0, brake: 0, steer: 0 };
-    emitBuggyTireSpray(worldA, a, idle);
+    emitBuggyTireSpray(worldA, a, IDLE);
     expect(worldA.dustCount).toBe(0);
 
     // Airborne over empty world emits nothing even under throttle.
-    const empty = new VoxelWorld(16, 8, 16);
+    const empty = new VoxelWorld(64, 16, 64, 0x517cc1b7, 16);
     const falling = new Buggy(empty, START);
     falling.step(FORWARD);
     emitBuggyTireSpray(empty, falling, FORWARD);
