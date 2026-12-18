@@ -16,6 +16,7 @@ import {
   type ReadonlyVoxelEjectaView,
 } from "../sim/voxelDebris.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
+import { createDynamicInstancedAttribute, markAttributeUploadRange } from "./bufferAttributes.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import type {
   MutableVoxelRendererStats,
@@ -373,8 +374,7 @@ function createDebrisLayer(
   mesh.renderOrder = renderOrder;
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
-  const colorAttr = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
-  colorAttr.setUsage(THREE.DynamicDrawUsage);
+  const colorAttr = createDynamicInstancedAttribute(new Float32Array(capacity * 3), 3);
   mesh.instanceColor = colorAttr;
 
   return {
@@ -398,15 +398,8 @@ function syncDebrisLayer(layer: InstancedDebrisLayer, instanceCount: number): vo
   layer.mesh.count = instanceCount;
   layer.mesh.visible = true;
 
-  const matrixAttr = layer.mesh.instanceMatrix;
-  matrixAttr.clearUpdateRanges();
-  matrixAttr.addUpdateRange(0, instanceCount * 16);
-  matrixAttr.needsUpdate = true;
-
-  const colorAttr = layer.colorAttr;
-  colorAttr.clearUpdateRanges();
-  colorAttr.addUpdateRange(0, instanceCount * 3);
-  colorAttr.needsUpdate = true;
+  markAttributeUploadRange(layer.mesh.instanceMatrix, instanceCount * 16);
+  markAttributeUploadRange(layer.colorAttr, instanceCount * 3);
 }
 
 function disposeDebrisLayer(layer: InstancedDebrisLayer): void {
