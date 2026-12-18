@@ -1,5 +1,6 @@
 import { FixedTimestepLoop, type LoopStats } from "../engine/loop.ts";
 import {
+  getDevicePixelRatio,
   type MutableRay3D,
   ThreeVoxelWorldRenderer,
   type VoxelRendererOptions,
@@ -94,13 +95,6 @@ const SHORTCUT_TO_MATERIAL = new Map<string, MaterialId>(
   BRUSH_MATERIALS.map((spec) => [spec.shortcut, spec.id]),
 );
 
-function currentDevicePixelRatio(): number {
-  if (typeof window !== "undefined" && typeof window.devicePixelRatio === "number") {
-    return window.devicePixelRatio || 1;
-  }
-  return 1;
-}
-
 /**
  * Coordinates the boulder sandbox and driving course, fixed-timestep simulation loop,
  * decoupled 3D renderer, smooth spherical orbit camera, and 3D raycast brush input.
@@ -193,7 +187,7 @@ export class EarthyGame {
     }
 
     const rendererOptions: VoxelRendererOptions = {
-      dpr: currentDevicePixelRatio(),
+      dpr: getDevicePixelRatio(),
       onFallback: (reason) => this.notifyRendererFallback(reason),
     };
     const initialSize = this.measureCanvasCssSize();
@@ -450,7 +444,7 @@ export class EarthyGame {
     if (!size) {
       return;
     }
-    this.renderer.resize(size.width, size.height, currentDevicePixelRatio());
+    this.renderer.resize(size.width, size.height, getDevicePixelRatio());
   }
 
   private onUpdate(dtSeconds: number): void {
@@ -540,7 +534,7 @@ export class EarthyGame {
         }
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
-          this.renderer.resize(width, height, currentDevicePixelRatio());
+          this.renderer.resize(width, height, getDevicePixelRatio());
           if (this.loop.isPaused) {
             this.renderer.render(this.world, 1);
           }

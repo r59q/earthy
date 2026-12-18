@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MaterialId } from "../sim/materials.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
 import {
+  getDevicePixelRatio,
   type MutableRay3D,
   ThreeVoxelWorldRenderer,
   type VoxelSceneOverlay,
@@ -227,5 +228,41 @@ describe("ThreeVoxelWorldRenderer — fallback, camera hooks, ray unprojection, 
     renderer.dispose();
     expect(overlayB.dispose).toHaveBeenCalledTimes(1);
     expect(overlayA.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads positive finite window.devicePixelRatio and safely falls back to 1 otherwise", () => {
+    expect(getDevicePixelRatio()).toBe(1);
+
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const setMockWindow = (devicePixelRatio: unknown) => {
+      Object.defineProperty(globalThis, "window", {
+        value: { devicePixelRatio },
+        configurable: true,
+        writable: true,
+      });
+    };
+
+    try {
+      setMockWindow(2.5);
+      expect(getDevicePixelRatio()).toBe(2.5);
+
+      setMockWindow(0);
+      expect(getDevicePixelRatio()).toBe(1);
+
+      setMockWindow(-1);
+      expect(getDevicePixelRatio()).toBe(1);
+
+      setMockWindow(Number.NaN);
+      expect(getDevicePixelRatio()).toBe(1);
+
+      setMockWindow(Number.POSITIVE_INFINITY);
+      expect(getDevicePixelRatio()).toBe(1);
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(globalThis, "window", descriptor);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
   });
 });

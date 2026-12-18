@@ -154,6 +154,17 @@ export const HERO_CAMERA_FRAMING = {
   distanceSpanRatio: 2.24,
 } as const;
 
+/** Return the current browser `window.devicePixelRatio`, or `1` when unavailable or non-positive. */
+export function getDevicePixelRatio(): number {
+  if (typeof window !== "undefined" && typeof window.devicePixelRatio === "number") {
+    const dpr = window.devicePixelRatio;
+    if (Number.isFinite(dpr) && dpr > 0) {
+      return dpr;
+    }
+  }
+  return 1;
+}
+
 /**
  * Real-time Three.js 3D voxel terrain renderer coordinating WebGL lifecycle, camera/ray
  * unprojection, chunk GPU storage, studio lighting, and dynamic scene overlays.
@@ -208,13 +219,9 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       this.onFallback = options.onFallback;
     }
 
-    const defaultDpr =
-      typeof window !== "undefined" && typeof window.devicePixelRatio === "number"
-        ? window.devicePixelRatio
-        : 1;
     this.viewportWidth = Math.max(1, Math.round(options.width ?? (canvas.clientWidth || 960)));
     this.viewportHeight = Math.max(1, Math.round(options.height ?? (canvas.clientHeight || 600)));
-    this.viewportDpr = clamp(options.dpr ?? defaultDpr, 1, this.maxDpr);
+    this.viewportDpr = clamp(options.dpr ?? getDevicePixelRatio(), 1, this.maxDpr);
 
     const fov = options.fov ?? DEFAULT_FOV;
     this.camera = new THREE.PerspectiveCamera(
