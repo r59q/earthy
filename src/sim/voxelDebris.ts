@@ -1,5 +1,5 @@
 import type { Boulder3D } from "./boulder3d.ts";
-import { MATERIALS, MaterialId } from "./materials.ts";
+import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import {
   type BallisticLaunchResult,
   type BallisticSweepResult,
@@ -176,36 +176,6 @@ function buildDepositOffsets3D(): Int8Array {
 }
 
 const DEPOSIT_OFFSETS_3D = buildDepositOffsets3D();
-
-function clodCohesionChance(material: MaterialId): number {
-  switch (material) {
-    case MaterialId.Clay:
-      return 0.84;
-    case MaterialId.Earth:
-      return 0.74;
-    case MaterialId.Grass:
-      return 0.66;
-    case MaterialId.Stone:
-      return 0.78;
-    case MaterialId.Sand:
-      return 0.18;
-    default:
-      return 0;
-  }
-}
-
-function slopeSlumpChance(material: MaterialId): number {
-  switch (material) {
-    case MaterialId.Clay:
-      return 0.48;
-    case MaterialId.Earth:
-      return 0.68;
-    case MaterialId.Grass:
-      return 0.74;
-    default:
-      return 0.62;
-  }
-}
 
 /**
  * Zero-allocation, deterministic 3D debris engine managing:
@@ -400,7 +370,7 @@ export class VoxelDebrisSystem {
     shade: number,
   ): void {
     const forceClod = this.ejectaPool.count >= MAX_VOXEL_EJECTA * 0.72;
-    const cohesion = clodCohesionChance(material);
+    const cohesion = MATERIALS[material].clodCohesion;
     const wantsClod = forceClod || (cohesion > 0 && host.nextFloat() < cohesion);
 
     if (wantsClod && this.tryAppendToBatchClod(x, y, z, material, shade)) {
@@ -500,7 +470,8 @@ export class VoxelDebrisSystem {
         for (let x = minX; x <= maxX; x += 1) {
           const idx = rowOffset + x;
           const mat = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
-          if (mat === MaterialId.Empty || mat === MaterialId.Stone) {
+          const spec = MATERIALS[mat];
+          if (spec.phase !== "solid" || spec.hardness >= UNYIELDING_HARDNESS) {
             continue;
           }
           if (host.cells[idx - host.strideY] === MaterialId.Empty) {
@@ -681,9 +652,10 @@ export class VoxelDebrisSystem {
     material: MaterialId,
     shade: number,
   ): void {
-    const hardness = MATERIALS[material].hardness;
+    const spec = MATERIALS[material];
+    const hardness = spec.hardness;
     const mobility = Math.max(0.6, 1 - hardness * 0.34);
-    const isSoft = material === MaterialId.Grass || material === MaterialId.Earth;
+    const isSoft = spec.phase === "solid" && hardness < 0.5;
     const launch = computeBallisticLaunch(
       host,
       host.width,
@@ -1412,14 +1384,11 @@ export class VoxelDebrisSystem {
       return;
     }
 
-    // Directly above the vacated cell: ANY non-Stone solid is now unsupported and MUST wake!
+    // Directly above the vacated cell: ANY yieldable solid is now unsupported and MUST wake!
     const directIdx = host.indexOf(x, aboveY, z);
     const directMat = (host.cells[directIdx] ?? MaterialId.Empty) as MaterialId;
-    if (
-      directMat !== MaterialId.Empty &&
-      directMat !== MaterialId.Stone &&
-      MATERIALS[directMat].phase === "solid"
-    ) {
+    const directSpec = MATERIALS[directMat];
+    if (directSpec.phase === "solid" && directSpec.hardness < UNYIELDING_HARDNESS) {
       this.enqueueDebrisCell(directIdx, true);
     }
 
@@ -1518,7 +1487,7 @@ export class VoxelDebrisSystem {
     material: MaterialId,
     writePos: number,
   ): boolean {
-    const baseChance = slopeSlumpChance(material);
+    const baseChance = MATERIALS[material].slumpChance;
 
     // 1. Cardinal slopes (±X, ±Z) in uniformly random order.
     const cardinalBase = host.nextInt(PERM_INDICES.length) * 8;

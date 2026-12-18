@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Buggy, type DrivingCommand, emitBuggyTireSpray } from "./buggy.ts";
-import { MaterialId } from "./materials.ts";
+import { MATERIALS, MaterialId, type MaterialSpec } from "./materials.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
 
 const START = { x: 8.25, y: 1, z: 10.5, heading: 0 };
@@ -230,6 +230,60 @@ describe("Buggy tire contact", () => {
       expect([wheel.x, wheel.y, wheel.z, wheel.steering, wheel.roll].every(Number.isFinite)).toBe(
         true,
       );
+    }
+  });
+
+  it("reads tire grip and liquid non-support directly from MaterialSpec for custom materials", () => {
+    const lowGripSolid = 11 as MaterialId;
+    const highGripSolid = 12 as MaterialId;
+    const customLiquid = 13 as MaterialId;
+    const registry = MATERIALS as Record<number, MaterialSpec>;
+    registry[lowGripSolid] = {
+      ...MATERIALS[MaterialId.Stone],
+      id: lowGripSolid,
+      key: "ice",
+      label: "Ice",
+      tireGrip: 0.25,
+    };
+    registry[highGripSolid] = {
+      ...MATERIALS[MaterialId.Stone],
+      id: highGripSolid,
+      key: "asphalt",
+      label: "Asphalt",
+      tireGrip: 0.95,
+    };
+    registry[customLiquid] = {
+      ...MATERIALS[MaterialId.Water],
+      id: customLiquid,
+      key: "oil",
+      label: "Oil",
+      tireGrip: 0,
+    };
+
+    try {
+      const lowGripBuggy = new Buggy(flatWorld(lowGripSolid), START);
+      const highGripBuggy = new Buggy(flatWorld(highGripSolid), START);
+      drive(lowGripBuggy, FORWARD, 45);
+      drive(highGripBuggy, FORWARD, 45);
+      expect(highGripBuggy.chassis.x).toBeGreaterThan(lowGripBuggy.chassis.x + 1);
+
+      // Tires ignore custom liquid voxels just like Water and rest on the solid layer beneath.
+      const submergedWorld = flatWorld(highGripSolid);
+      for (let z = 0; z < submergedWorld.depth; z += 1) {
+        for (let x = 0; x < submergedWorld.width; x += 1) {
+          submergedWorld.set(x, 1, z, customLiquid);
+        }
+      }
+      const wadingBuggy = new Buggy(submergedWorld, START);
+      for (const wheel of wadingBuggy.wheels) {
+        expect(wheel.grounded).toBe(true);
+        expect(wheel.material).toBe(highGripSolid);
+        expect(wheel.y - wheel.radius).toBeCloseTo(1);
+      }
+    } finally {
+      delete registry[lowGripSolid];
+      delete registry[highGripSolid];
+      delete registry[customLiquid];
     }
   });
 });
