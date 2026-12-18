@@ -1,9 +1,15 @@
+import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { HERO_CAMERA_FRAMING } from "../render/voxelRenderer.ts";
+import { BUGGY_PLANNING_ENVELOPE, computeDrivingCourseLayout } from "../sim/voxelCourse.ts";
 import {
+  computeVehicleCameraScale,
+  createVehicleCameraPreset,
   createWorldCameraPreset,
+  DRIVE_CAMERA_FRAMING,
   OrbitCameraController,
   type OrbitCameraPreset,
+  type VehicleCameraSubject,
 } from "./cameraController.ts";
 
 describe("OrbitCameraController", () => {
@@ -147,5 +153,142 @@ describe("OrbitCameraController", () => {
     controller.applyPreset(sandboxPreset, true);
     expect(controller.bounds).toEqual(sandboxBounds);
     expect(controller.current.distance).toBeCloseTo(sandboxPreset.homeDistance, 5);
+  });
+
+  it("scales driving camera presets proportionally for baseline, target 20-voxel, and non-uniform vehicles", () => {
+    const targetScale = BUGGY_PLANNING_ENVELOPE.tireDiameter / 1.2;
+    const baselineVehicle: VehicleCameraSubject = {
+      chassis: { x: 20, y: 15.1, z: 12, heading: 0.25 },
+      wheels: [
+        { radius: 0.6, forward: 1.5, right: -1, y: 14.6 },
+        { radius: 0.6, forward: 1.5, right: 1, y: 14.6 },
+        { radius: 0.6, forward: -1.5, right: -1, y: 14.6 },
+        { radius: 0.6, forward: -1.5, right: 1, y: 14.6 },
+      ],
+    };
+    const basePreset = createVehicleCameraPreset(baselineVehicle);
+    expect(computeVehicleCameraScale(baselineVehicle)).toBeCloseTo(1, 5);
+    expect(basePreset.homeDistance).toBeCloseTo(DRIVE_CAMERA_FRAMING.homeDistance, 5);
+    expect(basePreset.minDistance).toBeCloseTo(DRIVE_CAMERA_FRAMING.minDistance, 5);
+    expect(basePreset.maxDistance).toBeCloseTo(DRIVE_CAMERA_FRAMING.maxDistance, 5);
+    expect(basePreset.homeAzimuth).toBeCloseTo(DRIVE_CAMERA_FRAMING.azimuthOffset - 0.25, 6);
+
+    const targetRideHeight = 1.1 * targetScale;
+    const targetRadius = BUGGY_PLANNING_ENVELOPE.tireDiameter * 0.5;
+    const halfWb = BUGGY_PLANNING_ENVELOPE.wheelbase * 0.5;
+    const halfTrack = BUGGY_PLANNING_ENVELOPE.track * 0.5;
+    const targetLevel: VehicleCameraSubject = {
+      chassis: { x: 56.5, y: 14 + targetRideHeight, z: 96, heading: 0 },
+      wheels: [
+        { radius: targetRadius, forward: halfWb, right: -halfTrack, y: 14 + targetRadius },
+        { radius: targetRadius, forward: halfWb, right: halfTrack, y: 14 + targetRadius },
+        { radius: targetRadius, forward: -halfWb, right: -halfTrack, y: 14 + targetRadius },
+        { radius: targetRadius, forward: -halfWb, right: halfTrack, y: 14 + targetRadius },
+      ],
+    };
+    const targetPreset = createVehicleCameraPreset(targetLevel);
+    expect(computeVehicleCameraScale(targetLevel)).toBeCloseTo(targetScale, 5);
+    expect(targetPreset.homeDistance).toBeCloseTo(
+      DRIVE_CAMERA_FRAMING.homeDistance * targetScale,
+      4,
+    );
+    expect(targetPreset.minDistance).toBeCloseTo(DRIVE_CAMERA_FRAMING.minDistance * targetScale, 4);
+    expect(targetPreset.maxDistance).toBeCloseTo(DRIVE_CAMERA_FRAMING.maxDistance * targetScale, 4);
+
+    // Spawning on a pitched/banked slope preserves the same vehicle framing scale.
+    const targetSloped: VehicleCameraSubject = {
+      chassis: { x: 56.5, y: 19 + targetRideHeight, z: 96, heading: 0 },
+      wheels: [
+        { radius: targetRadius, forward: halfWb, right: -halfTrack, y: 22 + targetRadius },
+        { radius: targetRadius, forward: halfWb, right: halfTrack, y: 26 + targetRadius },
+        { radius: targetRadius, forward: -halfWb, right: -halfTrack, y: 12 + targetRadius },
+        { radius: targetRadius, forward: -halfWb, right: halfTrack, y: 16 + targetRadius },
+      ],
+    };
+    expect(computeVehicleCameraScale(targetSloped)).toBeCloseTo(targetScale, 5);
+
+    // An elongated wheelbase widens camera distance to fit the dominant dimension.
+    const elongated: VehicleCameraSubject = {
+      chassis: targetLevel.chassis,
+      wheels: [
+        { radius: targetRadius, forward: 30, right: -halfTrack, y: 14 + targetRadius },
+        { radius: targetRadius, forward: 30, right: halfTrack, y: 14 + targetRadius },
+        { radius: targetRadius, forward: -30, right: -halfTrack, y: 14 + targetRadius },
+        { radius: targetRadius, forward: -30, right: halfTrack, y: 14 + targetRadius },
+      ],
+    };
+    expect(computeVehicleCameraScale(elongated)).toBeCloseTo(20, 5);
+    expect(createVehicleCameraPreset(elongated).homeDistance).toBeCloseTo(180, 4);
+  });
+
+  it("frames the entire target-scale vehicle and usable road ahead without clipping at the home view", () => {
+    const layout = computeDrivingCourseLayout(480, 32, 192, 0x517cc1b7);
+    const scale = BUGGY_PLANNING_ENVELOPE.tireDiameter / 1.2;
+    const radius = BUGGY_PLANNING_ENVELOPE.tireDiameter * 0.5;
+    const rideHeight = 1.1 * scale;
+    const halfWb = BUGGY_PLANNING_ENVELOPE.wheelbase * 0.5;
+    const halfTrack = BUGGY_PLANNING_ENVELOPE.track * 0.5;
+    const groundY = layout.start.y;
+
+    const vehicle: VehicleCameraSubject = {
+      chassis: {
+        x: layout.start.x,
+        y: groundY + rideHeight,
+        z: layout.start.z,
+        heading: layout.start.heading,
+      },
+      wheels: [
+        { radius, forward: halfWb, right: -halfTrack, y: groundY + radius },
+        { radius, forward: halfWb, right: halfTrack, y: groundY + radius },
+        { radius, forward: -halfWb, right: -halfTrack, y: groundY + radius },
+        { radius, forward: -halfWb, right: halfTrack, y: groundY + radius },
+      ],
+    };
+
+    const preset = createVehicleCameraPreset(vehicle);
+    for (const aspect of [4 / 3, 16 / 10, 16 / 9]) {
+      const camera = new THREE.PerspectiveCamera(38, aspect, 1, 480 * 14);
+      const cosE = Math.cos(preset.homeElevation);
+      camera.position.set(
+        preset.homeTarget.x + Math.sin(preset.homeAzimuth) * cosE * preset.homeDistance,
+        preset.homeTarget.y + Math.sin(preset.homeElevation) * preset.homeDistance,
+        preset.homeTarget.z + Math.cos(preset.homeAzimuth) * cosE * preset.homeDistance,
+      );
+      camera.lookAt(preset.homeTarget.x, preset.homeTarget.y, preset.homeTarget.z);
+      camera.updateMatrixWorld();
+      camera.updateProjectionMatrix();
+
+      // Every corner of the full vehicle envelope (tires to roof) fits inside the viewport with margin.
+      const halfLength = BUGGY_PLANNING_ENVELOPE.length * 0.5;
+      const halfWidth = BUGGY_PLANNING_ENVELOPE.width * 0.5;
+      const topY = groundY + 2.37 * scale;
+      for (const x of [layout.start.x - halfLength, layout.start.x + halfLength]) {
+        for (const y of [groundY, topY]) {
+          for (const z of [layout.start.z - halfWidth, layout.start.z + halfWidth]) {
+            const ndc = new THREE.Vector3(x, y, z).project(camera);
+            expect(ndc.x).toBeGreaterThan(-0.9);
+            expect(ndc.x).toBeLessThan(0.9);
+            expect(ndc.y).toBeGreaterThan(-0.9);
+            expect(ndc.y).toBeLessThan(0.9);
+            expect(ndc.z).toBeGreaterThan(-1);
+            expect(ndc.z).toBeLessThan(1);
+          }
+        }
+      }
+
+      // Usable road ahead (one vehicle length ahead and the Grass -> Sand boundary) is visible in frame.
+      for (const roadX of [
+        layout.start.x + BUGGY_PLANNING_ENVELOPE.length,
+        layout.boundaries[0].x,
+      ]) {
+        const ndc = new THREE.Vector3(roadX, groundY, layout.start.z).project(camera);
+        expect(ndc.x).toBeGreaterThan(-0.95);
+        expect(ndc.x).toBeLessThan(0.95);
+        expect(ndc.y).toBeGreaterThan(-0.95);
+        expect(ndc.y).toBeLessThan(0.95);
+        expect(ndc.z).toBeGreaterThan(-1);
+        expect(ndc.z).toBeLessThan(1);
+      }
+    }
   });
 });

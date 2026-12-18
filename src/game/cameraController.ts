@@ -10,6 +10,23 @@ export interface WorldDimensions {
   readonly depth: number;
 }
 
+export interface VehicleCameraWheel {
+  readonly radius: number;
+  readonly forward: number;
+  readonly right: number;
+  readonly y: number;
+}
+
+export interface VehicleCameraSubject {
+  readonly chassis: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly heading: number;
+  };
+  readonly wheels: readonly VehicleCameraWheel[];
+}
+
 export interface OrbitCameraState {
   readonly azimuth: number;
   readonly elevation: number;
@@ -50,6 +67,22 @@ const MAX_WHEEL_DELTA = 240;
 const SETTLE_EPSILON = 1e-4;
 const TWO_PI = Math.PI * 2;
 
+const BASE_VEHICLE_WHEEL_RADIUS = 0.6;
+const BASE_VEHICLE_WHEELBASE = 3;
+const BASE_VEHICLE_TRACK = 2;
+const BASE_VEHICLE_RIDE_HEIGHT = 1.1;
+const BASE_VEHICLE_ROOF_ABOVE_CHASSIS = 1.27;
+const BASE_VEHICLE_HEIGHT = BASE_VEHICLE_RIDE_HEIGHT + BASE_VEHICLE_ROOF_ABOVE_CHASSIS;
+
+/** Baseline chase-orbit framing ratios scaled proportionally to simulated vehicle dimensions. */
+export const DRIVE_CAMERA_FRAMING = {
+  azimuthOffset: -0.8,
+  elevation: 0.28,
+  homeDistance: 9,
+  minDistance: 5,
+  maxDistance: 32,
+} as const;
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -79,6 +112,76 @@ export function createWorldCameraPreset(world: WorldDimensions): OrbitCameraPres
     },
     minDistance: Math.max(10, span * 0.35),
     maxDistance: Math.max(homeDistance * 1.5, span * 3.2),
+  };
+}
+
+/**
+ * Compute the proportional framing scale of a vehicle relative to the baseline buggy
+ * (1.2-voxel tire diameter, 3-voxel wheelbase, 2-voxel track, 1.1-voxel ride height).
+ */
+export function computeVehicleCameraScale(vehicle: VehicleCameraSubject): number {
+  const { chassis, wheels } = vehicle;
+  let radiusSum = 0;
+  let radiusCount = 0;
+  let maxRadius = 0;
+  let hubYSum = 0;
+  let minForward = Number.POSITIVE_INFINITY;
+  let maxForward = Number.NEGATIVE_INFINITY;
+  let minRight = Number.POSITIVE_INFINITY;
+  let maxRight = Number.NEGATIVE_INFINITY;
+
+  for (const wheel of wheels) {
+    if (Number.isFinite(wheel.radius) && wheel.radius > 0) {
+      radiusSum += wheel.radius;
+      radiusCount += 1;
+      if (wheel.radius > maxRadius) {
+        maxRadius = wheel.radius;
+      }
+    }
+    hubYSum += wheel.y;
+    if (wheel.forward < minForward) minForward = wheel.forward;
+    if (wheel.forward > maxForward) maxForward = wheel.forward;
+    if (wheel.right < minRight) minRight = wheel.right;
+    if (wheel.right > maxRight) maxRight = wheel.right;
+  }
+
+  const meanRadius = radiusCount > 0 ? radiusSum / radiusCount : BASE_VEHICLE_WHEEL_RADIUS;
+  const safeMaxRadius = maxRadius > 0 ? maxRadius : meanRadius;
+  const radiusScale = safeMaxRadius / BASE_VEHICLE_WHEEL_RADIUS;
+
+  const wheelbase =
+    Number.isFinite(minForward) && Number.isFinite(maxForward) ? maxForward - minForward : 0;
+  const track = Number.isFinite(minRight) && Number.isFinite(maxRight) ? maxRight - minRight : 0;
+
+  const wheelbaseScale = wheelbase > 1e-6 ? wheelbase / BASE_VEHICLE_WHEELBASE : radiusScale;
+  const trackScale = track > 1e-6 ? track / BASE_VEHICLE_TRACK : radiusScale;
+
+  const meanHubY = wheels.length > 0 ? hubYSum / wheels.length : Number.NaN;
+  const rideHeight = Number.isFinite(meanHubY)
+    ? Math.max(safeMaxRadius, chassis.y - (meanHubY - meanRadius))
+    : BASE_VEHICLE_RIDE_HEIGHT * radiusScale;
+  const heightScale =
+    (rideHeight + BASE_VEHICLE_ROOF_ABOVE_CHASSIS * (meanRadius / BASE_VEHICLE_WHEEL_RADIUS)) /
+    BASE_VEHICLE_HEIGHT;
+
+  return Math.max(radiusScale, wheelbaseScale, trackScale, heightScale, 1e-3);
+}
+
+/** Build a vehicle-proportioned chase-orbit camera preset from simulated tire and hub dimensions. */
+export function createVehicleCameraPreset(vehicle: VehicleCameraSubject): OrbitCameraPreset {
+  const scale = computeVehicleCameraScale(vehicle);
+  return {
+    // Orbit azimuth runs from +Z toward +X, opposite the vehicle's heading.
+    homeAzimuth: DRIVE_CAMERA_FRAMING.azimuthOffset - vehicle.chassis.heading,
+    homeElevation: DRIVE_CAMERA_FRAMING.elevation,
+    homeDistance: DRIVE_CAMERA_FRAMING.homeDistance * scale,
+    homeTarget: {
+      x: vehicle.chassis.x,
+      y: vehicle.chassis.y,
+      z: vehicle.chassis.z,
+    },
+    minDistance: DRIVE_CAMERA_FRAMING.minDistance * scale,
+    maxDistance: DRIVE_CAMERA_FRAMING.maxDistance * scale,
   };
 }
 
