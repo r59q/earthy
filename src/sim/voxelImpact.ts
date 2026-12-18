@@ -6,6 +6,7 @@ import {
   type Boulder3DTuning,
 } from "./boulder3d.ts";
 import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
+import { clamp } from "./math.ts";
 import { hash3D } from "./prng.ts";
 import type { VoxelDebrisHost, VoxelDebrisSystem } from "./voxelDebris.ts";
 import { normalizeOutwardNormal, scanOccupiedSphereVoxels } from "./voxelSphere.ts";
@@ -111,8 +112,8 @@ export class VoxelImpactController {
   ): Boulder3D {
     const rock = new Boulder3D(spawn, tuning);
     this.activeBoulder = rock;
-    const colX = Math.max(0, Math.min(host.width - 1, Math.floor(spawn.x)));
-    const colZ = Math.max(0, Math.min(host.depth - 1, Math.floor(spawn.z)));
+    const colX = clamp(Math.floor(spawn.x), 0, host.width - 1);
+    const colZ = clamp(Math.floor(spawn.z), 0, host.depth - 1);
     const surf = host.getSurfaceY(colX, colZ);
     this.impactSurfaceY = surf >= 0 ? surf : Math.floor(host.height * 0.5);
     return rock;
@@ -132,7 +133,7 @@ export class VoxelImpactController {
     this.impactSurfaceY = surfaceY;
 
     const minSpan = Math.min(host.width, host.depth);
-    const scaledRadius = Math.max(1.5, Math.min(5, Math.round((minSpan / 17) * 2) / 2));
+    const scaledRadius = clamp(Math.round((minSpan / 17) * 2) / 2, 1.5, 5);
     const radius = options.boulderRadius ?? scaledRadius;
     const maxSpawnY = Math.max(surfaceY + radius + 1.5, host.height - radius - 1.5);
     const spawnY = Math.min(
@@ -221,7 +222,7 @@ export class VoxelImpactController {
           const theta = Math.atan2(dz, dx);
           const lobe = 1 + 0.16 * Math.sin(3 * theta + phase1) + 0.1 * Math.cos(5 * theta + phase2);
           const edgeJitter = (hash3D(x, cellY, z, host.initialSeed ^ 0x517cc1b7) - 0.5) * 0.85;
-          effRadius = Math.max(1.5, Math.min(radius + 0.5, radius * lobe + edgeJitter));
+          effRadius = clamp(radius * lobe + edgeJitter, 1.5, radius + 0.5);
         }
         if (horizDist >= effRadius && !(dx === 0 && dz === 0)) {
           continue;

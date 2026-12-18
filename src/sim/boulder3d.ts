@@ -1,4 +1,5 @@
 import type { MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import {
   createIdentityQuat,
   integrateQuaternion,
@@ -571,7 +572,7 @@ export class Boulder3D {
     const dy = this.velY * dtSeconds;
     const dz = this.velZ * dtSeconds;
     const distance = Math.hypot(dx, dy, dz);
-    const substeps = Math.min(MAX_SUBSTEPS, Math.max(1, Math.ceil(distance / supportProbe)));
+    const substeps = clamp(Math.ceil(distance / supportProbe), 1, MAX_SUBSTEPS);
     const stepX = dx / substeps;
     const stepY = dy / substeps;
     const stepZ = dz / substeps;
@@ -722,7 +723,7 @@ export class Boulder3D {
     const startSpeed = Math.hypot(this.velX, this.velY, this.velZ);
     const distance = startSpeed * dtSeconds;
     const maxStep = this.maxSubstepLength();
-    const substeps = Math.min(MAX_SUBSTEPS, Math.max(1, Math.ceil(distance / maxStep)));
+    const substeps = clamp(Math.ceil(distance / maxStep), 1, MAX_SUBSTEPS);
     const subDt = dtSeconds / substeps;
     const r = this.size;
     const invVolume = 1 / (r * r * r);
@@ -1004,9 +1005,9 @@ export class Boulder3D {
     normalizeOutwardNormal(scan.normSumX, scan.normSumY, scan.normSumZ, scan);
 
     if (count === 0) {
-      this.contactCellX = Math.max(0, Math.min(world.width - 1, Math.floor(cx)));
-      this.contactCellY = Math.max(0, Math.min(world.height - 1, Math.floor(cy)));
-      this.contactCellZ = Math.max(0, Math.min(world.depth - 1, Math.floor(cz)));
+      this.contactCellX = clamp(Math.floor(cx), 0, world.width - 1);
+      this.contactCellY = clamp(Math.floor(cy), 0, world.height - 1);
+      this.contactCellZ = clamp(Math.floor(cz), 0, world.depth - 1);
       return;
     }
 
@@ -1084,7 +1085,7 @@ export class Boulder3D {
   }
 
   private maxSubstepLength(): number {
-    return Math.min(MAX_SUBSTEP_VOXELS, Math.max(0.1, this.size * 0.5));
+    return clamp(this.size * 0.5, 0.1, MAX_SUBSTEP_VOXELS);
   }
 
   private clampSpeed(): void {

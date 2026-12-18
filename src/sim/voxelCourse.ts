@@ -1,4 +1,5 @@
 import { MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import { fbm2D } from "./prng.ts";
 import {
   computeStrataFrequency,
@@ -132,10 +133,6 @@ export interface DrivingCourseLayout {
   readonly corridor: DrivingCourseCorridor;
   readonly sections: readonly [DrivingCourseSection, DrivingCourseSection, DrivingCourseSection];
   readonly boundaries: readonly [DrivingCourseBoundary, DrivingCourseBoundary];
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
 }
 
 function validateSectionOrder(order: DrivingCourseOrder): void {
@@ -291,7 +288,7 @@ function sampleColumnSurfaceY(
     return corridor.surfaceY;
   }
 
-  const maxRise = Math.min(6, Math.max(0, worldHeight - 2 - corridor.surfaceY));
+  const maxRise = clamp(worldHeight - 2 - corridor.surfaceY, 0, 6);
   if (maxRise <= 0) {
     return corridor.surfaceY;
   }

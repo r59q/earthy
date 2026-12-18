@@ -7,6 +7,7 @@ import {
 } from "../render/voxelRenderer.ts";
 import type { Buggy } from "../sim/buggy.ts";
 import { BRUSH_MATERIALS, isMobileMaterial, MaterialId } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 import {
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
   DEFAULT_DRIVING_COURSE_DEPTH,
@@ -311,7 +312,7 @@ export class EarthyGame {
   }
 
   setBrushRadius(radius: number): void {
-    this.brushRadius = Math.max(MIN_BRUSH_RADIUS, Math.min(MAX_BRUSH_RADIUS, Math.round(radius)));
+    this.brushRadius = clamp(Math.round(radius), MIN_BRUSH_RADIUS, MAX_BRUSH_RADIUS);
     this.refreshHoverBrushPreview();
     this.emitHudSnapshot(0, true);
   }

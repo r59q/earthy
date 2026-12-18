@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { MaterialId } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 import { clampAlpha } from "../sim/quat.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -151,10 +152,6 @@ export const HERO_CAMERA_FRAMING = {
   targetYRatio: 0.22,
   distanceSpanRatio: 2.24,
 } as const;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 /**
  * Real-time Three.js 3D voxel terrain renderer coordinating WebGL lifecycle, camera/ray

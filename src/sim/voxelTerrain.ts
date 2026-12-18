@@ -1,4 +1,5 @@
 import { MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import { fbm2D } from "./prng.ts";
 
 export interface TerrainSeedOptions {
@@ -75,10 +76,6 @@ export const DEFAULT_TERRAIN_LAYER_CONFIG: StratifiedLayerConfig = {
   earth: { ratio: 0.26, noiseRatio: 0.075, minNoiseAmplitude: 1 },
   clay: { ratio: 0.28, noiseRatio: 0.075, minNoiseAmplitude: 1 },
 };
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 function computeNoiseLayerThickness(
   surfaceHeight: number,
@@ -235,7 +232,7 @@ export function sampleTerrainColumn(
   const strataFreq = computeStrataFrequency(width, depth);
 
   if (height < 4) {
-    const surfaceHeight = Math.max(1, Math.min(height, Math.round(height * baseHeightRatio) || 1));
+    const surfaceHeight = clamp(Math.round(height * baseHeightRatio) || 1, 1, height);
     return {
       surfaceHeight,
       stoneTop: Math.min(surfaceHeight, 1),

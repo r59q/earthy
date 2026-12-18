@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { MaterialId } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 import {
   clampAlpha,
   createIdentityQuat,
@@ -303,7 +304,7 @@ export function packDustInstances(
 
     const age = dust.age[i] ?? 0;
     const maxAge = Math.max(1, dust.maxAge[i] ?? 1);
-    const life = Math.max(0, Math.min(1, (age + t) / maxAge));
+    const life = clamp((age + t) / maxAge, 0, 1);
 
     let envelope: number;
     if (life < DUST_RISE_FRACTION) {
