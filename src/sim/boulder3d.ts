@@ -1,4 +1,4 @@
-import { MaterialId } from "./materials.ts";
+import type { MaterialId } from "./materials.ts";
 import {
   createIdentityQuat,
   integrateQuaternion,
@@ -7,15 +7,16 @@ import {
   type MutableQuat,
   normalizeQuaternion,
 } from "./quat.ts";
+import {
+  hasSphereVoxelOverlap,
+  type MutableNormal3,
+  normalizeOutwardNormal,
+  scanOccupiedSphereVoxels,
+  type VoxelSphereGrid,
+} from "./voxelSphere.ts";
 
 /** Minimal read-only 3D voxel grid surface required for open-air sphere collision checks. */
-export interface VoxelGridReadonly {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly strideZ: number;
-  readonly strideY: number;
-  readonly cells: Uint8Array;
+export interface VoxelGridReadonly extends VoxelSphereGrid {
   indexOf(x: number, y: number, z: number): number;
 }
 
@@ -167,6 +168,50 @@ const PENETRATION_DEFLECTION_GAIN = 28;
 const PENETRATION_TORQUE_GAIN = 14;
 /** Angular damping rate while plowing through soil (`1 / s`). */
 const SOIL_ANGULAR_DAMPING = 4.2;
+/** Initial capacity (in voxels) for recording overlapped voxels in a single contact scan. */
+const INITIAL_CONTACT_HIT_CAPACITY = 256;
+
+interface ContactScanScratch extends MutableNormal3 {
+  sumX: number;
+  sumY: number;
+  sumZ: number;
+  normSumX: number;
+  normSumY: number;
+  normSumZ: number;
+  count: number;
+  /** Flat `[x0, y0, z0, ...]` coordinates of overlapped voxels from the latest scan. */
+  hitCoords: Int32Array;
+}
+
+function accumulateContactVoxel(
+  x: number,
+  y: number,
+  z: number,
+  ox: number,
+  oy: number,
+  oz: number,
+  _material: MaterialId,
+  acc: ContactScanScratch,
+): boolean {
+  acc.sumX += x + 0.5;
+  acc.sumY += y + 0.5;
+  acc.sumZ += z + 0.5;
+  acc.normSumX -= ox;
+  acc.normSumY -= oy;
+  acc.normSumZ -= oz;
+
+  const offset = acc.count * 3;
+  if (offset + 3 > acc.hitCoords.length) {
+    const grown = new Int32Array(acc.hitCoords.length * 2);
+    grown.set(acc.hitCoords);
+    acc.hitCoords = grown;
+  }
+  acc.hitCoords[offset] = x;
+  acc.hitCoords[offset + 1] = y;
+  acc.hitCoords[offset + 2] = z;
+  acc.count += 1;
+  return false;
+}
 
 /**
  * A coherent 3D spherical boulder rigid body moving under `-Y` gravity through a
@@ -232,15 +277,31 @@ export class Boulder3D {
 
   // Scratch holders populated in hot loops to keep simulation paths allocation-free.
   private readonly quatScratch: MutableQuat = createIdentityQuat();
+  private readonly contactScan: ContactScanScratch = {
+    sumX: 0,
+    sumY: 0,
+    sumZ: 0,
+    normSumX: 0,
+    normSumY: 0,
+    normSumZ: 0,
+    normalX: 0,
+    normalY: 1,
+    normalZ: 0,
+    count: 0,
+    hitCoords: new Int32Array(INITIAL_CONTACT_HIT_CAPACITY * 3),
+  };
+  private bisectFreeX = 0;
+  private bisectFreeY = 0;
+  private bisectFreeZ = 0;
+  private bisectHitX = 0;
+  private bisectHitY = 0;
+  private bisectHitZ = 0;
   private contactX = 0;
   private contactY = 0;
   private contactZ = 0;
   private contactCellX = 0;
   private contactCellY = 0;
   private contactCellZ = 0;
-  private contactNormalX = 0;
-  private contactNormalY = 1;
-  private contactNormalZ = 0;
 
   constructor(spawn: Boulder3DSpawn, tuning: Partial<Boulder3DTuning> = {}) {
     const gravity = tuning.gravity ?? DEFAULT_BOULDER3D_TUNING.gravity;
@@ -573,30 +634,12 @@ export class Boulder3D {
     remainingDt: number,
   ): Boulder3DImpact | null {
     // Bisect between the last free position and first overlapping position to seat flush.
-    let fx = freeX;
-    let fy = freeY;
-    let fz = freeZ;
-    let hx = hitX;
-    let hy = hitY;
-    let hz = hitZ;
-    if (fx !== hx || fy !== hy || fz !== hz) {
-      for (let i = 0; i < CONTACT_REFINEMENTS; i += 1) {
-        const mx = (fx + hx) * 0.5;
-        const my = (fy + hy) * 0.5;
-        const mz = (fz + hz) * 0.5;
-        if (this.overlaps(world, mx, my, mz)) {
-          hx = mx;
-          hy = my;
-          hz = mz;
-        } else {
-          fx = mx;
-          fy = my;
-          fz = mz;
-        }
-      }
-    }
+    this.bisectContact(world, freeX, freeY, freeZ, hitX, hitY, hitZ);
+    const fx = this.bisectFreeX;
+    const fy = this.bisectFreeY;
+    const fz = this.bisectFreeZ;
 
-    this.computeContact(world, hx, hy, hz);
+    this.computeContact(world, this.bisectHitX, this.bisectHitY, this.bisectHitZ);
     const impactVx = this.velX;
     const impactVy = this.velY;
     const impactVz = this.velZ;
@@ -605,6 +648,10 @@ export class Boulder3D {
     this.posX = fx;
     this.posY = fy;
     this.posZ = fz;
+
+    const normalX = this.contactScan.normalX;
+    const normalY = this.contactScan.normalY;
+    const normalZ = this.contactScan.normalZ;
 
     let impact: Boulder3DImpact | null = null;
     if (this.firstImpact === null) {
@@ -615,9 +662,9 @@ export class Boulder3D {
         cellX: this.contactCellX,
         cellY: this.contactCellY,
         cellZ: this.contactCellZ,
-        normalX: this.contactNormalX,
-        normalY: this.contactNormalY,
-        normalZ: this.contactNormalZ,
+        normalX,
+        normalY,
+        normalZ,
         centerX: fx,
         centerY: fy,
         centerZ: fz,
@@ -637,9 +684,9 @@ export class Boulder3D {
         this.contactX - fx,
         this.contactY - fy,
         this.contactZ - fz,
-        this.contactNormalX,
-        this.contactNormalY,
-        this.contactNormalZ,
+        normalX,
+        normalY,
+        normalZ,
         impactSpeed,
       );
       this.currentState = "crashing";
@@ -654,9 +701,9 @@ export class Boulder3D {
       this.contactX - fx,
       this.contactY - fy,
       this.contactZ - fz,
-      this.contactNormalX,
-      this.contactNormalY,
-      this.contactNormalZ,
+      normalX,
+      normalY,
+      normalZ,
     );
     return impact;
   }
@@ -709,29 +756,10 @@ export class Boulder3D {
 
       if (pen.blocked) {
         // Unyielding bedrock (Stone) stopped core penetration: bisect flush and apply damped rebound/tumble.
-        let fx = this.posX;
-        let fy = this.posY;
-        let fz = this.posZ;
-        let hx = nextX;
-        let hy = nextY;
-        let hz = nextZ;
-        for (let b = 0; b < CONTACT_REFINEMENTS; b += 1) {
-          const mx = (fx + hx) * 0.5;
-          const my = (fy + hy) * 0.5;
-          const mz = (fz + hz) * 0.5;
-          if (this.overlaps(world, mx, my, mz)) {
-            hx = mx;
-            hy = my;
-            hz = mz;
-          } else {
-            fx = mx;
-            fy = my;
-            fz = mz;
-          }
-        }
-        this.posX = fx;
-        this.posY = fy;
-        this.posZ = fz;
+        this.bisectContact(world, this.posX, this.posY, this.posZ, nextX, nextY, nextZ);
+        this.posX = this.bisectFreeX;
+        this.posY = this.bisectFreeY;
+        this.posZ = this.bisectFreeZ;
 
         const nx = pen.normalX;
         const ny = pen.normalY;
@@ -907,100 +935,102 @@ export class Boulder3D {
     this.currentState = "landed";
   }
 
-  private computeContact(world: VoxelGridReadonly, hx: number, hy: number, hz: number): void {
-    const r = this.size;
-    const rSq = r * r;
-    const minX = Math.max(0, Math.floor(hx - r));
-    const maxX = Math.min(world.width - 1, Math.floor(hx + r));
-    const minY = Math.max(0, Math.floor(hy - r));
-    const maxY = Math.min(world.height - 1, Math.floor(hy + r));
-    const minZ = Math.max(0, Math.floor(hz - r));
-    const maxZ = Math.min(world.depth - 1, Math.floor(hz + r));
+  /**
+   * Refine a free/overlapping position pair via bisection so the boulder seats flush
+   * against the struck surface, storing results in scratch fields with zero allocation.
+   */
+  private bisectContact(
+    world: VoxelGridReadonly,
+    freeX: number,
+    freeY: number,
+    freeZ: number,
+    hitX: number,
+    hitY: number,
+    hitZ: number,
+  ): void {
+    let fx = freeX;
+    let fy = freeY;
+    let fz = freeZ;
+    let hx = hitX;
+    let hy = hitY;
+    let hz = hitZ;
 
-    let sumX = 0;
-    let sumY = 0;
-    let sumZ = 0;
-    let normSumX = 0;
-    let normSumY = 0;
-    let normSumZ = 0;
-    let count = 0;
-
-    for (let y = minY; y <= maxY; y += 1) {
-      const oy = y + 0.5 - hy;
-      const oySq = oy * oy;
-      const yOffset = y * world.strideY;
-      for (let z = minZ; z <= maxZ; z += 1) {
-        const oz = z + 0.5 - hz;
-        const oyzSq = oySq + oz * oz;
-        if (oyzSq > rSq) {
-          continue;
-        }
-        const rowOffset = yOffset + z * world.strideZ;
-        for (let x = minX; x <= maxX; x += 1) {
-          const ox = x + 0.5 - hx;
-          if (ox * ox + oyzSq <= rSq && world.cells[rowOffset + x] !== MaterialId.Empty) {
-            sumX += x + 0.5;
-            sumY += y + 0.5;
-            sumZ += z + 0.5;
-            normSumX -= ox;
-            normSumY -= oy;
-            normSumZ -= oz;
-            count += 1;
-          }
+    if (fx !== hx || fy !== hy || fz !== hz) {
+      for (let i = 0; i < CONTACT_REFINEMENTS; i += 1) {
+        const mx = (fx + hx) * 0.5;
+        const my = (fy + hy) * 0.5;
+        const mz = (fz + hz) * 0.5;
+        if (this.overlaps(world, mx, my, mz)) {
+          hx = mx;
+          hy = my;
+          hz = mz;
+        } else {
+          fx = mx;
+          fy = my;
+          fz = mz;
         }
       }
     }
 
-    const cx = count > 0 ? sumX / count : hx;
-    const cy = count > 0 ? sumY / count : hy - r;
-    const cz = count > 0 ? sumZ / count : hz;
+    this.bisectFreeX = fx;
+    this.bisectFreeY = fy;
+    this.bisectFreeZ = fz;
+    this.bisectHitX = hx;
+    this.bisectHitY = hy;
+    this.bisectHitZ = hz;
+  }
+
+  private computeContact(world: VoxelGridReadonly, hx: number, hy: number, hz: number): void {
+    const r = this.size;
+    const scan = this.contactScan;
+    scan.sumX = 0;
+    scan.sumY = 0;
+    scan.sumZ = 0;
+    scan.normSumX = 0;
+    scan.normSumY = 0;
+    scan.normSumZ = 0;
+    scan.count = 0;
+
+    scanOccupiedSphereVoxels(world, hx, hy, hz, r, accumulateContactVoxel, scan);
+
+    const count = scan.count;
+    const cx = count > 0 ? scan.sumX / count : hx;
+    const cy = count > 0 ? scan.sumY / count : hy - r;
+    const cz = count > 0 ? scan.sumZ / count : hz;
     this.contactX = cx;
     this.contactY = cy;
     this.contactZ = cz;
 
-    const normLen = Math.hypot(normSumX, normSumY, normSumZ);
-    if (normLen > 1e-6) {
-      const inv = 1 / normLen;
-      this.contactNormalX = normSumX * inv;
-      this.contactNormalY = normSumY * inv;
-      this.contactNormalZ = normSumZ * inv;
-    } else {
-      this.contactNormalX = 0;
-      this.contactNormalY = 1;
-      this.contactNormalZ = 0;
+    normalizeOutwardNormal(scan.normSumX, scan.normSumY, scan.normSumZ, scan);
+
+    if (count === 0) {
+      this.contactCellX = Math.max(0, Math.min(world.width - 1, Math.floor(cx)));
+      this.contactCellY = Math.max(0, Math.min(world.height - 1, Math.floor(cy)));
+      this.contactCellZ = Math.max(0, Math.min(world.depth - 1, Math.floor(cz)));
+      return;
     }
 
-    let bestCellX = Math.max(0, Math.min(world.width - 1, Math.floor(cx)));
-    let bestCellY = Math.max(0, Math.min(world.height - 1, Math.floor(cy)));
-    let bestCellZ = Math.max(0, Math.min(world.depth - 1, Math.floor(cz)));
-    let bestDistSq = Number.POSITIVE_INFINITY;
+    const hits = scan.hitCoords;
+    let bestCellX = hits[0] ?? 0;
+    let bestCellY = hits[1] ?? 0;
+    let bestCellZ = hits[2] ?? 0;
 
-    for (let y = minY; y <= maxY; y += 1) {
-      const oy = y + 0.5 - hy;
-      const oySq = oy * oy;
-      const yOffset = y * world.strideY;
-      for (let z = minZ; z <= maxZ; z += 1) {
-        const oz = z + 0.5 - hz;
-        const oyzSq = oySq + oz * oz;
-        if (oyzSq > rSq) {
-          continue;
-        }
-        const rowOffset = yOffset + z * world.strideZ;
-        for (let x = minX; x <= maxX; x += 1) {
-          const ox = x + 0.5 - hx;
-          if (ox * ox + oyzSq > rSq || world.cells[rowOffset + x] === MaterialId.Empty) {
-            continue;
-          }
-          const dx = x + 0.5 - cx;
-          const dy = y + 0.5 - cy;
-          const dz = z + 0.5 - cz;
-          const distSq = dx * dx + dy * dy + dz * dz;
-          if (distSq < bestDistSq) {
-            bestDistSq = distSq;
-            bestCellX = x;
-            bestCellY = y;
-            bestCellZ = z;
-          }
+    if (count > 1) {
+      let bestDistSq = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < count; i += 1) {
+        const base = i * 3;
+        const x = hits[base] ?? 0;
+        const y = hits[base + 1] ?? 0;
+        const z = hits[base + 2] ?? 0;
+        const dx = x + 0.5 - cx;
+        const dy = y + 0.5 - cy;
+        const dz = z + 0.5 - cz;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          bestCellX = x;
+          bestCellY = y;
+          bestCellZ = z;
         }
       }
     }
@@ -1012,40 +1042,7 @@ export class Boulder3D {
 
   /** True when any in-bounds occupied voxel center lies inside the sphere. */
   private overlaps(world: VoxelGridReadonly, cx: number, cy: number, cz: number): boolean {
-    const r = this.size;
-    const rSq = r * r;
-    const minX = Math.max(0, Math.floor(cx - r));
-    const maxX = Math.min(world.width - 1, Math.floor(cx + r));
-    const minY = Math.max(0, Math.floor(cy - r));
-    const maxY = Math.min(world.height - 1, Math.floor(cy + r));
-    const minZ = Math.max(0, Math.floor(cz - r));
-    const maxZ = Math.min(world.depth - 1, Math.floor(cz + r));
-
-    if (minX > maxX || minY > maxY || minZ > maxZ) {
-      return false;
-    }
-
-    for (let y = minY; y <= maxY; y += 1) {
-      const oy = y + 0.5 - cy;
-      const oySq = oy * oy;
-      const yOffset = y * world.strideY;
-      for (let z = minZ; z <= maxZ; z += 1) {
-        const oz = z + 0.5 - cz;
-        const oyzSq = oySq + oz * oz;
-        if (oyzSq > rSq) {
-          continue;
-        }
-        const rowOffset = yOffset + z * world.strideZ;
-        for (let x = minX; x <= maxX; x += 1) {
-          const ox = x + 0.5 - cx;
-          // Direct raw cell check: out-of-bounds space is always open air, never Stone.
-          if (ox * ox + oyzSq <= rSq && world.cells[rowOffset + x] !== MaterialId.Empty) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
+    return hasSphereVoxelOverlap(world, cx, cy, cz, this.size);
   }
 
   /**
