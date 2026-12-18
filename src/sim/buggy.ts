@@ -1,4 +1,4 @@
-import { MaterialId } from "./materials.ts";
+import { MATERIALS, MaterialId } from "./materials.ts";
 import type { CoursePose } from "./voxelCourse.ts";
 import type { VoxelWorld } from "./voxelWorld.ts";
 
@@ -28,17 +28,6 @@ const BRAKE_DECELERATION = 24;
 const ROLLING_RESISTANCE = 0.8;
 const DRAG = 0.65;
 const GRAVITY = 110;
-
-// Relative contribution of each tire to available drive and braking force.
-const GRIP: Readonly<Record<MaterialId, number>> = {
-  [MaterialId.Empty]: 0,
-  [MaterialId.Water]: 0,
-  [MaterialId.Sand]: 0.5,
-  [MaterialId.Earth]: 0.7,
-  [MaterialId.Grass]: 0.75,
-  [MaterialId.Clay]: 0.85,
-  [MaterialId.Stone]: 1,
-};
 
 /** World-space hub center and tire state. Angles are in radians. */
 export class BuggyWheel {
@@ -108,7 +97,11 @@ export class Buggy {
     this.updateContacts();
     const [fl, fr, rl, rr] = this.wheels;
     const grip =
-      (GRIP[fl.material] + GRIP[fr.material] + GRIP[rl.material] + GRIP[rr.material]) / 4;
+      (MATERIALS[fl.material].tireGrip +
+        MATERIALS[fr.material].tireGrip +
+        MATERIALS[rl.material].tireGrip +
+        MATERIALS[rr.material].tireGrip) /
+      4;
     const throttle = Math.max(-1, Math.min(1, command.throttle));
     const brake = Math.max(0, Math.min(1, command.brake));
     const steering = MAX_STEER * Math.max(-1, Math.min(1, command.steer));
@@ -164,7 +157,8 @@ export class Buggy {
       wheel.material = MaterialId.Empty;
       while (cellY >= 0) {
         const material = this.terrain.get(x, cellY, z);
-        if (material !== MaterialId.Water && material !== MaterialId.Empty) {
+        const phase = MATERIALS[material].phase;
+        if (phase !== "empty" && phase !== "liquid") {
           wheel.material = material;
           // Keep the integer contact plane until suspension reach is resolved.
           wheel.y = cellY + 1;
@@ -316,7 +310,7 @@ export function emitBuggyTireSpray(
       continue;
     }
 
-    const tractionSlip = Math.abs(throttle) * (1 - GRIP[wheel.material]);
+    const tractionSlip = Math.abs(throttle) * (1 - MATERIALS[wheel.material].tireGrip);
     const slipFactor = Math.min(1.5, brakeSlip + turnSlip + tractionSlip);
     const expected = (profile.rollRate * speedFactor + profile.slipRate * slipFactor) * dtScale;
     if (expected <= 0) {

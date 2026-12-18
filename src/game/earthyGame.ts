@@ -7,7 +7,7 @@ import {
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
 import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
-import { MATERIALS, MaterialId } from "../sim/materials.ts";
+import { isMobileMaterial, MaterialId } from "../sim/materials.ts";
 import {
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
   DEFAULT_DRIVING_COURSE_DEPTH,
@@ -79,11 +79,6 @@ const DEFAULT_BRUSH_RADIUS = 3;
 const MIN_BRUSH_RADIUS = 1;
 const MAX_BRUSH_RADIUS = 8;
 const HUD_UPDATE_INTERVAL_MS = 120;
-
-function isMobileBrushMaterial(material: MaterialId): boolean {
-  const phase = MATERIALS[material].phase;
-  return phase === "powder" || phase === "liquid";
-}
 
 function currentDevicePixelRatio(): number {
   if (typeof window !== "undefined" && typeof window.devicePixelRatio === "number") {
@@ -430,7 +425,7 @@ export class EarthyGame {
     if (
       this.interactionMode === "paint" &&
       this.activePointerId !== null &&
-      isMobileBrushMaterial(this.selectedMaterial)
+      isMobileMaterial(this.selectedMaterial)
     ) {
       this.applyBrushAtClient(this.lastPointerX, this.lastPointerY, false);
     }
