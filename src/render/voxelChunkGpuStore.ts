@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
+import { createDynamicAttribute, uploadAttributeRange } from "./bufferAttributes.ts";
 import type { MaterialRenderPalette } from "./materialPalette.ts";
 import {
   ChunkMeshScratch,
@@ -23,6 +24,44 @@ interface ChunkGpuSlot {
 const SQRT3_HALF = Math.sqrt(3) * 0.5;
 const INITIAL_SLOT_VERTICES = 256;
 const INITIAL_SLOT_INDICES = 384;
+
+interface ChunkVertexAttributes {
+  readonly positionAttr: THREE.BufferAttribute;
+  readonly normalAttr: THREE.BufferAttribute;
+  readonly colorAttr: THREE.BufferAttribute;
+  readonly uvAttr: THREE.BufferAttribute | null;
+}
+
+function attachChunkVertexAttributes(
+  geometry: THREE.BufferGeometry,
+  vertexCapacity: number,
+  isWater: boolean,
+): ChunkVertexAttributes {
+  const positionAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 3), 3);
+  const normalAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 3), 3);
+  const colorAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 3), 3);
+
+  geometry.setAttribute("position", positionAttr);
+  geometry.setAttribute("normal", normalAttr);
+  geometry.setAttribute("color", colorAttr);
+
+  let uvAttr: THREE.BufferAttribute | null = null;
+  if (isWater) {
+    uvAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 2), 2);
+    geometry.setAttribute("uv", uvAttr);
+  }
+
+  return { positionAttr, normalAttr, colorAttr, uvAttr };
+}
+
+function attachChunkIndexAttribute(
+  geometry: THREE.BufferGeometry,
+  indexCapacity: number,
+): THREE.BufferAttribute {
+  const indexAttr = createDynamicAttribute(new Uint32Array(indexCapacity), 1);
+  geometry.setIndex(indexAttr);
+  return indexAttr;
+}
 
 function nextCapacity(current: number, required: number): number {
   let cap = Math.max(current, 64);
@@ -263,59 +302,28 @@ export class VoxelChunkGpuStore {
     if (vertCount > slot.vertexCapacity) {
       const nextVertCap = nextCapacity(slot.vertexCapacity, vertCount);
       slot.vertexCapacity = nextVertCap;
-
-      slot.positionAttr = new THREE.BufferAttribute(new Float32Array(nextVertCap * 3), 3);
-      slot.normalAttr = new THREE.BufferAttribute(new Float32Array(nextVertCap * 3), 3);
-      slot.colorAttr = new THREE.BufferAttribute(new Float32Array(nextVertCap * 3), 3);
-      slot.positionAttr.setUsage(THREE.DynamicDrawUsage);
-      slot.normalAttr.setUsage(THREE.DynamicDrawUsage);
-      slot.colorAttr.setUsage(THREE.DynamicDrawUsage);
-
-      slot.geometry.setAttribute("position", slot.positionAttr);
-      slot.geometry.setAttribute("normal", slot.normalAttr);
-      slot.geometry.setAttribute("color", slot.colorAttr);
-
-      if (isWater) {
-        slot.uvAttr = new THREE.BufferAttribute(new Float32Array(nextVertCap * 2), 2);
-        slot.uvAttr.setUsage(THREE.DynamicDrawUsage);
-        slot.geometry.setAttribute("uv", slot.uvAttr);
-      }
+      const attrs = attachChunkVertexAttributes(slot.geometry, nextVertCap, isWater);
+      slot.positionAttr = attrs.positionAttr;
+      slot.normalAttr = attrs.normalAttr;
+      slot.colorAttr = attrs.colorAttr;
+      slot.uvAttr = attrs.uvAttr;
     }
 
     if (idxCount > slot.indexCapacity) {
       const nextIdxCap = nextCapacity(slot.indexCapacity, idxCount);
       slot.indexCapacity = nextIdxCap;
-      slot.indexAttr = new THREE.BufferAttribute(new Uint32Array(nextIdxCap), 1);
-      slot.indexAttr.setUsage(THREE.DynamicDrawUsage);
-      slot.geometry.setIndex(slot.indexAttr);
+      slot.indexAttr = attachChunkIndexAttribute(slot.geometry, nextIdxCap);
     }
 
-    (slot.positionAttr.array as Float32Array).set(layer.positions.subarray(0, posFloats));
-    slot.positionAttr.clearUpdateRanges();
-    slot.positionAttr.addUpdateRange(0, posFloats);
-    slot.positionAttr.needsUpdate = true;
-
-    (slot.normalAttr.array as Float32Array).set(layer.normals.subarray(0, posFloats));
-    slot.normalAttr.clearUpdateRanges();
-    slot.normalAttr.addUpdateRange(0, posFloats);
-    slot.normalAttr.needsUpdate = true;
-
-    (slot.colorAttr.array as Float32Array).set(layer.colors.subarray(0, posFloats));
-    slot.colorAttr.clearUpdateRanges();
-    slot.colorAttr.addUpdateRange(0, posFloats);
-    slot.colorAttr.needsUpdate = true;
+    uploadAttributeRange(slot.positionAttr, layer.positions, posFloats);
+    uploadAttributeRange(slot.normalAttr, layer.normals, posFloats);
+    uploadAttributeRange(slot.colorAttr, layer.colors, posFloats);
 
     if (isWater && slot.uvAttr && layer.uvs) {
-      (slot.uvAttr.array as Float32Array).set(layer.uvs.subarray(0, uvFloats));
-      slot.uvAttr.clearUpdateRanges();
-      slot.uvAttr.addUpdateRange(0, uvFloats);
-      slot.uvAttr.needsUpdate = true;
+      uploadAttributeRange(slot.uvAttr, layer.uvs, uvFloats);
     }
 
-    (slot.indexAttr.array as Uint32Array).set(layer.indices.subarray(0, idxCount));
-    slot.indexAttr.clearUpdateRanges();
-    slot.indexAttr.addUpdateRange(0, idxCount);
-    slot.indexAttr.needsUpdate = true;
+    uploadAttributeRange(slot.indexAttr, layer.indices, idxCount);
 
     slot.geometry.setDrawRange(0, idxCount);
 
@@ -344,27 +352,12 @@ export class VoxelChunkGpuStore {
     const indexCapacity = nextCapacity(INITIAL_SLOT_INDICES, layer.indexCount);
 
     const geometry = new THREE.BufferGeometry();
-    const positionAttr = new THREE.BufferAttribute(new Float32Array(vertexCapacity * 3), 3);
-    const normalAttr = new THREE.BufferAttribute(new Float32Array(vertexCapacity * 3), 3);
-    const colorAttr = new THREE.BufferAttribute(new Float32Array(vertexCapacity * 3), 3);
-    const indexAttr = new THREE.BufferAttribute(new Uint32Array(indexCapacity), 1);
-
-    positionAttr.setUsage(THREE.DynamicDrawUsage);
-    normalAttr.setUsage(THREE.DynamicDrawUsage);
-    colorAttr.setUsage(THREE.DynamicDrawUsage);
-    indexAttr.setUsage(THREE.DynamicDrawUsage);
-
-    geometry.setAttribute("position", positionAttr);
-    geometry.setAttribute("normal", normalAttr);
-    geometry.setAttribute("color", colorAttr);
-    geometry.setIndex(indexAttr);
-
-    let uvAttr: THREE.BufferAttribute | null = null;
-    if (isWater) {
-      uvAttr = new THREE.BufferAttribute(new Float32Array(vertexCapacity * 2), 2);
-      uvAttr.setUsage(THREE.DynamicDrawUsage);
-      geometry.setAttribute("uv", uvAttr);
-    }
+    const { positionAttr, normalAttr, colorAttr, uvAttr } = attachChunkVertexAttributes(
+      geometry,
+      vertexCapacity,
+      isWater,
+    );
+    const indexAttr = attachChunkIndexAttribute(geometry, indexCapacity);
 
     // Precompute exact chunk bounding sphere once so frustum culling needs no per-edit bounds scan.
     const cs = this.currentChunkSize;
