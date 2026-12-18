@@ -1,5 +1,5 @@
 import "./style.css";
-import { EarthyGame, type GameHudSnapshot } from "./game/earthyGame.ts";
+import { EarthyGame, type GameHudSnapshot, type GameModeId } from "./game/earthyGame.ts";
 import { BRUSH_MATERIALS, MATERIALS, MaterialId } from "./sim/materials.ts";
 
 function queryRequired<T extends Element>(selector: string): T {
@@ -31,7 +31,6 @@ const uiAbortController = new AbortController();
 const { signal } = uiAbortController;
 
 const materialButtons = new Map<MaterialId, HTMLButtonElement>();
-const shortcutToMaterial = new Map<string, MaterialId>();
 
 for (const spec of BRUSH_MATERIALS) {
   const button = document.createElement("button");
@@ -55,7 +54,6 @@ for (const spec of BRUSH_MATERIALS) {
   materialGroup.append(button);
 
   materialButtons.set(spec.id, button);
-  shortcutToMaterial.set(spec.shortcut, spec.id);
 }
 
 function showRendererFallback(reason: string): void {
@@ -68,19 +66,52 @@ function hideRendererFallback(): void {
   fallbackReasonText.textContent = "";
 }
 
-let previousDriving: boolean | undefined;
+interface ModeHudConfig {
+  readonly switchButtonLabel: string;
+  readonly stageHint: string;
+  readonly showDriveControls: boolean;
+  formatStats(snapshot: GameHudSnapshot, fpsDisplay: string): string;
+}
+
+const MODE_HUD: Readonly<Record<GameModeId, ModeHudConfig>> = {
+  sandbox: {
+    switchButtonLabel: "Drive buggy",
+    stageHint: "Left-drag paint · Right-drag or Alt-drag orbit · Wheel zoom · V reset view",
+    showDriveControls: false,
+    formatStats(snapshot, fpsDisplay) {
+      const countDisplay = snapshot.activeParticles.toLocaleString("en-US");
+      return `${fpsDisplay} · ${countDisplay} voxels · ${snapshot.width}×${snapshot.height}×${snapshot.depth}`;
+    },
+  },
+  drive: {
+    switchButtonLabel: "Boulder demo",
+    stageHint: "Drag to orbit · Wheel zoom · V reset view · R restart drive",
+    showDriveControls: true,
+    formatStats(snapshot, fpsDisplay) {
+      if (!snapshot.drive) {
+        return fpsDisplay;
+      }
+      const surfaces = Array.from(new Set(snapshot.drive.contacts), (id) =>
+        id === MaterialId.Empty ? "Air" : MATERIALS[id].label,
+      );
+      const speed = Math.abs(snapshot.drive.speed) < 0.05 ? 0 : snapshot.drive.speed;
+      return `${fpsDisplay} · ${speed.toFixed(1)} vx/s · ${surfaces.join(" + ")}`;
+    },
+  },
+};
+
+let previousMode: GameModeId | undefined;
 
 function updateHud(snapshot: GameHudSnapshot): void {
-  const driving = snapshot.drive !== null;
-  if (previousDriving !== driving) {
-    previousDriving = driving;
-    sandboxTools.hidden = driving;
-    driveControls.hidden = !driving;
-    sceneButton.textContent = driving ? "Boulder demo" : "Drive buggy";
-    canvas.classList.toggle("driving", driving);
-    stageHint.textContent = driving
-      ? "Drag to orbit · Wheel zoom · V reset view · R restart drive"
-      : "Left-drag paint · Right-drag or Alt-drag orbit · Wheel zoom · V reset view";
+  const hud = MODE_HUD[snapshot.mode];
+  if (previousMode !== snapshot.mode) {
+    previousMode = snapshot.mode;
+    sandboxTools.hidden = !snapshot.capabilities.brush;
+    clearButton.hidden = !snapshot.capabilities.clear;
+    driveControls.hidden = !hud.showDriveControls;
+    sceneButton.textContent = hud.switchButtonLabel;
+    canvas.classList.toggle("driving", snapshot.capabilities.primaryDragOrbits);
+    stageHint.textContent = hud.stageHint;
   }
   for (const [id, button] of materialButtons) {
     const active = id === snapshot.material;
@@ -106,16 +137,7 @@ function updateHud(snapshot: GameHudSnapshot): void {
     : snapshot.fps > 0
       ? `${Math.round(snapshot.fps)} FPS`
       : "-- FPS";
-  if (snapshot.drive) {
-    const surfaces = Array.from(new Set(snapshot.drive.contacts), (id) =>
-      id === MaterialId.Empty ? "Air" : MATERIALS[id].label,
-    );
-    const speed = Math.abs(snapshot.drive.speed) < 0.05 ? 0 : snapshot.drive.speed;
-    statsText.textContent = `${fpsDisplay} · ${speed.toFixed(1)} vx/s · ${surfaces.join(" + ")}`;
-  } else {
-    const countDisplay = snapshot.activeParticles.toLocaleString("en-US");
-    statsText.textContent = `${fpsDisplay} · ${countDisplay} voxels · ${snapshot.width}×${snapshot.height}×${snapshot.depth}`;
-  }
+  statsText.textContent = hud.formatStats(snapshot, fpsDisplay);
 }
 
 const game = new EarthyGame({
@@ -187,37 +209,8 @@ window.addEventListener(
     if (event.target instanceof HTMLInputElement && event.key === " ") {
       return;
     }
-
-    if (!game.buggy) {
-      const mappedMaterial = shortcutToMaterial.get(event.key);
-      if (mappedMaterial !== undefined) {
-        game.setMaterial(mappedMaterial);
-        return;
-      }
-      if (event.key === "[" || event.key === "]") {
-        game.setBrushRadius(game.radius + (event.key === "[" ? -1 : 1));
-        return;
-      }
-    }
-
-    switch (event.key.toLowerCase()) {
-      case " ":
-        event.preventDefault();
-        if (!event.repeat) game.togglePaused();
-        break;
-      case ".":
-        game.stepOnce();
-        break;
-      case "r":
-        game.resetDemo();
-        break;
-      case "c":
-        game.clearWorld();
-        break;
-      case "v":
-      case "0":
-        game.resetView();
-        break;
+    if (game.handleShortcut(event.key, event.repeat) && event.key === " ") {
+      event.preventDefault();
     }
   },
   { signal },

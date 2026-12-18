@@ -282,6 +282,10 @@ body {
   color: var(--text-primary);
 }
 
+.action-btn[hidden] {
+  display: none;
+}
+
 .brush-control {
   display: inline-flex;
   align-items: center;
