@@ -4,6 +4,24 @@ import type { CoursePose } from "./voxelCourse.ts";
 import type { TerrainReadTarget } from "./voxelTypes.ts";
 import type { VoxelWorld } from "./voxelWorld.ts";
 
+export {
+  createTireDirtWheelState,
+  type DisplacedSoilVoxel,
+  isSoilMaterial,
+  launchTireDirt,
+  MAX_TIRE_DIRT_DUST_PER_CALL,
+  MAX_TIRE_DIRT_VOXELS_PER_CALL,
+  type TireDirtBuggyLike,
+  type TireDirtLaunchRequest,
+  type TireDirtLaunchResult,
+  type TireDirtSuppressionReason,
+  type TireDirtTarget,
+  type TireDirtWheelLike,
+  type TireDirtWheelState,
+  type UnlaunchedSoilVoxel,
+  type UnlaunchedVoxelReason,
+} from "./tireDirt.ts";
+
 export type TireSprayTarget = Pick<VoxelWorld, "spawnDust" | "nextFloat" | "nextInt">;
 
 /** As for CoursePose, y is the initial ground plane under the chassis center. */
