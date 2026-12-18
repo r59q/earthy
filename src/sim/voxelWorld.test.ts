@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MaterialId } from "./materials.ts";
+import { MATERIALS, MaterialId, type MaterialSpec } from "./materials.ts";
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -438,5 +438,206 @@ describe("VoxelWorld", () => {
 
     expect(run(2026)).toEqual(run(2026));
     expect(run(2026).cells).not.toEqual(run(9999).cells);
+  });
+
+  it("dispatches cellular powder, liquid, and solid simulation strictly by MaterialSpec.phase and density", () => {
+    const heavyPowder = 11 as MaterialId;
+    const lightPowder = 12 as MaterialId;
+    const lightLiquid = 13 as MaterialId;
+    const denseLiquid = 14 as MaterialId;
+    const customSolid = 15 as MaterialId;
+
+    const registry = MATERIALS as Record<number, MaterialSpec>;
+    registry[heavyPowder] = {
+      id: heavyPowder,
+      key: "gravel",
+      label: "Gravel",
+      shortcut: "",
+      phase: "powder",
+      density: 2.2,
+      hardness: 0.25,
+      clodCohesion: 0.1,
+      slumpChance: 0,
+      tireGrip: 0.6,
+      swatch: "#999999",
+      palette: [[153, 153, 153]],
+    };
+    registry[lightPowder] = {
+      id: lightPowder,
+      key: "sawdust",
+      label: "Sawdust",
+      shortcut: "",
+      phase: "powder",
+      density: 0.6,
+      hardness: 0.1,
+      clodCohesion: 0,
+      slumpChance: 0,
+      tireGrip: 0.4,
+      swatch: "#c8a97e",
+      palette: [[200, 169, 126]],
+    };
+    registry[lightLiquid] = {
+      id: lightLiquid,
+      key: "oil",
+      label: "Oil",
+      shortcut: "",
+      phase: "liquid",
+      density: 0.7,
+      hardness: 0.01,
+      clodCohesion: 0,
+      slumpChance: 0,
+      tireGrip: 0,
+      swatch: "#4a3b2c",
+      palette: [[74, 59, 44]],
+    };
+    registry[denseLiquid] = {
+      id: denseLiquid,
+      key: "brine",
+      label: "Brine",
+      shortcut: "",
+      phase: "liquid",
+      density: 1.5,
+      hardness: 0.03,
+      clodCohesion: 0,
+      slumpChance: 0,
+      tireGrip: 0,
+      swatch: "#2c7a8c",
+      palette: [[44, 122, 140]],
+    };
+    registry[customSolid] = {
+      id: customSolid,
+      key: "loam",
+      label: "Loam",
+      shortcut: "",
+      phase: "solid",
+      density: 1.7,
+      hardness: 0.35,
+      clodCohesion: 1,
+      slumpChance: 0.85,
+      tireGrip: 0.8,
+      swatch: "#5e4632",
+      palette: [[94, 70, 50]],
+    };
+
+    try {
+      // 1. New powder material falls under gravity and piles in 3D without referencing MaterialId.Sand.
+      const powderWorld = new VoxelWorld(11, 10, 11, 77);
+      for (let z = 0; z < powderWorld.depth; z += 1) {
+        for (let x = 0; x < powderWorld.width; x += 1) {
+          powderWorld.set(x, 0, z, MaterialId.Stone);
+        }
+      }
+      for (let i = 0; i < 20; i += 1) {
+        powderWorld.set(5, 8, 5, heavyPowder);
+        powderWorld.step();
+      }
+      for (let i = 0; i < 30; i += 1) {
+        powderWorld.step();
+      }
+      expect(countMaterial(powderWorld, heavyPowder)).toBe(20);
+      expect(powderWorld.get(5, 1, 5)).toBe(heavyPowder);
+      expect(powderWorld.get(5, 8, 5)).toBe(MaterialId.Empty);
+
+      // 2. Powder density displacement uses the actual material's density (not hardcoded Sand):
+      // heavyPowder (2.2) sinks through Water (1.0), whereas lightPowder (0.6) stays afloat on Water.
+      const chimney = new VoxelWorld(7, 7, 5, 123);
+      for (let y = 0; y < 6; y += 1) {
+        for (let z = 1; z <= 3; z += 1) {
+          for (let x = 1; x <= 5; x += 1) {
+            const isHeavyCol = x === 2 && z === 2;
+            const isLightCol = x === 4 && z === 2;
+            if (y === 0 || (!isHeavyCol && !isLightCol)) {
+              chimney.set(x, y, z, MaterialId.Stone);
+            }
+          }
+        }
+      }
+      chimney.set(2, 1, 2, MaterialId.Water);
+      chimney.set(2, 2, 2, heavyPowder);
+      chimney.set(4, 1, 2, MaterialId.Water);
+      chimney.set(4, 2, 2, lightPowder);
+      for (let i = 0; i < 6; i += 1) {
+        chimney.step();
+      }
+      expect(chimney.get(2, 1, 2)).toBe(heavyPowder);
+      expect(chimney.get(2, 2, 2)).toBe(MaterialId.Water);
+      expect(chimney.get(4, 1, 2)).toBe(MaterialId.Water);
+      expect(chimney.get(4, 2, 2)).toBe(lightPowder);
+
+      // 3. New liquid material falls, spreads laterally across X/Z, and sinks through lighter liquids.
+      const liquidWorld = new VoxelWorld(11, 8, 11, 99);
+      for (let z = 0; z < liquidWorld.depth; z += 1) {
+        for (let x = 0; x < liquidWorld.width; x += 1) {
+          liquidWorld.set(x, 0, z, MaterialId.Stone);
+        }
+      }
+      for (let y = 1; y <= 3; y += 1) {
+        liquidWorld.set(5, y, 5, lightLiquid);
+        liquidWorld.set(6, y, 5, lightLiquid);
+      }
+      for (let i = 0; i < 30; i += 1) {
+        liquidWorld.step();
+      }
+      expect(countMaterial(liquidWorld, lightLiquid)).toBe(6);
+      expect(liquidWorld.get(5, 3, 5)).toBe(MaterialId.Empty);
+      let spreadWidth = 0;
+      for (let z = 0; z < liquidWorld.depth; z += 1) {
+        for (let x = 0; x < liquidWorld.width; x += 1) {
+          if (liquidWorld.get(x, 1, z) === lightLiquid) {
+            spreadWidth += 1;
+          }
+        }
+      }
+      expect(spreadWidth).toBe(6);
+
+      // Denser liquid (1.5) sinks through lighter liquid (0.7) in a sealed chimney.
+      const liquidChimney = new VoxelWorld(5, 7, 5, 55);
+      for (let y = 0; y < 6; y += 1) {
+        for (let z = 1; z <= 3; z += 1) {
+          for (let x = 1; x <= 3; x += 1) {
+            if (y === 0 || x !== 2 || z !== 2) {
+              liquidChimney.set(x, y, z, MaterialId.Stone);
+            }
+          }
+        }
+      }
+      liquidChimney.set(2, 1, 2, lightLiquid);
+      liquidChimney.set(2, 2, 2, denseLiquid);
+      for (let i = 0; i < 6; i += 1) {
+        liquidChimney.step();
+      }
+      expect(liquidChimney.get(2, 1, 2)).toBe(denseLiquid);
+      expect(liquidChimney.get(2, 2, 2)).toBe(lightLiquid);
+
+      // 4. New solid material stays static during cellular steps and uses MaterialSpec for impact debris.
+      const solidWorld = new VoxelWorld(20, 16, 20, 42);
+      for (let y = 0; y <= 6; y += 1) {
+        const mat = y === 0 ? MaterialId.Stone : customSolid;
+        for (let z = 0; z < solidWorld.depth; z += 1) {
+          for (let x = 0; x < solidWorld.width; x += 1) {
+            solidWorld.set(x, y, z, mat);
+          }
+        }
+      }
+      expect(solidWorld.activeChunkCount).toBe(0);
+      const beforeImpact = solidWorld.cells.slice();
+      solidWorld.step();
+      expect(solidWorld.cells).toEqual(beforeImpact);
+
+      const initialCustomSolid = countMaterial(solidWorld, customSolid);
+      solidWorld.applyImpact({ cellX: 10, cellY: 6, cellZ: 10, scale: 4 });
+      expect(solidWorld.clodCount).toBeGreaterThan(0);
+      for (let i = 0; i < 300 && solidWorld.isSettling; i += 1) {
+        solidWorld.step(1 / 60);
+      }
+      expect(solidWorld.isSettling).toBe(false);
+      expect(countMaterial(solidWorld, customSolid)).toBe(initialCustomSolid);
+    } finally {
+      delete registry[heavyPowder];
+      delete registry[lightPowder];
+      delete registry[lightLiquid];
+      delete registry[denseLiquid];
+      delete registry[customSolid];
+    }
   });
 });

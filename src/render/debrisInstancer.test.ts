@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
-import { MaterialId } from "../sim/materials.ts";
+import { MATERIALS, MaterialId, type MaterialSpec } from "../sim/materials.ts";
 import {
   CLOD_MAX_VOXELS,
   MAX_VOXEL_CLODS,
@@ -18,7 +18,7 @@ import {
   packEjectaInstances,
   VoxelDebrisOverlay,
 } from "./debrisInstancer.ts";
-import { DEFAULT_MATERIAL_PALETTE } from "./materialPalette.ts";
+import { DEFAULT_MATERIAL_PALETTE, MaterialRenderPalette } from "./materialPalette.ts";
 import type { VoxelSceneContext } from "./voxelRenderer.ts";
 
 function createMockClodView(count: number, maxVoxelsPerClod = 8): ReadonlyVoxelClodView {
@@ -246,6 +246,58 @@ describe("debrisInstancer — clod, ejecta, and dust packing & GPU lifecycle", (
     expect(
       packEjectaInstances(createMockEjectaView(0), 1, DEFAULT_MATERIAL_PALETTE, swapMat, swapCol),
     ).toBe(0);
+  });
+
+  it("derives ejecta instance scale from MaterialSpec.phase for any newly defined material", () => {
+    const customLiquid = 11 as MaterialId;
+    const customPowder = 12 as MaterialId;
+    const customSolid = 13 as MaterialId;
+
+    const customMaterials: Record<number, MaterialSpec> = {
+      ...MATERIALS,
+      [customLiquid]: { ...MATERIALS[MaterialId.Water], id: customLiquid, key: "oil" },
+      [customPowder]: { ...MATERIALS[MaterialId.Sand], id: customPowder, key: "ash" },
+      [customSolid]: { ...MATERIALS[MaterialId.Earth], id: customSolid, key: "loam" },
+    };
+    const palette = new MaterialRenderPalette(customMaterials);
+
+    expect(palette.isLiquid(customLiquid)).toBe(true);
+    expect(palette.isOpaque(customLiquid)).toBe(false);
+    expect(palette.isOpaque(customPowder)).toBe(true);
+    expect(palette.isOpaque(customSolid)).toBe(true);
+
+    expect(palette.ejectaScale(customLiquid, 2)).toBeCloseTo(
+      palette.ejectaScale(MaterialId.Water, 2),
+      6,
+    );
+    expect(palette.ejectaScale(customPowder, 2)).toBeCloseTo(
+      palette.ejectaScale(MaterialId.Sand, 2),
+      6,
+    );
+    expect(palette.ejectaScale(customSolid, 2)).toBeCloseTo(
+      palette.ejectaScale(MaterialId.Earth, 2),
+      6,
+    );
+
+    const ejecta = createMockEjectaView(3);
+    (ejecta.material as Uint8Array)[0] = customLiquid;
+    (ejecta.material as Uint8Array)[1] = customPowder;
+    (ejecta.material as Uint8Array)[2] = customSolid;
+    (ejecta.shade as Uint8Array)[0] = 1;
+    (ejecta.shade as Uint8Array)[1] = 1;
+    (ejecta.shade as Uint8Array)[2] = 1;
+
+    const matrices = new Float32Array(16 * 3);
+    const colors = new Float32Array(3 * 3);
+    expect(packEjectaInstances(ejecta, 1, palette, matrices, colors)).toBe(3);
+
+    const scaleOf = (i: number) => {
+      const o = i * 16;
+      return Math.hypot(matrices[o] ?? 0, matrices[o + 1] ?? 0, matrices[o + 2] ?? 0);
+    };
+    expect(scaleOf(0)).toBeCloseTo(0.58 + 1 * 0.03, 5);
+    expect(scaleOf(1)).toBeCloseTo(0.64 + 1 * 0.03, 5);
+    expect(scaleOf(2)).toBeCloseTo(0.72 + 1 * 0.045, 5);
   });
 
   it("packs dust/splash bursts with lifecycle fade-out and skips expired puffs", () => {
