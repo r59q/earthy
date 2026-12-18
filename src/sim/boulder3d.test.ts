@@ -340,4 +340,102 @@ describe("Boulder3D", () => {
     expect(a.impact).not.toBeNull();
     expect(run()).toEqual(a);
   });
+
+  it("seats flush via bisection on both rigid impact and blocked crashing penetration", () => {
+    const world = floorWorld3D(24, 48, 24, 14, MaterialId.Stone);
+    // Rigid first contact: boulder drops onto y = 14 (voxel center y = 14.5).
+    const rigid = new Boulder3D({ x: 12.5, y: 30, z: 12.5, radius: 3 }, { restitution: 0 });
+    const rigidImpact = dropUntilImpact(rigid, world);
+    expect(rigidImpact).not.toBeNull();
+    // Flush gap above voxel center 14.5 is bounded by maxSubstep / 2^5 = 0.5 / 32 = 0.015625.
+    expect(rigid.y - rigid.radius).toBeGreaterThan(14.5);
+    expect(rigid.y - rigid.radius).toBeLessThanOrEqual(14.5 + 0.5 / 32 + 1e-9);
+
+    // Blocked crashing penetration: starts crashing through open air until hitting Stone at y = 14.
+    const crashingWorld = floorWorld3D(24, 48, 24, 20, MaterialId.Earth);
+    for (let y = 0; y <= 14; y += 1) {
+      for (let z = 0; z < 24; z += 1) {
+        for (let x = 0; x < 24; x += 1) {
+          crashingWorld.set(x, y, z, MaterialId.Stone);
+        }
+      }
+    }
+    const crasher = new Boulder3D(
+      { x: 12.5, y: 34, z: 12.5, radius: 3 },
+      { gravity: 110, maxSpeed: 180, restitution: 0 },
+    );
+    const onPenetrate: Boulder3DPenetrationHandler = (bx, by, bz, r, _vx, _vy, _vz, out) => {
+      const rSq = r * r;
+      const minX = Math.max(0, Math.floor(bx - r));
+      const maxX = Math.min(crashingWorld.width - 1, Math.floor(bx + r));
+      const minY = Math.max(0, Math.floor(by - r));
+      const maxY = Math.min(crashingWorld.height - 1, Math.floor(by + r));
+      const minZ = Math.max(0, Math.floor(bz - r));
+      const maxZ = Math.min(crashingWorld.depth - 1, Math.floor(bz + r));
+      for (let y = minY; y <= maxY; y += 1) {
+        for (let z = minZ; z <= maxZ; z += 1) {
+          for (let x = minX; x <= maxX; x += 1) {
+            const ox = x + 0.5 - bx;
+            const oy = y + 0.5 - by;
+            const oz = z + 0.5 - bz;
+            if (ox * ox + oy * oy + oz * oz > rSq) continue;
+            if (crashingWorld.get(x, y, z) === MaterialId.Stone) {
+              out.blocked = true;
+              out.normalX = 0;
+              out.normalY = 1;
+              out.normalZ = 0;
+              return;
+            }
+          }
+        }
+      }
+      for (let y = minY; y <= maxY; y += 1) {
+        for (let z = minZ; z <= maxZ; z += 1) {
+          for (let x = minX; x <= maxX; x += 1) {
+            const ox = x + 0.5 - bx;
+            const oy = y + 0.5 - by;
+            const oz = z + 0.5 - bz;
+            if (ox * ox + oy * oy + oz * oz > rSq) continue;
+            if (crashingWorld.get(x, y, z) !== MaterialId.Empty) {
+              crashingWorld.set(x, y, z, MaterialId.Empty);
+              out.excavatedHardness += 0.1;
+            }
+          }
+        }
+      }
+    };
+
+    for (let i = 0; i < 120; i += 1) {
+      crasher.step(crashingWorld, DT, onPenetrate);
+      if (crasher.state === "landed") break;
+    }
+    expect(crasher.state).toBe("landed");
+    expect(crasher.y - crasher.radius).toBeGreaterThan(14.5);
+    expect(crasher.y - crasher.radius).toBeLessThanOrEqual(14.5 + 0.5 / 32 + 1e-9);
+  });
+
+  it("handles large submerged contact scans exceeding initial scratch hit capacity", () => {
+    const world = new VoxelWorld(24, 24, 24, 11);
+    for (let y = 0; y < 24; y += 1) {
+      for (let z = 0; z < 24; z += 1) {
+        for (let x = 0; x < 24; x += 1) {
+          if (x !== 12 || y !== 12 || z !== 12) {
+            world.set(x, y, z, MaterialId.Earth);
+          }
+        }
+      }
+    }
+    // Radius 5 sphere encompasses ~520 occupied voxels (> 256 initial scratch capacity).
+    const buried = new Boulder3D({ x: 12.2, y: 12.3, z: 11.9, radius: 5 });
+    const impact = buried.step(world, DT);
+
+    expect(impact).not.toBeNull();
+    if (!impact) return;
+    expect(world.get(impact.cellX, impact.cellY, impact.cellZ)).toBe(MaterialId.Earth);
+    // Nearest occupied voxel to centroid (~12.19, 12.32, 11.90) is (12, 12, 11), since (12, 12, 12) is empty.
+    expect(impact.cellX).toBe(12);
+    expect(impact.cellY).toBe(12);
+    expect(impact.cellZ).toBe(11);
+    expect(Math.hypot(impact.normalX, impact.normalY, impact.normalZ)).toBeCloseTo(1, 6);
+  });
 });
