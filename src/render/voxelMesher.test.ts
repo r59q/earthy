@@ -9,6 +9,7 @@ import {
   type LayerMeshBuffer,
   meshVoxelChunk,
   VOXEL_AO_CURVE,
+  WATER_AO_CURVE,
 } from "./voxelMesher.ts";
 
 interface ExtractedQuad {
@@ -17,6 +18,7 @@ interface ExtractedQuad {
   nz: number;
   positions: [number, number, number][];
   colors: [number, number, number][];
+  uvs: [number, number][] | null;
   indices: [number, number, number, number, number, number];
 }
 
@@ -28,6 +30,7 @@ function extractQuads(layer: LayerMeshBuffer): ExtractedQuad[] {
     const iStart = q * 6;
     const positions: [number, number, number][] = [];
     const colors: [number, number, number][] = [];
+    const uvs: [number, number][] | null = layer.uvs ? [] : null;
     for (let c = 0; c < 4; c += 1) {
       const off = (vStart + c) * 3;
       positions.push([
@@ -36,6 +39,10 @@ function extractQuads(layer: LayerMeshBuffer): ExtractedQuad[] {
         layer.positions[off + 2] ?? 0,
       ]);
       colors.push([layer.colors[off] ?? 0, layer.colors[off + 1] ?? 0, layer.colors[off + 2] ?? 0]);
+      if (layer.uvs && uvs) {
+        const uvOff = (vStart + c) * 2;
+        uvs.push([layer.uvs[uvOff] ?? 0, layer.uvs[uvOff + 1] ?? 0]);
+      }
     }
     const nOff = vStart * 3;
     quads.push({
@@ -44,6 +51,7 @@ function extractQuads(layer: LayerMeshBuffer): ExtractedQuad[] {
       nz: layer.normals[nOff + 2] ?? 0,
       positions,
       colors,
+      uvs,
       indices: [
         (layer.indices[iStart] ?? 0) - vStart,
         (layer.indices[iStart + 1] ?? 0) - vStart,
@@ -293,6 +301,108 @@ describe("voxelMesher — per-vertex ambient occlusion, diagonal flip, and palet
     expect(scratch.opaque.positions).toBe(initialPosRef);
     expect(scratch.opaque.colors).toBe(initialColRef);
     expect(scratch.opaque.indices).toBe(initialIdxRef);
+  });
+
+  it("applies softer shoreline AO, diagonal flipping, depth tinting, CCW winding, and world UVs on water quads", () => {
+    const world = new VoxelWorld(8, 8, 8, 29, 8);
+    const scratch = new ChunkMeshScratch(8);
+
+    const initialPosRef = scratch.water.positions;
+    const initialUvRef = scratch.water.uvs;
+    const initialIdxRef = scratch.water.indices;
+
+    // Shallow water at (3, 2, 3) with a shoreline occluder at (2, 3, 2) touching v3 of the +Y face.
+    world.set(3, 2, 3, MaterialId.Water);
+    world.shades[world.indexOf(3, 2, 3)] = 0;
+    world.set(2, 3, 2, MaterialId.Stone);
+    meshVoxelChunk(world, 0, 0, 0, scratch, DEFAULT_MATERIAL_PALETTE);
+
+    const waterQuadsA = extractQuads(scratch.water);
+    expect(waterQuadsA).toHaveLength(6);
+    expect(scratch.opaque.uvs).toBeNull();
+
+    // Every water triangle must have outward CCW winding matching its declared face normal.
+    for (const quad of waterQuadsA) {
+      for (const [i0, i1, i2] of [
+        [quad.indices[0], quad.indices[1], quad.indices[2]],
+        [quad.indices[3], quad.indices[4], quad.indices[5]],
+      ] as const) {
+        const p0 = quad.positions[i0];
+        const p1 = quad.positions[i1];
+        const p2 = quad.positions[i2];
+        expect(p0 && p1 && p2).toBeTruthy();
+        if (p0 && p1 && p2) {
+          const [cx, cy, cz] = cross(
+            p1[0] - p0[0],
+            p1[1] - p0[1],
+            p1[2] - p0[2],
+            p2[0] - p0[0],
+            p2[1] - p0[1],
+            p2[2] - p0[2],
+          );
+          expect(cx * quad.nx + cy * quad.ny + cz * quad.nz).toBeGreaterThan(0);
+        }
+      }
+    }
+
+    const topFaceA = waterQuadsA.find((q) => q.ny === 1);
+    expect(topFaceA).toBeDefined();
+    if (topFaceA) {
+      expect(topFaceA.indices).toEqual([0, 1, 2, 0, 2, 3]);
+      // v3 (occluded corner) uses WATER_AO_CURVE[2], softer than opaque VOXEL_AO_CURVE[2].
+      const ratio = (topFaceA.colors[3]?.[2] ?? 0) / (topFaceA.colors[1]?.[2] ?? 1);
+      expect(ratio).toBeCloseTo(WATER_AO_CURVE[2] / WATER_AO_CURVE[3], 5);
+      expect(ratio).toBeGreaterThan(VOXEL_AO_CURVE[2] / VOXEL_AO_CURVE[3]);
+
+      // +Y face maps uAxis=x, vAxis=z scaled by WATER_UV_SCALE (0.125).
+      expect(topFaceA.uvs).toEqual([
+        [3 * 0.125, 4 * 0.125],
+        [4 * 0.125, 4 * 0.125],
+        [4 * 0.125, 3 * 0.125],
+        [3 * 0.125, 3 * 0.125],
+      ]);
+    }
+
+    // Move shoreline occluder to (2, 3, 4) touching v0 -> diagonal flips to [1, 2, 3, 1, 3, 0].
+    world.set(2, 3, 2, MaterialId.Empty);
+    world.set(2, 3, 4, MaterialId.Stone);
+    meshVoxelChunk(world, 0, 0, 0, scratch, DEFAULT_MATERIAL_PALETTE);
+
+    const topFaceB = extractQuads(scratch.water).find((q) => q.ny === 1);
+    expect(topFaceB).toBeDefined();
+    if (topFaceB) {
+      expect(topFaceB.indices).toEqual([1, 2, 3, 1, 3, 0]);
+      const ratio = (topFaceB.colors[0]?.[2] ?? 0) / (topFaceB.colors[2]?.[2] ?? 1);
+      expect(ratio).toBeCloseTo(WATER_AO_CURVE[2] / WATER_AO_CURVE[3], 5);
+    }
+
+    // Deepen the water column below (3, 2, 3) and verify optical depth tinting attenuates red faster than blue.
+    const shallowColor = topFaceB?.colors[2];
+    world.set(3, 1, 3, MaterialId.Water);
+    world.set(3, 0, 3, MaterialId.Water);
+    meshVoxelChunk(world, 0, 0, 0, scratch, DEFAULT_MATERIAL_PALETTE);
+
+    const deepTopFace = extractQuads(scratch.water).find(
+      (q) => q.ny === 1 && q.positions.every((p) => p[1] === 3),
+    );
+    expect(deepTopFace).toBeDefined();
+    if (shallowColor && deepTopFace) {
+      const deepColor = deepTopFace.colors[2];
+      expect(deepColor).toBeDefined();
+      if (deepColor) {
+        const redRatio = deepColor[0] / shallowColor[0];
+        const blueRatio = deepColor[2] / shallowColor[2];
+        expect(redRatio).toBeLessThan(blueRatio);
+        expect(deepColor[0]).toBeLessThanOrEqual(1);
+        expect(deepColor[1]).toBeLessThanOrEqual(1);
+        expect(deepColor[2]).toBeLessThanOrEqual(1);
+      }
+    }
+
+    // Water scratch buffers are reused across remeshes without reallocation.
+    expect(scratch.water.positions).toBe(initialPosRef);
+    expect(scratch.water.uvs).toBe(initialUvRef);
+    expect(scratch.water.indices).toBe(initialIdxRef);
   });
 });
 
