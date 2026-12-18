@@ -5,7 +5,7 @@ import {
   type Boulder3DSpawn,
   type Boulder3DTuning,
 } from "./boulder3d.ts";
-import { MATERIALS, MaterialId } from "./materials.ts";
+import { isMobileMaterial, MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import { hash3D, SeededRng } from "./prng.ts";
 import {
   type DrivingCourseLayout,
@@ -28,7 +28,6 @@ export const DEFAULT_CHUNK_SIZE = 8;
 
 const WATER_DISPERSION = 4;
 const MAX_IMPACT_RADIUS = 16;
-const UNYIELDING_HARDNESS = 0.95;
 
 export interface VoxelImpactRequest {
   readonly cellX: number;
@@ -106,11 +105,6 @@ const DIAGONAL_PERMS = buildOffsetPermutations([
   [1, -1],
   [-1, -1],
 ]);
-
-function isMobileMaterial(material: MaterialId): boolean {
-  const phase = MATERIALS[material].phase;
-  return phase === "powder" || phase === "liquid";
-}
 
 /**
  * DOM-free, deterministic 3D voxel simulation world backed by flat typed arrays.
@@ -910,10 +904,14 @@ export class VoxelWorld implements VoxelDebrisHost {
                   continue;
                 }
                 const material = (this.cells[idx] ?? MaterialId.Empty) as MaterialId;
-                if (material === MaterialId.Sand) {
-                  this.stepPowder(x, y, z, idx, stamp);
-                } else if (material === MaterialId.Water) {
-                  this.stepLiquid(x, y, z, idx, stamp);
+                if (material === MaterialId.Empty) {
+                  continue;
+                }
+                const phase = MATERIALS[material].phase;
+                if (phase === "powder") {
+                  this.stepPowder(x, y, z, idx, material, stamp);
+                } else if (phase === "liquid") {
+                  this.stepLiquid(x, y, z, idx, material, stamp);
                 }
               }
             }
@@ -1166,7 +1164,8 @@ export class VoxelWorld implements VoxelDebrisHost {
             columnUndercut = false;
             continue;
           }
-          if (mat === MaterialId.Stone || MATERIALS[mat].phase !== "solid") {
+          const spec = MATERIALS[mat];
+          if (spec.phase !== "solid" || spec.hardness >= UNYIELDING_HARDNESS) {
             columnUndercut = false;
             continue;
           }
@@ -1191,14 +1190,21 @@ export class VoxelWorld implements VoxelDebrisHost {
     this.wakeCurrentForVoxel(x, y, z);
   }
 
-  private stepPowder(x: number, y: number, z: number, idx: number, stamp: number): void {
+  private stepPowder(
+    x: number,
+    y: number,
+    z: number,
+    idx: number,
+    material: MaterialId,
+    stamp: number,
+  ): void {
     if (y === 0) {
       return;
     }
     const belowY = y - 1;
 
     // 1. Fall straight down into air or sink through lighter liquids.
-    if (this.tryDisplace(x, y, z, idx, x, belowY, z, MaterialId.Sand, stamp)) {
+    if (this.tryDisplace(x, y, z, idx, x, belowY, z, material, stamp)) {
       return;
     }
 
@@ -1207,7 +1213,7 @@ export class VoxelWorld implements VoxelDebrisHost {
     for (let k = 0; k < 8; k += 2) {
       const dx = CARDINAL_PERMS[cardinalBase + k] ?? 0;
       const dz = CARDINAL_PERMS[cardinalBase + k + 1] ?? 0;
-      if (this.tryDisplace(x, y, z, idx, x + dx, belowY, z + dz, MaterialId.Sand, stamp)) {
+      if (this.tryDisplace(x, y, z, idx, x + dx, belowY, z + dz, material, stamp)) {
         return;
       }
     }
@@ -1221,21 +1227,28 @@ export class VoxelWorld implements VoxelDebrisHost {
       const tz = z + dz;
       // Avoid squeezing through a sealed diagonal solid corner.
       if (
-        !this.isPassableForPowder(tx, y, z, MaterialId.Sand) &&
-        !this.isPassableForPowder(x, y, tz, MaterialId.Sand)
+        !this.isPassableByDensity(tx, y, z, material) &&
+        !this.isPassableByDensity(x, y, tz, material)
       ) {
         continue;
       }
-      if (this.tryDisplace(x, y, z, idx, tx, belowY, tz, MaterialId.Sand, stamp)) {
+      if (this.tryDisplace(x, y, z, idx, tx, belowY, tz, material, stamp)) {
         return;
       }
     }
   }
 
-  private stepLiquid(x: number, y: number, z: number, idx: number, stamp: number): void {
+  private stepLiquid(
+    x: number,
+    y: number,
+    z: number,
+    idx: number,
+    material: MaterialId,
+    stamp: number,
+  ): void {
     if (y > 0) {
       const belowY = y - 1;
-      if (this.tryMoveIntoEmpty(x, y, z, idx, x, belowY, z, stamp)) {
+      if (this.tryDisplace(x, y, z, idx, x, belowY, z, material, stamp)) {
         return;
       }
 
@@ -1243,7 +1256,7 @@ export class VoxelWorld implements VoxelDebrisHost {
       for (let k = 0; k < 8; k += 2) {
         const dx = CARDINAL_PERMS[cardinalDownBase + k] ?? 0;
         const dz = CARDINAL_PERMS[cardinalDownBase + k + 1] ?? 0;
-        if (this.tryMoveIntoEmpty(x, y, z, idx, x + dx, belowY, z + dz, stamp)) {
+        if (this.tryDisplace(x, y, z, idx, x + dx, belowY, z + dz, material, stamp)) {
           return;
         }
       }
@@ -1254,10 +1267,13 @@ export class VoxelWorld implements VoxelDebrisHost {
         const dz = DIAGONAL_PERMS[diagDownBase + k + 1] ?? 0;
         const tx = x + dx;
         const tz = z + dz;
-        if (!this.isEmptyInBounds(tx, y, z) && !this.isEmptyInBounds(x, y, tz)) {
+        if (
+          !this.isPassableByDensity(tx, y, z, material) &&
+          !this.isPassableByDensity(x, y, tz, material)
+        ) {
           continue;
         }
-        if (this.tryMoveIntoEmpty(x, y, z, idx, tx, belowY, tz, stamp)) {
+        if (this.tryDisplace(x, y, z, idx, tx, belowY, tz, material, stamp)) {
           return;
         }
       }
@@ -1315,11 +1331,7 @@ export class VoxelWorld implements VoxelDebrisHost {
     return true;
   }
 
-  private isEmptyInBounds(x: number, y: number, z: number): boolean {
-    return this.inBounds(x, y, z) && this.cells[this.indexOf(x, y, z)] === MaterialId.Empty;
-  }
-
-  private isPassableForPowder(
+  private isPassableByDensity(
     x: number,
     y: number,
     z: number,
@@ -1334,27 +1346,6 @@ export class VoxelWorld implements VoxelDebrisHost {
     }
     const spec = MATERIALS[mat];
     return spec.phase === "liquid" && MATERIALS[sourceMaterial].density > spec.density;
-  }
-
-  private tryMoveIntoEmpty(
-    sx: number,
-    sy: number,
-    sz: number,
-    sourceIdx: number,
-    tx: number,
-    ty: number,
-    tz: number,
-    stamp: number,
-  ): boolean {
-    if (!this.inBounds(tx, ty, tz)) {
-      return false;
-    }
-    const targetIdx = this.indexOf(tx, ty, tz);
-    if (this.cells[targetIdx] !== MaterialId.Empty) {
-      return false;
-    }
-    this.swapVoxels(sx, sy, sz, sourceIdx, tx, ty, tz, targetIdx, stamp);
-    return true;
   }
 
   private tryDisplace(
