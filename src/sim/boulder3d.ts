@@ -1,4 +1,12 @@
 import { MaterialId } from "./materials.ts";
+import {
+  createIdentityQuat,
+  integrateQuaternion,
+  interpolatePose,
+  type MutablePose,
+  type MutableQuat,
+  normalizeQuaternion,
+} from "./quat.ts";
 
 /** Minimal read-only 3D voxel grid surface required for open-air sphere collision checks. */
 export interface VoxelGridReadonly {
@@ -82,14 +90,7 @@ export interface Boulder3DImpact {
 export type Boulder3DState = "falling" | "crashing" | "landed" | "exited";
 
 /** Reusable mutable transform written by {@link Boulder3D.interpolate} with zero allocations. */
-export interface Boulder3DTransform {
-  x: number;
-  y: number;
-  z: number;
-  qx: number;
-  qy: number;
-  qz: number;
-  qw: number;
+export interface Boulder3DTransform extends MutablePose {
   radius: number;
 }
 
@@ -229,7 +230,8 @@ export class Boulder3D {
     normalZ: 0,
   };
 
-  // Scratch scalars populated by computeContact() to keep hot contact paths allocation-free.
+  // Scratch holders populated in hot loops to keep simulation paths allocation-free.
+  private readonly quatScratch: MutableQuat = createIdentityQuat();
   private contactX = 0;
   private contactY = 0;
   private contactZ = 0;
@@ -374,48 +376,11 @@ export class Boulder3D {
 
   /**
    * Write the interpolated transform for `alpha` in `[0, 1]` into `out` without allocating.
-   * Uses linear interpolation for position and shortest-arc normalized linear interpolation
-   * for the orientation quaternion.
+   * Uses linear interpolation for position and shortest-arc spherical linear interpolation
+   * (with linear fast-path) for the orientation quaternion.
    */
   interpolate(alpha: number, out: Boulder3DTransform): Boulder3DTransform {
-    const t = Math.max(0, Math.min(1, alpha));
-    out.x = this.prevPosX + (this.posX - this.prevPosX) * t;
-    out.y = this.prevPosY + (this.posY - this.prevPosY) * t;
-    out.z = this.prevPosZ + (this.posZ - this.prevPosZ) * t;
-
-    let bx = this.quatX;
-    let by = this.quatY;
-    let bz = this.quatZ;
-    let bw = this.quatW;
-    const dot =
-      this.prevQuatX * bx + this.prevQuatY * by + this.prevQuatZ * bz + this.prevQuatW * bw;
-    if (dot < 0) {
-      bx = -bx;
-      by = -by;
-      bz = -bz;
-      bw = -bw;
-    }
-    let rx = this.prevQuatX + (bx - this.prevQuatX) * t;
-    let ry = this.prevQuatY + (by - this.prevQuatY) * t;
-    let rz = this.prevQuatZ + (bz - this.prevQuatZ) * t;
-    let rw = this.prevQuatW + (bw - this.prevQuatW) * t;
-    const len = Math.hypot(rx, ry, rz, rw);
-    if (len > 1e-8) {
-      const inv = 1 / len;
-      rx *= inv;
-      ry *= inv;
-      rz *= inv;
-      rw *= inv;
-    } else {
-      rx = 0;
-      ry = 0;
-      rz = 0;
-      rw = 1;
-    }
-    out.qx = rx;
-    out.qy = ry;
-    out.qz = rz;
-    out.qw = rw;
+    interpolatePose(this, alpha, out);
     out.radius = this.size;
     return out;
   }
@@ -447,23 +412,17 @@ export class Boulder3D {
     this.angVelY = spawn.wy ?? 0;
     this.angVelZ = spawn.wz ?? 0;
 
-    const qx = spawn.qx ?? 0;
-    const qy = spawn.qy ?? 0;
-    const qz = spawn.qz ?? 0;
-    const qw = spawn.qw ?? 1;
-    const qLen = Math.hypot(qx, qy, qz, qw);
-    if (qLen > 1e-8) {
-      const inv = 1 / qLen;
-      this.quatX = qx * inv;
-      this.quatY = qy * inv;
-      this.quatZ = qz * inv;
-      this.quatW = qw * inv;
-    } else {
-      this.quatX = 0;
-      this.quatY = 0;
-      this.quatZ = 0;
-      this.quatW = 1;
-    }
+    const q = normalizeQuaternion(
+      spawn.qx ?? 0,
+      spawn.qy ?? 0,
+      spawn.qz ?? 0,
+      spawn.qw ?? 1,
+      this.quatScratch,
+    );
+    this.quatX = q.qx;
+    this.quatY = q.qy;
+    this.quatZ = q.qz;
+    this.quatW = q.qw;
     this.prevQuatX = this.quatX;
     this.prevQuatY = this.quatY;
     this.prevQuatZ = this.quatZ;
@@ -1110,40 +1069,21 @@ export class Boulder3D {
     this.angVelY *= damp;
     this.angVelZ *= damp;
 
-    const wMag = Math.hypot(this.angVelX, this.angVelY, this.angVelZ);
-    const angle = wMag * dtSeconds;
-    if (angle <= 1e-7) {
-      return;
-    }
-
-    const half = angle * 0.5;
-    const s = Math.sin(half) / wMag;
-    const dqx = this.angVelX * s;
-    const dqy = this.angVelY * s;
-    const dqz = this.angVelZ * s;
-    const dqw = Math.cos(half);
-
-    // Left-multiply world-space delta quaternion: q' = dq * q.
-    const qx = this.quatX;
-    const qy = this.quatY;
-    const qz = this.quatZ;
-    const qw = this.quatW;
-
-    let nx = dqw * qx + dqx * qw + dqy * qz - dqz * qy;
-    let ny = dqw * qy - dqx * qz + dqy * qw + dqz * qx;
-    let nz = dqw * qz + dqx * qy - dqy * qx + dqz * qw;
-    let nw = dqw * qw - dqx * qx - dqy * qy - dqz * qz;
-
-    const invLen = 1 / Math.hypot(nx, ny, nz, nw);
-    nx *= invLen;
-    ny *= invLen;
-    nz *= invLen;
-    nw *= invLen;
-
-    this.quatX = nx;
-    this.quatY = ny;
-    this.quatZ = nz;
-    this.quatW = nw;
+    const q = integrateQuaternion(
+      this.quatX,
+      this.quatY,
+      this.quatZ,
+      this.quatW,
+      this.angVelX,
+      this.angVelY,
+      this.angVelZ,
+      dtSeconds,
+      this.quatScratch,
+    );
+    this.quatX = q.qx;
+    this.quatY = q.qy;
+    this.quatZ = q.qz;
+    this.quatW = q.qw;
   }
 
   private maxSubstepLength(): number {

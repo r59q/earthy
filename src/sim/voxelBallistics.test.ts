@@ -12,7 +12,6 @@ import {
   computeRadialDirection,
   type ExcavationBatchContext,
   reflectBallisticBounce,
-  rotateVectorByQuaternion,
   SPRAY_BOUNCE_PROFILE,
   SPRAY_LAUNCH_PROFILE,
   sweepBallisticParticle,
@@ -71,46 +70,7 @@ function makeLaunchScratch(): BallisticLaunchResult {
   };
 }
 
-describe("voxelBallistics — shared zero-allocation quaternion and ballistic helpers", () => {
-  it("rotates 3D vectors accurately by unit quaternions and reuses scratch output", () => {
-    const out = { x: 0, y: 0, z: 0 };
-
-    // Identity quaternion preserves the input vector and returns the exact scratch object.
-    const ref = rotateVectorByQuaternion(0, 0, 0, 1, 1.5, -2.25, 3.75, out);
-    expect(ref).toBe(out);
-    expect(out.x).toBeCloseTo(1.5, 6);
-    expect(out.y).toBeCloseTo(-2.25, 6);
-    expect(out.z).toBeCloseTo(3.75, 6);
-
-    // +90° around Y maps +X -> -Z.
-    const s = Math.SQRT1_2;
-    rotateVectorByQuaternion(0, s, 0, s, 2, 0.5, 0, out);
-    expect(out.x).toBeCloseTo(0, 6);
-    expect(out.y).toBeCloseTo(0.5, 6);
-    expect(out.z).toBeCloseTo(-2, 6);
-
-    // +90° around X maps +Y -> +Z.
-    rotateVectorByQuaternion(s, 0, 0, s, 0, 3, 0, out);
-    expect(out.x).toBeCloseTo(0, 6);
-    expect(out.y).toBeCloseTo(0, 6);
-    expect(out.z).toBeCloseTo(3, 6);
-
-    // Arbitrary normalized quaternion preserves length and inverts cleanly via conjugate.
-    const invLen = 1 / Math.hypot(0.3, -0.5, 0.2, 0.8);
-    const qx = 0.3 * invLen;
-    const qy = -0.5 * invLen;
-    const qz = 0.2 * invLen;
-    const qw = 0.8 * invLen;
-    rotateVectorByQuaternion(qx, qy, qz, qw, 1.2, -0.7, 2.4, out);
-    expect(Math.hypot(out.x, out.y, out.z)).toBeCloseTo(Math.hypot(1.2, -0.7, 2.4), 6);
-
-    const restored = { x: 0, y: 0, z: 0 };
-    rotateVectorByQuaternion(-qx, -qy, -qz, qw, out.x, out.y, out.z, restored);
-    expect(restored.x).toBeCloseTo(1.2, 6);
-    expect(restored.y).toBeCloseTo(-0.7, 6);
-    expect(restored.z).toBeCloseTo(2.4, 6);
-  });
-
+describe("voxelBallistics — shared zero-allocation ballistic helpers", () => {
   it("computes radial launch directions with inward edge bias and full 360° center spread", () => {
     const rng = new SeededRng(42);
     const out = { x: 0, z: 0, horizDist: 0 };
