@@ -164,10 +164,12 @@ describe("boulderMesh — alpha interpolation, visibility gating, sculpted geome
 
     boulder.step(world, 1 / 60);
 
+    const interpolateSpy = vi.spyOn(boulder, "interpolate");
     const p0 = sampleBoulderRenderPose(boulder, 0, createBoulderRenderPose());
     const pHalf = sampleBoulderRenderPose(boulder, 0.5, createBoulderRenderPose());
     const p1 = sampleBoulderRenderPose(boulder, 1, createBoulderRenderPose());
 
+    expect(interpolateSpy).toHaveBeenCalledTimes(3);
     expect(p0.visible).toBe(true);
     expect(p0.x).toBeCloseTo(16, 5);
     expect(p1.x).toBeCloseTo(boulder.x, 5);
@@ -176,6 +178,12 @@ describe("boulderMesh — alpha interpolation, visibility gating, sculpted geome
     expect(pHalf.y).toBeCloseTo((p0.y + p1.y) * 0.5, 5);
     expect(pHalf.z).toBeCloseTo((p0.z + p1.z) * 0.5, 5);
     expect(Math.hypot(pHalf.qx, pHalf.qy, pHalf.qz, pHalf.qw)).toBeCloseTo(1, 5);
+
+    const direct = boulder.interpolate(0.5, createBoulderRenderPose());
+    expect(pHalf.qx).toBeCloseTo(direct.qx, 8);
+    expect(pHalf.qy).toBeCloseTo(direct.qy, 8);
+    expect(pHalf.qz).toBeCloseTo(direct.qz, 8);
+    expect(pHalf.qw).toBeCloseTo(direct.qw, 8);
   });
 
   it("builds a deterministic, watertight, faceted rocky boulder geometry with unit nominal radius", () => {

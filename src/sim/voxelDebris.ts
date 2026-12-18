@@ -1,6 +1,13 @@
 import type { Boulder3D } from "./boulder3d.ts";
 import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import {
+  createIdentityQuat,
+  integrateQuaternion,
+  type MutableQuat,
+  type MutableVec3,
+  rotateVectorByQuaternion,
+} from "./quat.ts";
+import {
   type BallisticLaunchResult,
   type BallisticSweepResult,
   CLOD_BOUNCE_PROFILE,
@@ -8,10 +15,8 @@ import {
   commitBallisticStep,
   computeBallisticLaunch,
   type ExcavationBatchContext,
-  type MutableVec3,
   type RadialDirectionResult,
   reflectBallisticBounce,
-  rotateVectorByQuaternion,
   SPRAY_BOUNCE_PROFILE,
   SPRAY_LAUNCH_PROFILE,
   sweepBallisticParticle,
@@ -232,6 +237,7 @@ export class VoxelDebrisSystem {
     hitCellZ: 0,
   };
   private readonly rotatedOffsetScratch: MutableVec3 = { x: 0, y: 0, z: 0 };
+  private readonly clodQuatScratch: MutableQuat = createIdentityQuat();
 
   // Bounded queue + per-voxel flags for 3D rim settling and overhang slumping.
   private readonly debrisQueue = new Uint32Array(MAX_DEBRIS_QUEUE);
@@ -956,39 +962,21 @@ export class VoxelDebrisSystem {
     data.wy[c] = wy;
     data.wz[c] = wz;
 
-    const wMag = Math.hypot(wx, wy, wz);
-    const angle = wMag * dt;
-    if (angle <= 1e-6) {
-      return;
-    }
-
-    const half = angle * 0.5;
-    const s = Math.sin(half) / wMag;
-    const dqx = wx * s;
-    const dqy = wy * s;
-    const dqz = wz * s;
-    const dqw = Math.cos(half);
-
-    const qx = data.qx[c] ?? 0;
-    const qy = data.qy[c] ?? 0;
-    const qz = data.qz[c] ?? 0;
-    const qw = data.qw[c] ?? 1;
-
-    let nx = dqw * qx + dqx * qw + dqy * qz - dqz * qy;
-    let ny = dqw * qy - dqx * qz + dqy * qw + dqz * qx;
-    let nz = dqw * qz + dqx * qy - dqy * qx + dqz * qw;
-    let nw = dqw * qw - dqx * qx - dqy * qy - dqz * qz;
-
-    const inv = 1 / Math.hypot(nx, ny, nz, nw);
-    nx *= inv;
-    ny *= inv;
-    nz *= inv;
-    nw *= inv;
-
-    data.qx[c] = nx;
-    data.qy[c] = ny;
-    data.qz[c] = nz;
-    data.qw[c] = nw;
+    const q = integrateQuaternion(
+      data.qx[c] ?? 0,
+      data.qy[c] ?? 0,
+      data.qz[c] ?? 0,
+      data.qw[c] ?? 1,
+      wx,
+      wy,
+      wz,
+      dt,
+      this.clodQuatScratch,
+    );
+    data.qx[c] = q.qx;
+    data.qy[c] = q.qy;
+    data.qz[c] = q.qz;
+    data.qw[c] = q.qw;
   }
 
   private shatterClod(

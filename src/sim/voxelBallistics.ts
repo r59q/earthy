@@ -16,13 +16,6 @@ export interface BallisticSweepGrid {
   indexOf(x: number, y: number, z: number): number;
 }
 
-/** Mutable 3D vector scratch target for zero-allocation math helpers. */
-export interface MutableVec3 {
-  x: number;
-  y: number;
-  z: number;
-}
-
 /** Mutable scratch target for {@link computeRadialDirection}. */
 export interface RadialDirectionResult {
   x: number;
@@ -188,29 +181,6 @@ export interface BallisticSweepResult {
   hitCellX: number;
   hitCellY: number;
   hitCellZ: number;
-}
-
-/**
- * Rotate vector `(lx, ly, lz)` by unit quaternion `(qx, qy, qz, qw)` into `out`
- * with zero heap allocations.
- */
-export function rotateVectorByQuaternion(
-  qx: number,
-  qy: number,
-  qz: number,
-  qw: number,
-  lx: number,
-  ly: number,
-  lz: number,
-  out: MutableVec3,
-): MutableVec3 {
-  const tx = 2 * (qy * lz - qz * ly);
-  const ty = 2 * (qz * lx - qx * lz);
-  const tz = 2 * (qx * ly - qy * lx);
-  out.x = lx + qw * tx + (qy * tz - qz * ty);
-  out.y = ly + qw * ty + (qz * tx - qx * tz);
-  out.z = lz + qw * tz + (qx * ty - qy * tx);
-  return out;
 }
 
 /**
