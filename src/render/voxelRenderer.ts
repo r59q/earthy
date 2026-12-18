@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import type { MaterialId } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 import { clampAlpha } from "../sim/quat.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
   DEFAULT_VOXEL_WORLD_HEIGHT,
@@ -121,7 +123,7 @@ export interface VoxelWorldRenderer {
   dispose(): void;
 
   /** Position the camera in the default 3/4 hero diorama viewpoint framing `world`. */
-  frameWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void;
+  frameWorld(world: WorldDimensions): void;
   setCameraPose(pose: CameraPose): void;
   setCameraOrbit(azimuth: number, elevation: number, distance: number, target?: Vec3Like): void;
   getCameraPose(): Readonly<{ position: Vec3Like; target: Vec3Like; fov: number }>;
@@ -152,8 +154,15 @@ export const HERO_CAMERA_FRAMING = {
   distanceSpanRatio: 2.24,
 } as const;
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
+/** Return the current browser `window.devicePixelRatio`, or `1` when unavailable or non-positive. */
+export function getDevicePixelRatio(): number {
+  if (typeof window !== "undefined" && typeof window.devicePixelRatio === "number") {
+    const dpr = window.devicePixelRatio;
+    if (Number.isFinite(dpr) && dpr > 0) {
+      return dpr;
+    }
+  }
+  return 1;
 }
 
 /**
@@ -210,13 +219,9 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       this.onFallback = options.onFallback;
     }
 
-    const defaultDpr =
-      typeof window !== "undefined" && typeof window.devicePixelRatio === "number"
-        ? window.devicePixelRatio
-        : 1;
     this.viewportWidth = Math.max(1, Math.round(options.width ?? (canvas.clientWidth || 960)));
     this.viewportHeight = Math.max(1, Math.round(options.height ?? (canvas.clientHeight || 600)));
-    this.viewportDpr = clamp(options.dpr ?? defaultDpr, 1, this.maxDpr);
+    this.viewportDpr = clamp(options.dpr ?? getDevicePixelRatio(), 1, this.maxDpr);
 
     const fov = options.fov ?? DEFAULT_FOV;
     this.camera = new THREE.PerspectiveCamera(
@@ -263,7 +268,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     return stats;
   }
 
-  frameWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void {
+  frameWorld(world: WorldDimensions): void {
     const cx = world.width * 0.5;
     const cy = world.height * HERO_CAMERA_FRAMING.targetYRatio;
     const cz = world.depth * 0.5;
@@ -539,7 +544,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     });
   }
 
-  private fitSceneToWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void {
+  private fitSceneToWorld(world: WorldDimensions): void {
     const span = Math.max(world.width, world.depth, world.height);
     this.camera.near = clamp(span * 0.01, 0.25, 1.0);
     this.camera.far = Math.max(300, span * 14);

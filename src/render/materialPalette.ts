@@ -5,6 +5,7 @@ import {
   type MaterialSpec,
   type RgbColor,
 } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 
 const MAX_MATERIALS = 16;
 const MAX_SHADES = 4;
@@ -29,7 +30,7 @@ function ejectaScaleForPhase(phase: MaterialPhase, shade: number): number {
 
 /** Convert an 8-bit sRGB channel (0..255) to linear RGB (0..1) for physically based shading. */
 export function srgbChannelToLinear(channel255: number): number {
-  const s = Math.max(0, Math.min(1, channel255 / 255));
+  const s = clamp(channel255 / 255, 0, 1);
   if (s <= 0.04045) {
     return s / 12.92;
   }

@@ -2,6 +2,7 @@ import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
 import type { VoxelWorldRenderer } from "../render/voxelRenderer.ts";
 import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
 import type { MaterialId } from "../sim/materials.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
 import {
   createVehicleCameraPreset,
@@ -27,10 +28,7 @@ export interface DriveTelemetry {
   readonly contacts: MaterialId[];
 }
 
-export interface ResolvedWorldSizeConfig {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
+export interface ResolvedWorldSizeConfig extends WorldDimensions {
   readonly chunkSize: number;
 }
 

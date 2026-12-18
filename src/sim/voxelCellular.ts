@@ -1,20 +1,13 @@
 import { CARDINAL_PERMS, DIAGONAL_PERMS, PERM_INDICES } from "./directions.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 import type { VoxelChunkTracker } from "./voxelChunks.ts";
+import type { VoxelGridReadonly } from "./voxelTypes.ts";
 
 export const WATER_DISPERSION = 4;
 
 /** Minimal grid contract required by the 3D cellular automata stepper (DOM-free). */
-export interface VoxelCellularHost {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly strideZ: number;
-  readonly strideY: number;
-  readonly cells: Uint8Array;
+export interface VoxelCellularHost extends VoxelGridReadonly {
   readonly updatedAt: Uint32Array;
-  inBounds(x: number, y: number, z: number): boolean;
-  indexOf(x: number, y: number, z: number): number;
   nextInt(maxExclusive: number): number;
   swapVoxels(
     ax: number,

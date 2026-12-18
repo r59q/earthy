@@ -1,5 +1,9 @@
 import { MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import { fbm2D } from "./prng.ts";
+import type { TerrainWriteTarget } from "./voxelTypes.ts";
+
+export type { TerrainWriteTarget };
 
 export interface TerrainSeedOptions {
   /** Target average terrain height as a fraction of world height (default `0.52`). */
@@ -48,16 +52,6 @@ export interface StratifiedLayerConfig {
   readonly clay: NoiseStrataLayerSpec;
 }
 
-export interface TerrainWriteTarget {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly initialSeed: number;
-  clear(): void;
-  resetRng(seed?: number): void;
-  set(x: number, y: number, z: number, material: MaterialId): void;
-}
-
 const SURFACE_STRATA_OFFSET_X = 11.3;
 const SURFACE_STRATA_OFFSET_Z = -7.1;
 const SURFACE_STRATA_SEED_SALT = 0x85ebca6b;
@@ -75,10 +69,6 @@ export const DEFAULT_TERRAIN_LAYER_CONFIG: StratifiedLayerConfig = {
   earth: { ratio: 0.26, noiseRatio: 0.075, minNoiseAmplitude: 1 },
   clay: { ratio: 0.28, noiseRatio: 0.075, minNoiseAmplitude: 1 },
 };
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 function computeNoiseLayerThickness(
   surfaceHeight: number,
@@ -235,7 +225,7 @@ export function sampleTerrainColumn(
   const strataFreq = computeStrataFrequency(width, depth);
 
   if (height < 4) {
-    const surfaceHeight = Math.max(1, Math.min(height, Math.round(height * baseHeightRatio) || 1));
+    const surfaceHeight = clamp(Math.round(height * baseHeightRatio) || 1, 1, height);
     return {
       surfaceHeight,
       stoneTop: Math.min(surfaceHeight, 1),

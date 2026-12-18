@@ -3,12 +3,8 @@ import {
   type Vec3Like,
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-
-export interface WorldDimensions {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-}
+import { clamp } from "../sim/math.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 
 export interface VehicleCameraWheel {
   readonly radius: number;
@@ -82,11 +78,6 @@ export const DRIVE_CAMERA_FRAMING = {
   minDistance: 5,
   maxDistance: 32,
 } as const;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
 function nearestEquivalentAngle(current: number, target: number): number {
   let diff = (target - current) % TWO_PI;
   if (diff > Math.PI) {
