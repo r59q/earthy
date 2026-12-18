@@ -360,6 +360,13 @@ describe("debrisInstancer — clod, ejecta, and dust packing & GPU lifecycle", (
     expect(overlay.ejectaMesh.instanceMatrix.count).toBe(MAX_VOXEL_EJECTA);
     expect(overlay.dustMesh.instanceMatrix.count).toBe(MAX_VOXEL_DUST);
 
+    expect(overlay.clodMesh.instanceMatrix.usage).toBe(THREE.DynamicDrawUsage);
+    expect(overlay.clodMesh.instanceColor?.usage).toBe(THREE.DynamicDrawUsage);
+    expect(overlay.ejectaMesh.instanceMatrix.usage).toBe(THREE.DynamicDrawUsage);
+    expect(overlay.ejectaMesh.instanceColor?.usage).toBe(THREE.DynamicDrawUsage);
+    expect(overlay.dustMesh.instanceMatrix.usage).toBe(THREE.DynamicDrawUsage);
+    expect(overlay.dustMesh.instanceColor?.usage).toBe(THREE.DynamicDrawUsage);
+
     expect(overlay.clodMesh.castShadow).toBe(true);
     expect(overlay.clodMesh.receiveShadow).toBe(true);
     expect(overlay.ejectaMesh.castShadow).toBe(true);
@@ -407,6 +414,24 @@ describe("debrisInstancer — clod, ejecta, and dust packing & GPU lifecycle", (
         expect(overlay.clodMesh.instanceMatrix.version).toBeGreaterThan(clodMatVersion0);
         expect(overlay.ejectaMesh.instanceMatrix.version).toBeGreaterThan(ejectaMatVersion0);
         expect(overlay.dustMesh.instanceMatrix.version).toBeGreaterThan(dustMatVersion0);
+        expect(overlay.clodMesh.instanceMatrix.updateRanges).toEqual([
+          { start: 0, count: overlay.activeClodInstances * 16 },
+        ]);
+        expect(overlay.clodMesh.instanceColor?.updateRanges).toEqual([
+          { start: 0, count: overlay.activeClodInstances * 3 },
+        ]);
+        expect(overlay.ejectaMesh.instanceMatrix.updateRanges).toEqual([
+          { start: 0, count: overlay.activeEjectaInstances * 16 },
+        ]);
+        expect(overlay.ejectaMesh.instanceColor?.updateRanges).toEqual([
+          { start: 0, count: overlay.activeEjectaInstances * 3 },
+        ]);
+        expect(overlay.dustMesh.instanceMatrix.updateRanges).toEqual([
+          { start: 0, count: overlay.activeDustInstances * 16 },
+        ]);
+        expect(overlay.dustMesh.instanceColor?.updateRanges).toEqual([
+          { start: 0, count: overlay.activeDustInstances * 3 },
+        ]);
         sawAllThree = true;
         break;
       }
