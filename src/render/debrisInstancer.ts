@@ -12,7 +12,11 @@ import {
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { clampRenderAlpha } from "./boulderMesh.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
-import type { VoxelSceneContext, VoxelSceneOverlay } from "./voxelRenderer.ts";
+import type {
+  MutableVoxelRendererStats,
+  VoxelSceneContext,
+  VoxelSceneOverlay,
+} from "./voxelRenderer.ts";
 
 /** Pre-allocated instance capacity for all constituent sub-voxels across active multi-voxel clods. */
 export const MAX_CLOD_VOXEL_INSTANCES = MAX_VOXEL_CLODS * CLOD_MAX_VOXELS;
@@ -574,6 +578,12 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
           )
         : 0;
     syncDebrisLayer(this.dustLayer, dustInstances);
+  }
+
+  collectStats(stats: MutableVoxelRendererStats): void {
+    stats.activeClodInstances = this.clodLayer.activeCount;
+    stats.activeEjectaInstances = this.ejectaLayer.activeCount;
+    stats.activeDustInstances = this.dustLayer.activeCount;
   }
 
   dispose(): void {
