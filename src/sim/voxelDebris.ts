@@ -67,6 +67,68 @@ const CLOD_SHATTER_SPEED = 46;
 const FLAG_DEBRIS = 1;
 const FLAG_QUEUED = 2;
 
+/** Configuration for a directional ballistic debris launch batch (e.g., accelerating tire roost). */
+export interface DirectionalDebrisBatchConfig {
+  readonly contactX: number;
+  readonly contactY: number;
+  readonly contactZ: number;
+  /** Unit horizontal launch direction X (e.g., opposite driven wheel direction). */
+  readonly dirX: number;
+  /** Unit horizontal launch direction Z (e.g., opposite driven wheel direction). */
+  readonly dirZ: number;
+  readonly backSpeedMin: number;
+  readonly backSpeedMax: number;
+  readonly liftSpeedMin: number;
+  readonly liftSpeedMax: number;
+  /** Half-width of symmetric lateral velocity spread perpendicular to `(dirX, dirZ)`. */
+  readonly lateralSpread: number;
+  readonly rearOffsetMin: number;
+  readonly rearOffsetMax: number;
+  readonly liftOffsetMin: number;
+  readonly liftOffsetMax: number;
+  readonly escapeRadius: number;
+  readonly dustSizeMin: number;
+  readonly dustSizeMax: number;
+  readonly dustAgeMin: number;
+  readonly dustAgeMax: number;
+  readonly maxDustCount: number;
+  readonly clodBounceChance: number;
+  readonly ejectaBounceChance: number;
+}
+
+/** Mutable summary filled by {@link VoxelDebrisSystem.flushDirectionalBatch}. */
+export interface DirectionalDebrisFlushStats {
+  launchedClods: number;
+  launchedClodVoxels: number;
+  launchedEjecta: number;
+  dustEmitted: number;
+}
+
+interface MutableDirectionalBatchConfig {
+  contactX: number;
+  contactY: number;
+  contactZ: number;
+  dirX: number;
+  dirZ: number;
+  backSpeedMin: number;
+  backSpeedMax: number;
+  liftSpeedMin: number;
+  liftSpeedMax: number;
+  lateralSpread: number;
+  rearOffsetMin: number;
+  rearOffsetMax: number;
+  liftOffsetMin: number;
+  liftOffsetMax: number;
+  escapeRadius: number;
+  dustSizeMin: number;
+  dustSizeMax: number;
+  dustAgeMin: number;
+  dustAgeMax: number;
+  maxDustCount: number;
+  clodBounceChance: number;
+  ejectaBounceChance: number;
+}
+
 /** Host grid contract implemented by {@link VoxelWorld} so debris updates stay chunk-synchronized. */
 export interface VoxelDebrisHost extends VoxelGridReadonly {
   readonly size: number;
@@ -129,9 +191,9 @@ const DEPOSIT_OFFSETS_3D = buildDepositOffsets3D();
  * - 3D angle-of-repose rim slumping with guaranteed zero floating disconnected voxels
  */
 export class VoxelDebrisSystem {
-  private readonly ejectaPool = new EjectaPool(MAX_VOXEL_EJECTA);
-  private readonly clodPool = new ClodPool(MAX_VOXEL_CLODS, CLOD_MAX_VOXELS);
-  private readonly dustPool = new DustPool(MAX_VOXEL_DUST);
+  private readonly ejectaPool: EjectaPool;
+  private readonly clodPool: ClodPool;
+  private readonly dustPool: DustPool;
 
   // Pre-allocated epoch-stamped open-addressed table for zero-alloc 2x2x2 spatial clod grouping.
   private readonly clodBucketKey = new Int32Array(CLOD_BUCKET_COUNT);
@@ -139,6 +201,32 @@ export class VoxelDebrisSystem {
   private readonly clodBucketStamp = new Uint32Array(CLOD_BUCKET_COUNT);
   private batchEpoch = 0;
   private batchClodStart = 0;
+  private dirBatchDirectEjecta = 0;
+  private dirBatchDustEmitted = 0;
+  private readonly dirBatch: MutableDirectionalBatchConfig = {
+    contactX: 0,
+    contactY: 0,
+    contactZ: 0,
+    dirX: 1,
+    dirZ: 0,
+    backSpeedMin: 0,
+    backSpeedMax: 0,
+    liftSpeedMin: 0,
+    liftSpeedMax: 0,
+    lateralSpread: 0,
+    rearOffsetMin: 0,
+    rearOffsetMax: 0,
+    liftOffsetMin: 0,
+    liftOffsetMax: 0,
+    escapeRadius: 1,
+    dustSizeMin: 0.2,
+    dustSizeMax: 0.4,
+    dustAgeMin: 12,
+    dustAgeMax: 20,
+    maxDustCount: 0,
+    clodBounceChance: 0,
+    ejectaBounceChance: 0,
+  };
   private readonly batch: ExcavationBatchContext = {
     originX: 0,
     originY: 0,
@@ -187,12 +275,22 @@ export class VoxelDebrisSystem {
   private boundedImpactZ = 0;
   private boundedMaxRange = 0;
   private boundedMinY = 0;
+  private depositedVoxels = 0;
+  private exitedVoxels = 0;
 
   readonly ejectaView: ReadonlyVoxelEjectaView;
   readonly clodView: ReadonlyVoxelClodView;
   readonly dustView: ReadonlyVoxelDustView;
 
-  constructor(worldSize: number) {
+  constructor(
+    worldSize: number,
+    ejectaCapacity = MAX_VOXEL_EJECTA,
+    clodCapacity = MAX_VOXEL_CLODS,
+    dustCapacity = MAX_VOXEL_DUST,
+  ) {
+    this.ejectaPool = new EjectaPool(ejectaCapacity);
+    this.clodPool = new ClodPool(clodCapacity, CLOD_MAX_VOXELS);
+    this.dustPool = new DustPool(dustCapacity);
     this.debrisFlags = new Uint8Array(worldSize);
     this.ejectaView = this.ejectaPool.view;
     this.clodView = this.clodPool.view;
@@ -223,6 +321,16 @@ export class VoxelDebrisSystem {
     return this.debrisCount;
   }
 
+  /** Total airborne debris voxels deposited back onto the grid since the last reset. */
+  get depositedVoxelCount(): number {
+    return this.depositedVoxels;
+  }
+
+  /** Total airborne debris voxels that exited world bounds or could not be deposited since the last reset. */
+  get exitedVoxelCount(): number {
+    return this.exitedVoxels;
+  }
+
   get isActive(): boolean {
     return (
       this.ejectaPool.count > 0 ||
@@ -240,6 +348,8 @@ export class VoxelDebrisSystem {
     this.settlingSteps = 0;
     this.boundedMaxRange = 0;
     this.boundedMinY = 0;
+    this.depositedVoxels = 0;
+    this.exitedVoxels = 0;
     this.debrisFlags.fill(0);
   }
 
@@ -314,7 +424,7 @@ export class VoxelDebrisSystem {
     material: MaterialId,
     shade: number,
   ): void {
-    const forceClod = this.ejectaPool.count >= MAX_VOXEL_EJECTA * 0.72;
+    const forceClod = this.ejectaPool.count >= this.ejectaPool.capacity * 0.72;
     const cohesion = MATERIALS[material].clodCohesion;
     const wantsClod = forceClod || (cohesion > 0 && host.nextFloat() < cohesion);
 
@@ -322,7 +432,7 @@ export class VoxelDebrisSystem {
       return;
     }
 
-    if (this.ejectaPool.count < MAX_VOXEL_EJECTA) {
+    if (this.ejectaPool.count < this.ejectaPool.capacity) {
       this.launchSingleSpray(host, x, y, z, material, shade);
       return;
     }
@@ -331,7 +441,16 @@ export class VoxelDebrisSystem {
     if (this.tryAppendToBatchClod(x, y, z, material, shade)) {
       return;
     }
-    this.depositVoxel(host, x, y, z, material, shade, this.batch.maxRange, this.batch.minY);
+    this.depositAndAccountVoxel(
+      host,
+      x,
+      y,
+      z,
+      material,
+      shade,
+      this.batch.maxRange,
+      this.batch.minY,
+    );
   }
 
   /** Finalize all clods assembled during the current excavation batch and launch them in 360°. */
@@ -347,7 +466,7 @@ export class VoxelDebrisSystem {
         continue;
       }
 
-      if (count === 1 && this.ejectaPool.count < MAX_VOXEL_EJECTA) {
+      if (count === 1 && this.ejectaPool.count < this.ejectaPool.capacity) {
         const vx = Math.floor(clodVoxels.voxelOffsetX[base] ?? 0);
         const vy = Math.floor(clodVoxels.voxelOffsetY[base] ?? 0);
         const vz = Math.floor(clodVoxels.voxelOffsetZ[base] ?? 0);
@@ -360,6 +479,131 @@ export class VoxelDebrisSystem {
 
       this.finalizeAndLaunchClod(host, c);
     }
+  }
+
+  /**
+   * Begin collecting caller-supplied displaced voxels for a directional ballistic launch
+   * (such as soil thrown up and behind an accelerating tire). Does not mutate the terrain grid.
+   */
+  beginDirectionalBatch(config: DirectionalDebrisBatchConfig): void {
+    this.batchEpoch = (this.batchEpoch + 1) >>> 0;
+    if (this.batchEpoch === 0) {
+      this.clodBucketStamp.fill(0);
+      this.batchEpoch = 1;
+    }
+    this.batchClodStart = this.clodPool.count;
+    this.dirBatchDirectEjecta = 0;
+    this.dirBatchDustEmitted = 0;
+
+    const dirLen = Math.hypot(config.dirX, config.dirZ);
+    const dirX = dirLen > 1e-6 ? config.dirX / dirLen : 1;
+    const dirZ = dirLen > 1e-6 ? config.dirZ / dirLen : 0;
+
+    const dst = this.dirBatch;
+    dst.contactX = config.contactX;
+    dst.contactY = config.contactY;
+    dst.contactZ = config.contactZ;
+    dst.dirX = dirX;
+    dst.dirZ = dirZ;
+    dst.backSpeedMin = Math.max(0, config.backSpeedMin);
+    dst.backSpeedMax = Math.max(dst.backSpeedMin, config.backSpeedMax);
+    dst.liftSpeedMin = Math.max(0, config.liftSpeedMin);
+    dst.liftSpeedMax = Math.max(dst.liftSpeedMin, config.liftSpeedMax);
+    dst.lateralSpread = Math.max(0, config.lateralSpread);
+    dst.rearOffsetMin = Math.max(0, config.rearOffsetMin);
+    dst.rearOffsetMax = Math.max(dst.rearOffsetMin, config.rearOffsetMax);
+    dst.liftOffsetMin = Math.max(0, config.liftOffsetMin);
+    dst.liftOffsetMax = Math.max(dst.liftOffsetMin, config.liftOffsetMax);
+    dst.escapeRadius = Math.max(0.5, config.escapeRadius);
+    dst.dustSizeMin = Math.max(0.05, config.dustSizeMin);
+    dst.dustSizeMax = Math.max(dst.dustSizeMin, config.dustSizeMax);
+    dst.dustAgeMin = Math.max(1, Math.floor(config.dustAgeMin));
+    dst.dustAgeMax = Math.max(dst.dustAgeMin, Math.floor(config.dustAgeMax));
+    dst.maxDustCount = Math.max(0, Math.floor(config.maxDustCount));
+    dst.clodBounceChance = clamp(config.clodBounceChance, 0, 1);
+    dst.ejectaBounceChance = clamp(config.ejectaBounceChance, 0, 1);
+  }
+
+  /**
+   * Attempt to accept one displaced voxel into the active directional launch batch.
+   * Returns `true` when accepted into `clodPool` or `ejectaPool`, or `false` when pools are full
+   * (without mutating the voxel grid so the caller keeps full ownership of unlaunched voxels).
+   */
+  tryAddDirectionalVoxel(
+    host: VoxelDebrisHost,
+    x: number,
+    y: number,
+    z: number,
+    material: MaterialId,
+    shade: number,
+  ): boolean {
+    const forceClod = this.ejectaPool.count >= this.ejectaPool.capacity * 0.72;
+    const cohesion = MATERIALS[material].clodCohesion;
+    const wantsClod = forceClod || (cohesion > 0 && host.nextFloat() < cohesion);
+
+    if (wantsClod && this.tryAppendToBatchClod(x, y, z, material, shade)) {
+      return true;
+    }
+
+    if (this.ejectaPool.count < this.ejectaPool.capacity) {
+      this.launchDirectionalSingleEjecta(host, x, y, z, material, shade);
+      this.dirBatchDirectEjecta += 1;
+      return true;
+    }
+
+    if (this.tryAppendToBatchClod(x, y, z, material, shade)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /** Finalize and launch all clods assembled during the active directional batch. */
+  flushDirectionalBatch(
+    host: VoxelDebrisHost,
+    out: DirectionalDebrisFlushStats = {
+      launchedClods: 0,
+      launchedClodVoxels: 0,
+      launchedEjecta: 0,
+      dustEmitted: 0,
+    },
+  ): DirectionalDebrisFlushStats {
+    const clodData = this.clodPool.data;
+    const clodVoxels = this.clodPool.voxels;
+    let launchedClods = 0;
+    let launchedClodVoxels = 0;
+    let promotedEjecta = 0;
+
+    for (let c = this.clodPool.count - 1; c >= this.batchClodStart; c -= 1) {
+      const count = clodData.voxelCount[c] ?? 0;
+      const base = c * CLOD_MAX_VOXELS;
+      if (count <= 0) {
+        this.clodPool.removeAt(c);
+        continue;
+      }
+
+      if (count === 1 && this.ejectaPool.count < this.ejectaPool.capacity) {
+        const vx = Math.floor(clodVoxels.voxelOffsetX[base] ?? 0);
+        const vy = Math.floor(clodVoxels.voxelOffsetY[base] ?? 0);
+        const vz = Math.floor(clodVoxels.voxelOffsetZ[base] ?? 0);
+        const mat = (clodVoxels.voxelMaterial[base] ?? MaterialId.Earth) as MaterialId;
+        const shade = clodVoxels.voxelShade[base] ?? 0;
+        this.clodPool.removeAt(c);
+        this.launchDirectionalSingleEjecta(host, vx, vy, vz, mat, shade);
+        promotedEjecta += 1;
+        continue;
+      }
+
+      this.finalizeAndLaunchDirectionalClod(host, c);
+      launchedClods += 1;
+      launchedClodVoxels += count;
+    }
+
+    out.launchedClods = launchedClods;
+    out.launchedClodVoxels = launchedClodVoxels;
+    out.launchedEjecta = this.dirBatchDirectEjecta + promotedEjecta;
+    out.dustEmitted = this.dirBatchDustEmitted;
+    return out;
   }
 
   /** Emit a short-lived fine dust/splash particle for tactile impact feedback. */
@@ -652,6 +896,206 @@ export class VoxelDebrisSystem {
     }
   }
 
+  private finalizeAndLaunchDirectionalClod(host: VoxelDebrisHost, c: number): void {
+    const clodData = this.clodPool.data;
+    const clodVoxels = this.clodPool.voxels;
+    const count = clodData.voxelCount[c] ?? 0;
+    const base = c * CLOD_MAX_VOXELS;
+    const cfg = this.dirBatch;
+
+    let sumX = 0;
+    let sumY = 0;
+    let sumZ = 0;
+    let avgHardness = 0;
+    for (let k = 0; k < count; k += 1) {
+      sumX += clodVoxels.voxelOffsetX[base + k] ?? 0;
+      sumY += clodVoxels.voxelOffsetY[base + k] ?? 0;
+      sumZ += clodVoxels.voxelOffsetZ[base + k] ?? 0;
+      const mat = (clodVoxels.voxelMaterial[base + k] ?? MaterialId.Earth) as MaterialId;
+      avgHardness += MATERIALS[mat].hardness;
+    }
+
+    const invCount = 1 / count;
+    const cx = sumX * invCount;
+    const cy = sumY * invCount;
+    const cz = sumZ * invCount;
+    avgHardness *= invCount;
+
+    let maxRadius = 0.75;
+    for (let k = 0; k < count; k += 1) {
+      const lx = (clodVoxels.voxelOffsetX[base + k] ?? 0) - cx;
+      const ly = (clodVoxels.voxelOffsetY[base + k] ?? 0) - cy;
+      const lz = (clodVoxels.voxelOffsetZ[base + k] ?? 0) - cz;
+      clodVoxels.voxelOffsetX[base + k] = lx;
+      clodVoxels.voxelOffsetY[base + k] = ly;
+      clodVoxels.voxelOffsetZ[base + k] = lz;
+      const dist = Math.hypot(lx, ly, lz) + 0.45;
+      if (dist > maxRadius) {
+        maxRadius = dist;
+      }
+    }
+
+    const dirX = cfg.dirX;
+    const dirZ = cfg.dirZ;
+    const rightX = -dirZ;
+    const rightZ = dirX;
+    const massFactor = Math.max(0.74, 1 - (count - 2) * 0.035);
+    const mobility = Math.max(0.62, 1 - avgHardness * 0.28) * massFactor;
+
+    const rearOffset =
+      cfg.rearOffsetMin + host.nextFloat() * (cfg.rearOffsetMax - cfg.rearOffsetMin);
+    const liftOffset =
+      cfg.liftOffsetMin + host.nextFloat() * (cfg.liftOffsetMax - cfg.liftOffsetMin);
+    const spawnX = clamp(cx + dirX * rearOffset, 0.5, host.width - 0.5);
+    const spawnY = clamp(Math.max(cy, cfg.contactY) + liftOffset, 0.5, host.height - 0.5);
+    const spawnZ = clamp(cz + dirZ * rearOffset, 0.5, host.depth - 0.5);
+
+    const backSpeed =
+      (cfg.backSpeedMin + host.nextFloat() * (cfg.backSpeedMax - cfg.backSpeedMin)) * mobility;
+    const liftSpeed =
+      (cfg.liftSpeedMin + host.nextFloat() * (cfg.liftSpeedMax - cfg.liftSpeedMin)) * mobility;
+    const lateral = (host.nextFloat() - 0.5) * 2 * cfg.lateralSpread;
+
+    const vx = dirX * backSpeed + rightX * lateral;
+    const vy = liftSpeed;
+    const vz = dirZ * backSpeed + rightZ * lateral;
+
+    clodData.x[c] = spawnX;
+    clodData.y[c] = spawnY;
+    clodData.z[c] = spawnZ;
+    clodData.previousX[c] = spawnX;
+    clodData.previousY[c] = spawnY;
+    clodData.previousZ[c] = spawnZ;
+    clodData.vx[c] = vx;
+    clodData.vy[c] = vy;
+    clodData.vz[c] = vz;
+
+    clodData.qx[c] = 0;
+    clodData.qy[c] = 0;
+    clodData.qz[c] = 0;
+    clodData.qw[c] = 1;
+    clodData.previousQx[c] = 0;
+    clodData.previousQy[c] = 0;
+    clodData.previousQz[c] = 0;
+    clodData.previousQw[c] = 1;
+
+    const spinBase = 4.0 + host.nextFloat() * 7.0;
+    clodData.wx[c] = dirZ * spinBase + (host.nextFloat() - 0.5) * 3.5;
+    clodData.wy[c] = (host.nextFloat() - 0.5) * 4.5;
+    clodData.wz[c] = -dirX * spinBase + (host.nextFloat() - 0.5) * 3.5;
+
+    clodData.radius[c] = maxRadius;
+    clodData.age[c] = 0;
+    clodData.bounces[c] = host.nextFloat() < cfg.clodBounceChance ? 1 : 0;
+    clodData.craterX[c] = cfg.contactX;
+    clodData.craterZ[c] = cfg.contactZ;
+    clodData.craterRadius[c] = cfg.escapeRadius;
+    clodData.surfaceY[c] = cfg.contactY;
+    clodData.maxRange[c] = 0;
+    clodData.minY[c] = 0;
+
+    if (this.dirBatchDustEmitted < cfg.maxDustCount) {
+      const repMat = (clodVoxels.voxelMaterial[base] ?? MaterialId.Earth) as MaterialId;
+      const repShade = clodVoxels.voxelShade[base] ?? 0;
+      const dustSize = cfg.dustSizeMin + host.nextFloat() * (cfg.dustSizeMax - cfg.dustSizeMin);
+      const dustAge = cfg.dustAgeMin + host.nextInt(cfg.dustAgeMax - cfg.dustAgeMin + 1);
+      if (
+        this.dustPool.spawn(
+          spawnX,
+          spawnY,
+          spawnZ,
+          vx * 0.45 + rightX * (host.nextFloat() - 0.5) * 6,
+          vy * 0.38 + 3 + host.nextFloat() * 5,
+          vz * 0.45 + rightZ * (host.nextFloat() - 0.5) * 6,
+          repMat,
+          repShade,
+          dustSize,
+          dustAge,
+        )
+      ) {
+        this.dirBatchDustEmitted += 1;
+      }
+    }
+  }
+
+  private launchDirectionalSingleEjecta(
+    host: VoxelDebrisHost,
+    x: number,
+    y: number,
+    z: number,
+    material: MaterialId,
+    shade: number,
+  ): void {
+    const cfg = this.dirBatch;
+    const dirX = cfg.dirX;
+    const dirZ = cfg.dirZ;
+    const rightX = -dirZ;
+    const rightZ = dirX;
+    const mobility = Math.max(0.66, 1 - MATERIALS[material].hardness * 0.3);
+
+    const rearOffset =
+      cfg.rearOffsetMin + host.nextFloat() * (cfg.rearOffsetMax - cfg.rearOffsetMin);
+    const liftOffset =
+      cfg.liftOffsetMin + host.nextFloat() * (cfg.liftOffsetMax - cfg.liftOffsetMin);
+    const spawnX = clamp(x + 0.5 + dirX * rearOffset, 0.5, host.width - 0.5);
+    const spawnY = clamp(Math.max(y + 0.5, cfg.contactY) + liftOffset, 0.5, host.height - 0.5);
+    const spawnZ = clamp(z + 0.5 + dirZ * rearOffset, 0.5, host.depth - 0.5);
+
+    const backSpeed =
+      (cfg.backSpeedMin + host.nextFloat() * (cfg.backSpeedMax - cfg.backSpeedMin)) *
+      mobility *
+      1.06;
+    const liftSpeed =
+      (cfg.liftSpeedMin + host.nextFloat() * (cfg.liftSpeedMax - cfg.liftSpeedMin)) *
+      mobility *
+      1.04;
+    const lateral = (host.nextFloat() - 0.5) * 2 * cfg.lateralSpread;
+
+    const vx = dirX * backSpeed + rightX * lateral;
+    const vy = liftSpeed;
+    const vz = dirZ * backSpeed + rightZ * lateral;
+    const bounces = host.nextFloat() < cfg.ejectaBounceChance ? 1 : 0;
+
+    this.ejectaPool.spawn(
+      spawnX,
+      spawnY,
+      spawnZ,
+      vx,
+      vy,
+      vz,
+      material,
+      shade,
+      bounces,
+      cfg.contactX,
+      cfg.contactZ,
+      cfg.escapeRadius,
+      cfg.contactY,
+      0,
+      0,
+    );
+
+    if (this.dirBatchDustEmitted < cfg.maxDustCount && host.nextInt(3) === 0) {
+      const dustSize = cfg.dustSizeMin + host.nextFloat() * (cfg.dustSizeMax - cfg.dustSizeMin);
+      const dustAge = cfg.dustAgeMin + host.nextInt(cfg.dustAgeMax - cfg.dustAgeMin + 1);
+      if (
+        this.dustPool.spawn(
+          spawnX,
+          spawnY,
+          spawnZ,
+          vx * 0.42 + rightX * (host.nextFloat() - 0.5) * 5,
+          vy * 0.35 + 2.5 + host.nextFloat() * 4.5,
+          vz * 0.42 + rightZ * (host.nextFloat() - 0.5) * 5,
+          material,
+          shade,
+          dustSize,
+          dustAge,
+        )
+      ) {
+        this.dirBatchDustEmitted += 1;
+      }
+    }
+  }
+
   private stepDust(dt: number): void {
     const drag = 1 / (1 + DUST_AIR_DRAG * dt);
     const d = this.dustPool.data;
@@ -700,7 +1144,7 @@ export class VoxelDebrisSystem {
       const minY = e.minY[i] ?? 0;
 
       if (age > EJECTA_MAX_AGE) {
-        this.depositVoxel(
+        this.depositAndAccountVoxel(
           host,
           Math.floor(x),
           Math.floor(y),
@@ -722,13 +1166,14 @@ export class VoxelDebrisSystem {
       const outcome = sweepBallisticParticle(host, e, i, dt, drag, EJECTA_GRAVITY, 2, sweep);
 
       if (outcome === "out_of_bounds") {
+        this.exitedVoxels += 1;
         this.ejectaPool.removeAt(i);
         continue;
       }
 
       if (outcome === "hit_floor") {
         if (minY <= 0) {
-          this.depositVoxel(
+          this.depositAndAccountVoxel(
             host,
             Math.floor(sweep.x),
             0,
@@ -738,6 +1183,8 @@ export class VoxelDebrisSystem {
             maxRange,
             minY,
           );
+        } else {
+          this.exitedVoxels += 1;
         }
         this.ejectaPool.removeAt(i);
         continue;
@@ -764,7 +1211,7 @@ export class VoxelDebrisSystem {
             );
           }
         } else {
-          this.depositVoxel(
+          this.depositAndAccountVoxel(
             host,
             Math.floor(sweep.x),
             Math.floor(sweep.y),
@@ -818,6 +1265,7 @@ export class VoxelDebrisSystem {
       const outcome = sweepBallisticParticle(host, c, i, dt, drag, EJECTA_GRAVITY, 2.5, sweep);
 
       if (outcome === "out_of_bounds") {
+        this.exitedVoxels += c.voxelCount[i] ?? 0;
         this.clodPool.removeAt(i);
         continue;
       }
@@ -825,6 +1273,8 @@ export class VoxelDebrisSystem {
       if (outcome === "hit_floor") {
         if (minY <= 0) {
           this.depositClod(host, i, sweep.x, 0.5, sweep.z, maxRange, minY);
+        } else {
+          this.exitedVoxels += c.voxelCount[i] ?? 0;
         }
         this.clodPool.removeAt(i);
         continue;
@@ -838,7 +1288,7 @@ export class VoxelDebrisSystem {
           bounces > 0 &&
           speed > CLOD_SHATTER_SPEED &&
           count >= 3 &&
-          this.ejectaPool.count + count <= MAX_VOXEL_EJECTA
+          this.ejectaPool.count + count <= this.ejectaPool.capacity
         ) {
           // High-energy landing shatters the clod into core deposit + bouncing sprays + dust burst!
           this.shatterClod(
@@ -958,7 +1408,7 @@ export class VoxelDebrisSystem {
       const wz = pz + rot.z;
 
       if (k < coreKeep) {
-        this.depositVoxel(
+        this.depositAndAccountVoxel(
           host,
           Math.floor(wx),
           Math.floor(wy),
@@ -992,7 +1442,7 @@ export class VoxelDebrisSystem {
           minY,
         );
         if (!spawned) {
-          this.depositVoxel(
+          this.depositAndAccountVoxel(
             host,
             Math.floor(sx),
             Math.floor(sy),
@@ -1052,7 +1502,7 @@ export class VoxelDebrisSystem {
       // Rotate local clod offset by current tumbling quaternion so landed chunks keep 3D orientation.
       const rot = rotateVectorByQuaternion(qx, qy, qz, qw, lx, ly, lz, this.rotatedOffsetScratch);
 
-      this.depositVoxel(
+      this.depositAndAccountVoxel(
         host,
         Math.floor(px + rot.x),
         Math.floor(py + rot.y),
@@ -1065,7 +1515,7 @@ export class VoxelDebrisSystem {
     }
   }
 
-  private depositVoxel(
+  private depositAndAccountVoxel(
     host: VoxelDebrisHost,
     x: number,
     y: number,
@@ -1075,6 +1525,23 @@ export class VoxelDebrisSystem {
     maxRange: number,
     minY: number,
   ): void {
+    if (this.depositVoxel(host, x, y, z, material, shade, maxRange, minY)) {
+      this.depositedVoxels += 1;
+    } else {
+      this.exitedVoxels += 1;
+    }
+  }
+
+  private depositVoxel(
+    host: VoxelDebrisHost,
+    x: number,
+    y: number,
+    z: number,
+    material: MaterialId,
+    shade: number,
+    maxRange: number,
+    minY: number,
+  ): boolean {
     let startX = clamp(x, 0, host.width - 1);
     const startY = clamp(y, 0, host.height - 1);
     let startZ = clamp(z, 0, host.depth - 1);
@@ -1109,16 +1576,17 @@ export class VoxelDebrisSystem {
       const ty = startY + (DEPOSIT_OFFSETS_3D[k + 1] ?? 0);
       const tz = startZ + (DEPOSIT_OFFSETS_3D[k + 2] ?? 0);
       if (this.tryCommitDeposit(host, tx, ty, tz, material, shade, maxRange, minY)) {
-        return;
+        return true;
       }
     }
 
     // Last resort: scan upward along the column so mass is never silently lost in dense rim piles.
     for (let ty = startY + 1; ty < host.height; ty += 1) {
       if (this.tryCommitDeposit(host, startX, ty, startZ, material, shade, maxRange, minY)) {
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   private tryCommitDeposit(
@@ -1208,6 +1676,7 @@ export class VoxelDebrisSystem {
       if (belowEmpty) {
         if (this.boundedMaxRange > 0 && y <= this.boundedMinY) {
           host.clearDebrisVoxel(x, y, z, idx);
+          this.exitedVoxels += 1;
           this.debrisFlags[idx] = 0;
           this.wakeAboveAfterMove(host, x, y, z);
           moved = true;
