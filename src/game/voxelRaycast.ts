@@ -1,7 +1,7 @@
 import type { Ray3D } from "../render/voxelRenderer.ts";
 import { MaterialId } from "../sim/materials.ts";
 import { clamp } from "../sim/math.ts";
-import type { VoxelWorld } from "../sim/voxelWorld.ts";
+import type { VoxelGridReadonly, WorldDimensions } from "../sim/voxelTypes.ts";
 
 export interface VoxelCoord {
   readonly x: number;
@@ -41,7 +41,7 @@ function clampInt(value: number, min: number, max: number): number {
  * Used when the ray misses occupied voxels (such as painting onto an empty cleared world).
  */
 export function intersectHorizontalPlane(
-  world: Pick<VoxelWorld, "width" | "height" | "depth">,
+  world: WorldDimensions,
   ray: Ray3D,
   planeY = 0,
 ): VoxelRaycastHit | null {
@@ -81,7 +81,7 @@ export function intersectHorizontalPlane(
  * enabled, falls back to intersecting the horizontal target plane within the world's XZ bounds.
  */
 export function raycastVoxelWorld(
-  world: Pick<VoxelWorld, "width" | "height" | "depth" | "cells" | "inBounds" | "indexOf">,
+  world: VoxelGridReadonly,
   ray: Ray3D,
   options: VoxelRaycastOptions = {},
 ): VoxelRaycastHit | null {

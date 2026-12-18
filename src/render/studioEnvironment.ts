@@ -1,10 +1,5 @@
 import * as THREE from "three";
-
-export interface WorldDimensions {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-}
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 
 const BACKDROP_HEX = 0x1a2230;
 const GROUND_HEX = 0x242e3e;

@@ -2,6 +2,7 @@ import * as THREE from "three";
 import type { MaterialId } from "../sim/materials.ts";
 import { clamp } from "../sim/math.ts";
 import { clampAlpha } from "../sim/quat.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
   DEFAULT_VOXEL_WORLD_HEIGHT,
@@ -122,7 +123,7 @@ export interface VoxelWorldRenderer {
   dispose(): void;
 
   /** Position the camera in the default 3/4 hero diorama viewpoint framing `world`. */
-  frameWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void;
+  frameWorld(world: WorldDimensions): void;
   setCameraPose(pose: CameraPose): void;
   setCameraOrbit(azimuth: number, elevation: number, distance: number, target?: Vec3Like): void;
   getCameraPose(): Readonly<{ position: Vec3Like; target: Vec3Like; fov: number }>;
@@ -260,7 +261,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     return stats;
   }
 
-  frameWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void {
+  frameWorld(world: WorldDimensions): void {
     const cx = world.width * 0.5;
     const cy = world.height * HERO_CAMERA_FRAMING.targetYRatio;
     const cz = world.depth * 0.5;
@@ -536,7 +537,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     });
   }
 
-  private fitSceneToWorld(world: Pick<VoxelWorld, "width" | "height" | "depth">): void {
+  private fitSceneToWorld(world: WorldDimensions): void {
     const span = Math.max(world.width, world.depth, world.height);
     this.camera.near = clamp(span * 0.01, 0.25, 1.0);
     this.camera.far = Math.max(300, span * 14);

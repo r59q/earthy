@@ -13,13 +13,10 @@ import {
   type MutableNormal3,
   normalizeOutwardNormal,
   scanOccupiedSphereVoxels,
-  type VoxelSphereGrid,
 } from "./voxelSphere.ts";
+import type { VoxelGridReadonly } from "./voxelTypes.ts";
 
-/** Minimal read-only 3D voxel grid surface required for open-air sphere collision checks. */
-export interface VoxelGridReadonly extends VoxelSphereGrid {
-  indexOf(x: number, y: number, z: number): number;
-}
+export type { VoxelGridReadonly };
 
 /** Initial conditions for a 3D boulder drop, in right-handed Y-up voxel grid units and seconds. */
 export interface Boulder3DSpawn {

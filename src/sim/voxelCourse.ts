@@ -7,8 +7,8 @@ import {
   fillStratifiedColumn,
   type NoiseStrataLayerSpec,
   type StratifiedLayerConfig,
-  type TerrainWriteTarget,
 } from "./voxelTerrain.ts";
+import type { TerrainWriteTarget } from "./voxelTypes.ts";
 
 export type DrivingCourseMaterial =
   typeof MaterialId.Sand | typeof MaterialId.Grass | typeof MaterialId.Stone;

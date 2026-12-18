@@ -1,6 +1,9 @@
 import { MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import { fbm2D } from "./prng.ts";
+import type { TerrainWriteTarget } from "./voxelTypes.ts";
+
+export type { TerrainWriteTarget };
 
 export interface TerrainSeedOptions {
   /** Target average terrain height as a fraction of world height (default `0.52`). */
@@ -47,16 +50,6 @@ export interface StratifiedLayerConfig {
   readonly earth: NoiseStrataLayerSpec;
   /** Deep Clay layer specification above Stone bedrock. */
   readonly clay: NoiseStrataLayerSpec;
-}
-
-export interface TerrainWriteTarget {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly initialSeed: number;
-  clear(): void;
-  resetRng(seed?: number): void;
-  set(x: number, y: number, z: number, material: MaterialId): void;
 }
 
 const SURFACE_STRATA_OFFSET_X = 11.3;

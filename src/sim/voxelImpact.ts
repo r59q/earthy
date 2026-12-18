@@ -10,11 +10,8 @@ import { clamp } from "./math.ts";
 import { hash3D } from "./prng.ts";
 import type { VoxelDebrisHost, VoxelDebrisSystem } from "./voxelDebris.ts";
 import { normalizeOutwardNormal, scanOccupiedSphereVoxels } from "./voxelSphere.ts";
-import {
-  seedStratifiedTerrain,
-  type TerrainSeedOptions,
-  type TerrainWriteTarget,
-} from "./voxelTerrain.ts";
+import { seedStratifiedTerrain, type TerrainSeedOptions } from "./voxelTerrain.ts";
+import type { TerrainReadTarget, TerrainWriteTarget } from "./voxelTypes.ts";
 
 const MAX_IMPACT_RADIUS = 16;
 
@@ -57,10 +54,8 @@ export interface VoxelDemoOptions extends TerrainSeedOptions {
 }
 
 /** Minimal host contract implemented by {@link VoxelWorld} for cratering, boulder, and demo orchestration. */
-export interface VoxelImpactHost extends VoxelDebrisHost, TerrainWriteTarget {
+export interface VoxelImpactHost extends VoxelDebrisHost, TerrainWriteTarget, TerrainReadTarget {
   readonly isSettling: boolean;
-  get(x: number, y: number, z: number): MaterialId;
-  getSurfaceY(x: number, z: number): number;
   excavateCellRaw(x: number, y: number, z: number, idx: number): void;
 }
 

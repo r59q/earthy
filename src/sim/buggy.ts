@@ -1,9 +1,8 @@
 import { MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import type { CoursePose } from "./voxelCourse.ts";
+import type { TerrainReadTarget } from "./voxelTypes.ts";
 import type { VoxelWorld } from "./voxelWorld.ts";
-
-type Terrain = Pick<VoxelWorld, "getSurfaceY" | "get">;
 
 export type TireSprayTarget = Pick<VoxelWorld, "spawnDust" | "nextFloat" | "nextInt">;
 
@@ -77,9 +76,9 @@ export class Buggy {
   /** Signed longitudinal speed at the rear axle, in voxels per second. */
   speed = 0;
   private verticalSpeed = 0;
-  private readonly terrain: Terrain;
+  private readonly terrain: TerrainReadTarget;
 
-  constructor(terrain: Terrain, start: BuggyStart) {
+  constructor(terrain: TerrainReadTarget, start: BuggyStart) {
     this.terrain = terrain;
     this.chassis = {
       x: start.x,

@@ -35,6 +35,7 @@ import {
   type ReadonlyVoxelDustView,
   type ReadonlyVoxelEjectaView,
 } from "./voxelDebrisPools.ts";
+import type { VoxelGridReadonly } from "./voxelTypes.ts";
 
 export {
   CLOD_MAX_VOXELS,
@@ -67,18 +68,10 @@ const FLAG_DEBRIS = 1;
 const FLAG_QUEUED = 2;
 
 /** Host grid contract implemented by {@link VoxelWorld} so debris updates stay chunk-synchronized. */
-export interface VoxelDebrisHost {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly strideZ: number;
-  readonly strideY: number;
+export interface VoxelDebrisHost extends VoxelGridReadonly {
   readonly size: number;
-  readonly cells: Uint8Array;
   readonly shades: Uint8Array;
   readonly boulder: Boulder3D | null;
-  inBounds(x: number, y: number, z: number): boolean;
-  indexOf(x: number, y: number, z: number): number;
   nextBit(): number;
   nextInt(maxExclusive: number): number;
   nextFloat(): number;

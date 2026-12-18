@@ -22,8 +22,24 @@ import {
   type VoxelImpactRequest,
 } from "./voxelImpact.ts";
 import { seedStratifiedTerrain, type TerrainSeedOptions } from "./voxelTerrain.ts";
+import type {
+  TerrainReadTarget,
+  TerrainWriteTarget,
+  VoxelGridLayout,
+  VoxelGridReadonly,
+  WorldDimensions,
+} from "./voxelTypes.ts";
 
-export type { ChunkBounds, VoxelDemoOptions, VoxelImpactRequest };
+export type {
+  ChunkBounds,
+  TerrainReadTarget,
+  TerrainWriteTarget,
+  VoxelDemoOptions,
+  VoxelGridLayout,
+  VoxelGridReadonly,
+  VoxelImpactRequest,
+  WorldDimensions,
+};
 
 export const DEFAULT_VOXEL_WORLD_WIDTH = 80;
 export const DEFAULT_VOXEL_WORLD_HEIGHT = 64;

@@ -1,14 +1,8 @@
 import { MaterialId } from "./materials.ts";
+import type { VoxelGridLayout } from "./voxelTypes.ts";
 
 /** Minimal read-only 3D voxel grid layout required for sphere-overlap scans. */
-export interface VoxelSphereGrid {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly strideZ: number;
-  readonly strideY: number;
-  readonly cells: Uint8Array;
-}
+export type VoxelSphereGrid = VoxelGridLayout;
 
 /** Mutable unit-normal scratch target `(normalX, normalY, normalZ)`. */
 export interface MutableNormal3 {

@@ -14,6 +14,7 @@ import {
   DEFAULT_DRIVING_COURSE_HEIGHT,
   DEFAULT_DRIVING_COURSE_WIDTH,
 } from "../sim/voxelCourse.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -61,10 +62,7 @@ export type VoxelWorldRendererFactory = (
   options: VoxelRendererOptions,
 ) => VoxelWorldRenderer;
 
-export interface WorldSizeConfig {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
+export interface WorldSizeConfig extends WorldDimensions {
   readonly chunkSize?: number;
 }
 

@@ -4,12 +4,7 @@ import {
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
 import { clamp } from "../sim/math.ts";
-
-export interface WorldDimensions {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-}
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 
 export interface OrbitCameraState {
   readonly azimuth: number;

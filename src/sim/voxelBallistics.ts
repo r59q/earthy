@@ -1,6 +1,7 @@
 import { MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import type { BallisticBuffers } from "./voxelDebrisPools.ts";
+import type { WorldDimensions } from "./voxelTypes.ts";
 
 /** Minimal PRNG contract used by shared ballistic helpers. */
 export interface BallisticRng {
@@ -9,10 +10,7 @@ export interface BallisticRng {
 }
 
 /** Minimal voxel grid contract used by substep ballistic sweeps. */
-export interface BallisticSweepGrid {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
+export interface BallisticSweepGrid extends WorldDimensions {
   readonly cells: Readonly<Uint8Array>;
   indexOf(x: number, y: number, z: number): number;
 }
