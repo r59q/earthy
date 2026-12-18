@@ -1,5 +1,6 @@
 import { FixedTimestepLoop, type LoopStats } from "../engine/loop.ts";
 import {
+  getDevicePixelRatio,
   type MutableRay3D,
   ThreeVoxelWorldRenderer,
   type VoxelRendererOptions,
@@ -7,12 +8,14 @@ import {
 } from "../render/voxelRenderer.ts";
 import type { Buggy } from "../sim/buggy.ts";
 import { BRUSH_MATERIALS, isMobileMaterial, MaterialId } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 import {
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
   DEFAULT_DRIVING_COURSE_DEPTH,
   DEFAULT_DRIVING_COURSE_HEIGHT,
   DEFAULT_DRIVING_COURSE_WIDTH,
 } from "../sim/voxelCourse.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -60,10 +63,7 @@ export type VoxelWorldRendererFactory = (
   options: VoxelRendererOptions,
 ) => VoxelWorldRenderer;
 
-export interface WorldSizeConfig {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
+export interface WorldSizeConfig extends WorldDimensions {
   readonly chunkSize?: number;
 }
 
@@ -94,13 +94,6 @@ const HUD_UPDATE_INTERVAL_MS = 120;
 const SHORTCUT_TO_MATERIAL = new Map<string, MaterialId>(
   BRUSH_MATERIALS.map((spec) => [spec.shortcut, spec.id]),
 );
-
-function currentDevicePixelRatio(): number {
-  if (typeof window !== "undefined" && typeof window.devicePixelRatio === "number") {
-    return window.devicePixelRatio || 1;
-  }
-  return 1;
-}
 
 /**
  * Coordinates the boulder sandbox and driving course, fixed-timestep simulation loop,
@@ -194,7 +187,7 @@ export class EarthyGame {
     }
 
     const rendererOptions: VoxelRendererOptions = {
-      dpr: currentDevicePixelRatio(),
+      dpr: getDevicePixelRatio(),
       onFallback: (reason) => this.notifyRendererFallback(reason),
     };
     const initialSize = this.measureCanvasCssSize();
@@ -311,7 +304,7 @@ export class EarthyGame {
   }
 
   setBrushRadius(radius: number): void {
-    this.brushRadius = Math.max(MIN_BRUSH_RADIUS, Math.min(MAX_BRUSH_RADIUS, Math.round(radius)));
+    this.brushRadius = clamp(Math.round(radius), MIN_BRUSH_RADIUS, MAX_BRUSH_RADIUS);
     this.refreshHoverBrushPreview();
     this.emitHudSnapshot(0, true);
   }
@@ -451,7 +444,7 @@ export class EarthyGame {
     if (!size) {
       return;
     }
-    this.renderer.resize(size.width, size.height, currentDevicePixelRatio());
+    this.renderer.resize(size.width, size.height, getDevicePixelRatio());
   }
 
   private onUpdate(dtSeconds: number): void {
@@ -541,7 +534,7 @@ export class EarthyGame {
         }
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
-          this.renderer.resize(width, height, currentDevicePixelRatio());
+          this.renderer.resize(width, height, getDevicePixelRatio());
           if (this.loop.isPaused) {
             this.renderer.render(this.world, 1);
           }

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { Boulder3DState, Boulder3DTransform } from "../sim/boulder3d.ts";
 import { MaterialId } from "../sim/materials.ts";
+import { clamp } from "../sim/math.ts";
 import {
   clampAlpha,
   interpolatePose,
@@ -143,7 +144,7 @@ function sampleRockyRadius(nx: number, ny: number, nz: number, seedPhase: number
   const cleft = Math.abs(Math.sin(nx * 3.4 - ny * 5.2 + nz * 2.9 + seedPhase * 0.4));
 
   r += ridgeA * 0.055 + ridgeB * 0.024 - (1 - cleft) * 0.038;
-  return Math.max(0.78, Math.min(1.12, r));
+  return clamp(r, 0.78, 1.12);
 }
 
 /**
@@ -155,7 +156,7 @@ export function createSculptedBoulderGeometry(
   palette: MaterialRenderPalette = DEFAULT_MATERIAL_PALETTE,
   options: SculptedBoulderOptions = {},
 ): THREE.BufferGeometry {
-  const detail = Math.max(1, Math.min(4, Math.round(options.detail ?? 3)));
+  const detail = clamp(Math.round(options.detail ?? 3), 1, 4);
   const seedPhase = (options.seed ?? 1) * 1.61803398875;
 
   const base = new THREE.IcosahedronGeometry(1, detail);
@@ -258,8 +259,8 @@ export function createSculptedBoulderGeometry(
     let b = lut[baseOff + 2] ?? 0.21;
 
     // Baked crevice darkening & faint soil dusting in concave depressions; crisp ridge lift.
-    const cavityFactor = Math.max(0, Math.min(1, (0.99 - avgR) / 0.14));
-    const ridgeBoost = Math.max(0, Math.min(1, (avgR - 1.01) / 0.09));
+    const cavityFactor = clamp((0.99 - avgR) / 0.14, 0, 1);
+    const ridgeBoost = clamp((avgR - 1.01) / 0.09, 0, 1);
     const ao = 1 - cavityFactor * 0.22 + ridgeBoost * 0.1;
 
     const dustMix = cavityFactor * 0.16;

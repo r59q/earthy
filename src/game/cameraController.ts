@@ -3,12 +3,8 @@ import {
   type Vec3Like,
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-
-export interface WorldDimensions {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-}
+import { clamp } from "../sim/math.ts";
+import type { WorldDimensions } from "../sim/voxelTypes.ts";
 
 export interface OrbitCameraState {
   readonly azimuth: number;
@@ -49,10 +45,6 @@ const DEFAULT_MAX_ELEVATION = Math.PI * 0.48;
 const MAX_WHEEL_DELTA = 240;
 const SETTLE_EPSILON = 1e-4;
 const TWO_PI = Math.PI * 2;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 function nearestEquivalentAngle(current: number, target: number): number {
   let diff = (target - current) % TWO_PI;

@@ -1,5 +1,7 @@
 import { MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import type { BallisticBuffers } from "./voxelDebrisPools.ts";
+import type { WorldDimensions } from "./voxelTypes.ts";
 
 /** Minimal PRNG contract used by shared ballistic helpers. */
 export interface BallisticRng {
@@ -8,10 +10,7 @@ export interface BallisticRng {
 }
 
 /** Minimal voxel grid contract used by substep ballistic sweeps. */
-export interface BallisticSweepGrid {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
+export interface BallisticSweepGrid extends WorldDimensions {
   readonly cells: Readonly<Uint8Array>;
   indexOf(x: number, y: number, z: number): number;
 }
@@ -295,14 +294,12 @@ export function computeBallisticLaunch(
           rng.nextFloat() * batch.craterRadius * profile.boundedTargetJitterScale,
       ),
     );
-    const flightTime = Math.max(
+    const flightTime = clamp(
+      profile.boundedFlightTimeBase +
+        batch.craterRadius * profile.boundedFlightTimeRadiusScale +
+        rng.nextFloat() * 0.1,
       profile.boundedMinFlightTime,
-      Math.min(
-        profile.boundedMaxFlightTime,
-        profile.boundedFlightTimeBase +
-          batch.craterRadius * profile.boundedFlightTimeRadiusScale +
-          rng.nextFloat() * 0.1,
-      ),
+      profile.boundedMaxFlightTime,
     );
     const horizSpeed = targetDist / flightTime;
     vx = dirX * horizSpeed;
@@ -313,7 +310,7 @@ export function computeBallisticLaunch(
       rng.nextFloat() * profile.boundedVyJitter;
   } else {
     // Boulder crash: arc outward across 360° onto the surrounding rim mounds.
-    const speedScale = Math.min(1.25, Math.max(0.75, batch.speed / 65));
+    const speedScale = clamp(batch.speed / 65, 0.75, 1.25);
     const burst = allowSoftBurst && rng.nextInt(6) === 0 ? 1.22 : 1.0;
     const latRatio = Math.min(1.5, horizDist / Math.max(1, batch.craterRadius));
     const depthBoost = Math.max(0, (batch.surfaceY - batch.originY) * 1.15);
@@ -339,9 +336,9 @@ export function computeBallisticLaunch(
   }
 
   // Clamp spawn inside world bounds so edge impacts stay valid.
-  out.spawnX = Math.max(0.5, Math.min(worldWidth - 0.5, spawnX));
-  out.spawnY = Math.max(0.5, Math.min(worldHeight - 0.5, spawnY));
-  out.spawnZ = Math.max(0.5, Math.min(worldDepth - 0.5, spawnZ));
+  out.spawnX = clamp(spawnX, 0.5, worldWidth - 0.5);
+  out.spawnY = clamp(spawnY, 0.5, worldHeight - 0.5);
+  out.spawnZ = clamp(spawnZ, 0.5, worldDepth - 0.5);
   out.vx = vx;
   out.vy = vy;
   out.vz = vz;
@@ -382,7 +379,7 @@ export function sweepBallisticParticle(
   const dy = vy * dt;
   const dz = vz * dt;
   const dist = Math.hypot(dx, dy, dz);
-  const substeps = Math.min(16, Math.max(1, Math.ceil(dist / 0.75)));
+  const substeps = clamp(Math.ceil(dist / 0.75), 1, 16);
   const stepX = dx / substeps;
   const stepY = dy / substeps;
   const stepZ = dz / substeps;

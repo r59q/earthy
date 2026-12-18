@@ -1,6 +1,7 @@
 import type { Boulder3D } from "./boulder3d.ts";
 import { CARDINAL_PERMS, DIAGONAL_PERMS, PERM_INDICES } from "./directions.ts";
 import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
+import { clamp } from "./math.ts";
 import {
   createIdentityQuat,
   integrateQuaternion,
@@ -34,6 +35,7 @@ import {
   type ReadonlyVoxelDustView,
   type ReadonlyVoxelEjectaView,
 } from "./voxelDebrisPools.ts";
+import type { VoxelGridReadonly } from "./voxelTypes.ts";
 
 export {
   CLOD_MAX_VOXELS,
@@ -66,18 +68,10 @@ const FLAG_DEBRIS = 1;
 const FLAG_QUEUED = 2;
 
 /** Host grid contract implemented by {@link VoxelWorld} so debris updates stay chunk-synchronized. */
-export interface VoxelDebrisHost {
-  readonly width: number;
-  readonly height: number;
-  readonly depth: number;
-  readonly strideZ: number;
-  readonly strideY: number;
+export interface VoxelDebrisHost extends VoxelGridReadonly {
   readonly size: number;
-  readonly cells: Uint8Array;
   readonly shades: Uint8Array;
   readonly boulder: Boulder3D | null;
-  inBounds(x: number, y: number, z: number): boolean;
-  indexOf(x: number, y: number, z: number): number;
   nextBit(): number;
   nextInt(maxExclusive: number): number;
   nextFloat(): number;
@@ -977,9 +971,9 @@ export class VoxelDebrisSystem {
       } else {
         const theta = host.nextFloat() * Math.PI * 2;
         const scatter = 8 + host.nextFloat() * 16;
-        const sx = Math.max(0.5, Math.min(host.width - 0.5, wx));
-        const sy = Math.max(0.5, Math.min(host.height - 0.5, wy));
-        const sz = Math.max(0.5, Math.min(host.depth - 0.5, wz));
+        const sx = clamp(wx, 0.5, host.width - 0.5);
+        const sy = clamp(wy, 0.5, host.height - 0.5);
+        const sz = clamp(wz, 0.5, host.depth - 0.5);
         const spawned = this.ejectaPool.spawn(
           sx,
           sy,
@@ -1081,9 +1075,9 @@ export class VoxelDebrisSystem {
     maxRange: number,
     minY: number,
   ): void {
-    let startX = Math.max(0, Math.min(host.width - 1, x));
-    const startY = Math.max(0, Math.min(host.height - 1, y));
-    let startZ = Math.max(0, Math.min(host.depth - 1, z));
+    let startX = clamp(x, 0, host.width - 1);
+    const startY = clamp(y, 0, host.height - 1);
+    let startZ = clamp(z, 0, host.depth - 1);
 
     // If landing right over or inside the boulder volume, deflect outward past the boulder rim.
     const rock = host.boulder;
@@ -1104,8 +1098,8 @@ export class VoxelDebrisSystem {
           dx = Math.cos(theta);
           dz = Math.sin(theta);
         }
-        startX = Math.max(0, Math.min(host.width - 1, Math.round(rock.x + dx * pushR)));
-        startZ = Math.max(0, Math.min(host.depth - 1, Math.round(rock.z + dz * pushR)));
+        startX = clamp(Math.round(rock.x + dx * pushR), 0, host.width - 1);
+        startZ = clamp(Math.round(rock.z + dz * pushR), 0, host.depth - 1);
       }
     }
 

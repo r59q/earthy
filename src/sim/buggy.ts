@@ -1,8 +1,8 @@
 import { MATERIALS, MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import type { CoursePose } from "./voxelCourse.ts";
+import type { TerrainReadTarget } from "./voxelTypes.ts";
 import type { VoxelWorld } from "./voxelWorld.ts";
-
-type Terrain = Pick<VoxelWorld, "getSurfaceY" | "get">;
 
 export type TireSprayTarget = Pick<VoxelWorld, "spawnDust" | "nextFloat" | "nextInt">;
 
@@ -76,9 +76,9 @@ export class Buggy {
   /** Signed longitudinal speed at the rear axle, in voxels per second. */
   speed = 0;
   private verticalSpeed = 0;
-  private readonly terrain: Terrain;
+  private readonly terrain: TerrainReadTarget;
 
-  constructor(terrain: Terrain, start: BuggyStart) {
+  constructor(terrain: TerrainReadTarget, start: BuggyStart) {
     this.terrain = terrain;
     this.chassis = {
       x: start.x,
@@ -102,9 +102,9 @@ export class Buggy {
         MATERIALS[rl.material].tireGrip +
         MATERIALS[rr.material].tireGrip) /
       4;
-    const throttle = Math.max(-1, Math.min(1, command.throttle));
-    const brake = Math.max(0, Math.min(1, command.brake));
-    const steering = MAX_STEER * Math.max(-1, Math.min(1, command.steer));
+    const throttle = clamp(command.throttle, -1, 1);
+    const brake = clamp(command.brake, 0, 1);
+    const steering = MAX_STEER * clamp(command.steer, -1, 1);
     fl.steering = steering;
     fr.steering = steering;
 
@@ -288,9 +288,9 @@ export function emitBuggyTireSpray(
   dtSeconds = 1 / 60,
 ): void {
   const absSpeed = Math.abs(buggy.speed);
-  const throttle = Math.max(-1, Math.min(1, command.throttle));
-  const brake = Math.max(0, Math.min(1, command.brake));
-  const steer = Math.max(-1, Math.min(1, command.steer));
+  const throttle = clamp(command.throttle, -1, 1);
+  const brake = clamp(command.brake, 0, 1);
+  const steer = clamp(command.steer, -1, 1);
   if (absSpeed < 0.35 && Math.abs(throttle) < 0.05) {
     return;
   }
@@ -298,7 +298,7 @@ export function emitBuggyTireSpray(
   const dtScale = dtSeconds > 0 ? dtSeconds * 60 : 1;
   const speedFactor = Math.min(1, absSpeed / 10);
   const brakeSlip = brake * Math.min(1, absSpeed / 4);
-  const turnSlip = Math.abs(steer) * Math.min(1, Math.max(0, absSpeed - 3.5) / 8);
+  const turnSlip = Math.abs(steer) * clamp((absSpeed - 3.5) / 8, 0, 1);
   const travelSign = absSpeed >= 0.2 ? Math.sign(buggy.speed) : Math.sign(throttle) || 1;
 
   for (const wheel of buggy.wheels) {

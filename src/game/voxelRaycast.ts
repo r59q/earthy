@@ -1,6 +1,7 @@
 import type { Ray3D } from "../render/voxelRenderer.ts";
 import { MaterialId } from "../sim/materials.ts";
-import type { VoxelWorld } from "../sim/voxelWorld.ts";
+import { clamp } from "../sim/math.ts";
+import type { VoxelGridReadonly, WorldDimensions } from "../sim/voxelTypes.ts";
 
 export interface VoxelCoord {
   readonly x: number;
@@ -32,7 +33,7 @@ const EPSILON = 1e-6;
 const ENTRY_NUDGE = 1e-4;
 
 function clampInt(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, Math.floor(value)));
+  return clamp(Math.floor(value), min, max);
 }
 
 /**
@@ -40,7 +41,7 @@ function clampInt(value: number, min: number, max: number): number {
  * Used when the ray misses occupied voxels (such as painting onto an empty cleared world).
  */
 export function intersectHorizontalPlane(
-  world: Pick<VoxelWorld, "width" | "height" | "depth">,
+  world: WorldDimensions,
   ray: Ray3D,
   planeY = 0,
 ): VoxelRaycastHit | null {
@@ -114,10 +115,7 @@ function clipRayToSlab(
   return slab.tMin <= slab.tMax;
 }
 
-function raycastOccupiedVoxel(
-  world: Pick<VoxelWorld, "width" | "height" | "depth" | "cells" | "inBounds" | "indexOf">,
-  ray: Ray3D,
-): VoxelRaycastHit | null {
+function raycastOccupiedVoxel(world: VoxelGridReadonly, ray: Ray3D): VoxelRaycastHit | null {
   const { origin, direction } = ray;
   const dx = direction.x;
   const dy = direction.y;
@@ -141,9 +139,9 @@ function raycastOccupiedVoxel(
 
   // Nudge entry point slightly inside the volume to resolve boundary ties cleanly.
   const tStart = slab.tMin > 0 ? slab.tMin + ENTRY_NUDGE : 0;
-  const startX = Math.max(0, Math.min(world.width - EPSILON, origin.x + dx * tStart));
-  const startY = Math.max(0, Math.min(world.height - EPSILON, origin.y + dy * tStart));
-  const startZ = Math.max(0, Math.min(world.depth - EPSILON, origin.z + dz * tStart));
+  const startX = clamp(origin.x + dx * tStart, 0, world.width - EPSILON);
+  const startY = clamp(origin.y + dy * tStart, 0, world.height - EPSILON);
+  const startZ = clamp(origin.z + dz * tStart, 0, world.depth - EPSILON);
 
   let x = Math.floor(startX);
   let y = Math.floor(startY);
@@ -177,9 +175,9 @@ function raycastOccupiedVoxel(
 
     const cell = world.cells[world.indexOf(x, y, z)] ?? MaterialId.Empty;
     if (cell !== MaterialId.Empty) {
-      const adjX = Math.max(0, Math.min(world.width - 1, x + nx));
-      const adjY = Math.max(0, Math.min(world.height - 1, y + ny));
-      const adjZ = Math.max(0, Math.min(world.depth - 1, z + nz));
+      const adjX = clamp(x + nx, 0, world.width - 1);
+      const adjY = clamp(y + ny, 0, world.height - 1);
+      const adjZ = clamp(z + nz, 0, world.depth - 1);
       return {
         voxel: { x, y, z },
         normal: { x: nx, y: ny, z: nz },
@@ -222,7 +220,7 @@ function raycastOccupiedVoxel(
  * enabled, falls back to intersecting the horizontal target plane within the world's XZ bounds.
  */
 export function raycastVoxelWorld(
-  world: Pick<VoxelWorld, "width" | "height" | "depth" | "cells" | "inBounds" | "indexOf">,
+  world: VoxelGridReadonly,
   ray: Ray3D,
   options: VoxelRaycastOptions = {},
 ): VoxelRaycastHit | null {
