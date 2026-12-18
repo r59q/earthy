@@ -74,132 +74,73 @@ export function intersectHorizontalPlane(
   };
 }
 
-/**
- * Traverse a 3D ray through `world` using Amanatides & Woo 3D DDA to find the first occupied voxel
- * and its outward entry face normal. If no occupied voxel is struck and `allowPlaneFallback` is
- * enabled, falls back to intersecting the horizontal target plane within the world's XZ bounds.
- */
-export function raycastVoxelWorld(
+interface SlabIntersection {
+  tMin: number;
+  tMax: number;
+  normalAxis: -1 | 0 | 1 | 2;
+  normalSign: number;
+}
+
+function clipRayToSlab(
+  slab: SlabIntersection,
+  origin: number,
+  direction: number,
+  maxBound: number,
+  axis: 0 | 1 | 2,
+): boolean {
+  if (Math.abs(direction) < EPSILON) {
+    return origin >= 0 && origin <= maxBound;
+  }
+
+  const invDir = 1 / direction;
+  let t1 = (0 - origin) * invDir;
+  let t2 = (maxBound - origin) * invDir;
+  let normalSign = -1;
+  if (t1 > t2) {
+    const tmp = t1;
+    t1 = t2;
+    t2 = tmp;
+    normalSign = 1;
+  }
+
+  if (t1 > slab.tMin) {
+    slab.tMin = t1;
+    slab.normalAxis = axis;
+    slab.normalSign = normalSign;
+  }
+  if (t2 < slab.tMax) {
+    slab.tMax = t2;
+  }
+  return slab.tMin <= slab.tMax;
+}
+
+function raycastOccupiedVoxel(
   world: Pick<VoxelWorld, "width" | "height" | "depth" | "cells" | "inBounds" | "indexOf">,
   ray: Ray3D,
-  options: VoxelRaycastOptions = {},
 ): VoxelRaycastHit | null {
-  const allowPlaneFallback = options.allowPlaneFallback ?? true;
-  const fallbackPlaneY = options.fallbackPlaneY ?? 0;
-
   const { origin, direction } = ray;
   const dx = direction.x;
   const dy = direction.y;
   const dz = direction.z;
 
-  const dirLen = Math.hypot(dx, dy, dz);
-  if (!(dirLen > EPSILON)) {
+  // Slab intersection against world AABB [0, width] x [0, height] x [0, depth].
+  const slab: SlabIntersection = {
+    tMin: 0,
+    tMax: Number.POSITIVE_INFINITY,
+    normalAxis: -1,
+    normalSign: 0,
+  };
+  if (
+    !clipRayToSlab(slab, origin.x, dx, world.width, 0) ||
+    !clipRayToSlab(slab, origin.y, dy, world.height, 1) ||
+    !clipRayToSlab(slab, origin.z, dz, world.depth, 2) ||
+    slab.tMax < 0
+  ) {
     return null;
   }
 
-  // Slab intersection against world AABB [0, width] x [0, height] x [0, depth].
-  let tMin = 0;
-  let tMax = Number.POSITIVE_INFINITY;
-  let entryNx = 0;
-  let entryNy = 0;
-  let entryNz = 0;
-
-  // X slab
-  if (Math.abs(dx) < EPSILON) {
-    if (origin.x < 0 || origin.x > world.width) {
-      return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-    }
-  } else {
-    const invDx = 1 / dx;
-    let tx1 = (0 - origin.x) * invDx;
-    let tx2 = (world.width - origin.x) * invDx;
-    let nx = -1;
-    if (tx1 > tx2) {
-      const tmp = tx1;
-      tx1 = tx2;
-      tx2 = tmp;
-      nx = 1;
-    }
-    if (tx1 > tMin) {
-      tMin = tx1;
-      entryNx = nx;
-      entryNy = 0;
-      entryNz = 0;
-    }
-    if (tx2 < tMax) {
-      tMax = tx2;
-    }
-    if (tMin > tMax) {
-      return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-    }
-  }
-
-  // Y slab
-  if (Math.abs(dy) < EPSILON) {
-    if (origin.y < 0 || origin.y > world.height) {
-      return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-    }
-  } else {
-    const invDy = 1 / dy;
-    let ty1 = (0 - origin.y) * invDy;
-    let ty2 = (world.height - origin.y) * invDy;
-    let ny = -1;
-    if (ty1 > ty2) {
-      const tmp = ty1;
-      ty1 = ty2;
-      ty2 = tmp;
-      ny = 1;
-    }
-    if (ty1 > tMin) {
-      tMin = ty1;
-      entryNx = 0;
-      entryNy = ny;
-      entryNz = 0;
-    }
-    if (ty2 < tMax) {
-      tMax = ty2;
-    }
-    if (tMin > tMax) {
-      return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-    }
-  }
-
-  // Z slab
-  if (Math.abs(dz) < EPSILON) {
-    if (origin.z < 0 || origin.z > world.depth) {
-      return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-    }
-  } else {
-    const invDz = 1 / dz;
-    let tz1 = (0 - origin.z) * invDz;
-    let tz2 = (world.depth - origin.z) * invDz;
-    let nz = -1;
-    if (tz1 > tz2) {
-      const tmp = tz1;
-      tz1 = tz2;
-      tz2 = tmp;
-      nz = 1;
-    }
-    if (tz1 > tMin) {
-      tMin = tz1;
-      entryNx = 0;
-      entryNy = 0;
-      entryNz = nz;
-    }
-    if (tz2 < tMax) {
-      tMax = tz2;
-    }
-    if (tMin > tMax) {
-      return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-    }
-  }
-
-  if (tMax < 0) {
-    return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
-  }
-
   // Nudge entry point slightly inside the volume to resolve boundary ties cleanly.
-  const tStart = tMin > 0 ? tMin + ENTRY_NUDGE : 0;
+  const tStart = slab.tMin > 0 ? slab.tMin + ENTRY_NUDGE : 0;
   const startX = Math.max(0, Math.min(world.width - EPSILON, origin.x + dx * tStart));
   const startY = Math.max(0, Math.min(world.height - EPSILON, origin.y + dy * tStart));
   const startZ = Math.max(0, Math.min(world.depth - EPSILON, origin.z + dz * tStart));
@@ -223,9 +164,9 @@ export function raycastVoxelWorld(
   let tMaxZ =
     stepZ > 0 ? (z + 1 - startZ) / dz : stepZ < 0 ? (startZ - z) / -dz : Number.POSITIVE_INFINITY;
 
-  let nx = entryNx;
-  let ny = entryNy;
-  let nz = entryNz;
+  let nx = slab.normalAxis === 0 ? slab.normalSign : 0;
+  let ny = slab.normalAxis === 1 ? slab.normalSign : 0;
+  let nz = slab.normalAxis === 2 ? slab.normalSign : 0;
   let tTravel = 0;
 
   const maxSteps = world.width + world.height + world.depth + 4;
@@ -272,7 +213,33 @@ export function raycastVoxelWorld(
     }
   }
 
-  return allowPlaneFallback ? intersectHorizontalPlane(world, ray, fallbackPlaneY) : null;
+  return null;
+}
+
+/**
+ * Traverse a 3D ray through `world` using Amanatides & Woo 3D DDA to find the first occupied voxel
+ * and its outward entry face normal. If no occupied voxel is struck and `allowPlaneFallback` is
+ * enabled, falls back to intersecting the horizontal target plane within the world's XZ bounds.
+ */
+export function raycastVoxelWorld(
+  world: Pick<VoxelWorld, "width" | "height" | "depth" | "cells" | "inBounds" | "indexOf">,
+  ray: Ray3D,
+  options: VoxelRaycastOptions = {},
+): VoxelRaycastHit | null {
+  const { direction } = ray;
+  if (!(Math.hypot(direction.x, direction.y, direction.z) > EPSILON)) {
+    return null;
+  }
+
+  const voxelHit = raycastOccupiedVoxel(world, ray);
+  if (voxelHit) {
+    return voxelHit;
+  }
+
+  if (!(options.allowPlaneFallback ?? true)) {
+    return null;
+  }
+  return intersectHorizontalPlane(world, ray, options.fallbackPlaneY ?? 0);
 }
 
 /**
