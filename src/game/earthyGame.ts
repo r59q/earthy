@@ -1,13 +1,12 @@
 import { FixedTimestepLoop, type LoopStats } from "../engine/loop.ts";
-import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
 import {
   type MutableRay3D,
   ThreeVoxelWorldRenderer,
   type VoxelRendererOptions,
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
-import { isMobileMaterial, MaterialId } from "../sim/materials.ts";
+import type { Buggy } from "../sim/buggy.ts";
+import { BRUSH_MATERIALS, isMobileMaterial, MaterialId } from "../sim/materials.ts";
 import {
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
   DEFAULT_DRIVING_COURSE_DEPTH,
@@ -22,7 +21,16 @@ import {
   VoxelWorld,
 } from "../sim/voxelWorld.ts";
 import { OrbitCameraController } from "./cameraController.ts";
-import { DrivingInput } from "./drivingInput.ts";
+import {
+  DriveGameMode,
+  type DriveTelemetry,
+  type GameMode,
+  type GameModeCapabilities,
+  type GameModeContext,
+  type GameModeId,
+  type ResolvedWorldSizeConfig,
+  SandboxGameMode,
+} from "./gameMode.ts";
 import {
   raycastVoxelWorld,
   resolveBrushTarget,
@@ -30,7 +38,11 @@ import {
   type VoxelRaycastHit,
 } from "./voxelRaycast.ts";
 
+export type { DriveTelemetry, GameModeCapabilities, GameModeId };
+
 export interface GameHudSnapshot {
+  mode: GameModeId;
+  capabilities: GameModeCapabilities;
   fps: number;
   activeParticles: number;
   width: number;
@@ -39,7 +51,7 @@ export interface GameHudSnapshot {
   paused: boolean;
   material: MaterialId;
   brushRadius: number;
-  drive: { speed: number; contacts: MaterialId[] } | null;
+  drive: DriveTelemetry | null;
   rendererFallback: string | null;
 }
 
@@ -79,6 +91,9 @@ const DEFAULT_BRUSH_RADIUS = 3;
 const MIN_BRUSH_RADIUS = 1;
 const MAX_BRUSH_RADIUS = 8;
 const HUD_UPDATE_INTERVAL_MS = 120;
+const SHORTCUT_TO_MATERIAL = new Map<string, MaterialId>(
+  BRUSH_MATERIALS.map((spec) => [spec.shortcut, spec.id]),
+);
 
 function currentDevicePixelRatio(): number {
   if (typeof window !== "undefined" && typeof window.devicePixelRatio === "number") {
@@ -95,12 +110,9 @@ export class EarthyGame {
   readonly camera: OrbitCameraController;
 
   private readonly sandboxWorld: VoxelWorld;
-  private readonly driveWorldConfig: {
-    readonly width: number;
-    readonly height: number;
-    readonly depth: number;
-    readonly chunkSize: number;
-  };
+  private readonly modes: Readonly<Record<GameModeId, GameMode>>;
+  private readonly modeContext: GameModeContext;
+  private activeMode: GameMode;
   private activeWorld: VoxelWorld;
 
   private readonly canvas: HTMLCanvasElement;
@@ -109,12 +121,6 @@ export class EarthyGame {
   private readonly stepHz: number;
   private readonly onHudUpdate?: (snapshot: GameHudSnapshot) => void;
   private readonly onRendererFallback?: (reason: string) => void;
-  private drive: {
-    start: BuggyStart;
-    buggy: Buggy;
-    input: DrivingInput;
-    overlay: BuggyMeshOverlay;
-  } | null = null;
 
   private readonly rayScratch: MutableRay3D = {
     origin: { x: 0, y: 0, z: 0 },
@@ -159,7 +165,7 @@ export class EarthyGame {
         : new VoxelWorld(width, height, depth);
     this.activeWorld = this.sandboxWorld;
 
-    this.driveWorldConfig = options.driveWorld
+    const driveWorldConfig: ResolvedWorldSizeConfig = options.driveWorld
       ? {
           width: options.driveWorld.width,
           height: options.driveWorld.height,
@@ -211,9 +217,33 @@ export class EarthyGame {
       );
     }
 
-    this.world.seedDemoScene();
-    this.renderer.frameWorld(this.world);
-    this.camera = new OrbitCameraController(this.world);
+    this.camera = new OrbitCameraController(this.sandboxWorld);
+    this.modes = {
+      sandbox: new SandboxGameMode(this.sandboxWorld),
+      drive: new DriveGameMode(this.sandboxWorld, driveWorldConfig),
+    };
+    this.modeContext = {
+      renderer: this.renderer,
+      camera: this.camera,
+      setWorld: (world) => {
+        if (this.activeWorld === world) {
+          return false;
+        }
+        this.activeWorld = world;
+        return true;
+      },
+      clearInteraction: () => {
+        this.clearInteractionState();
+        this.pointerHovering = false;
+        this.renderer.setBrushPreview?.(null);
+      },
+      notifyHud: () => {
+        this.emitHudSnapshot(0, true);
+      },
+    };
+    this.activeMode = this.modes.sandbox;
+    this.activeMode.enter(this.modeContext);
+    this.renderer.frameWorld(this.activeWorld);
     this.camera.applyTo(this.renderer);
 
     this.loop = new FixedTimestepLoop(
@@ -252,7 +282,8 @@ export class EarthyGame {
     this.loop.stop();
     this.unbindInputEvents();
     this.unbindResizeObserver();
-    this.endSession();
+    this.modeContext.clearInteraction();
+    this.activeMode.exit(this.modeContext);
     this.activeWorld = this.sandboxWorld;
     this.renderer.dispose();
   }
@@ -299,105 +330,107 @@ export class EarthyGame {
     this.emitHudSnapshot(0, true);
   }
 
+  get mode(): GameModeId {
+    return this.activeMode.id;
+  }
+
+  get modeCapabilities(): GameModeCapabilities {
+    return this.activeMode.capabilities;
+  }
+
   get buggy(): Buggy | null {
-    return this.drive?.buggy ?? null;
+    return this.activeMode.buggy;
   }
 
-  toggleDrive(): void {
-    this.loop.setPaused(false);
-    this.loadScene(this.drive ? "demo" : "drive");
-  }
-
-  resetDemo(): void {
-    this.loadScene(this.drive ? "drive" : "demo");
-  }
-
-  clearWorld(): void {
-    this.loadScene("empty");
-  }
-
-  private endSession(): void {
-    this.clearInteractionState();
-    this.pointerHovering = false;
-    this.renderer.setBrushPreview?.(null);
-    if (this.drive) {
-      this.drive.input.dispose();
-      this.renderer.removeOverlay(this.drive.overlay);
-      this.drive = null;
-    }
-  }
-
-  private spawnBuggy(start: BuggyStart): void {
-    this.endSession();
-    const buggy = new Buggy(this.world, start);
-    const overlay = new BuggyMeshOverlay(buggy);
-    this.drive = { start, buggy, input: new DrivingInput(), overlay };
-    this.renderer.addOverlay(overlay);
-    this.camera.followVehicle(buggy.chassis, true);
-  }
-
-  private ensureSceneWorld(scene: "drive" | "demo" | "empty"): boolean {
-    if (scene === "drive") {
-      const cfg = this.driveWorldConfig;
-      if (
-        this.activeWorld.width === cfg.width &&
-        this.activeWorld.height === cfg.height &&
-        this.activeWorld.depth === cfg.depth &&
-        this.activeWorld.chunkSize === cfg.chunkSize
-      ) {
-        return false;
-      }
-      this.activeWorld = new VoxelWorld(
-        cfg.width,
-        cfg.height,
-        cfg.depth,
-        this.sandboxWorld.initialSeed,
-        cfg.chunkSize,
-      );
-      return true;
-    }
-
-    if (this.activeWorld === this.sandboxWorld) {
-      return false;
-    }
-    this.activeWorld = this.sandboxWorld;
-    return true;
-  }
-
-  private loadScene(scene: "drive" | "demo" | "empty"): void {
-    if (this.disposed) {
+  setMode(modeId: GameModeId): void {
+    if (this.disposed || this.activeMode.id === modeId) {
       return;
     }
-    if (scene === "drive") {
-      this.endSession();
-      const switchedWorld = this.ensureSceneWorld("drive");
-      const layout = this.activeWorld.seedDrivingCourse();
-      if (switchedWorld) {
-        this.renderer.frameWorld(this.activeWorld);
-      }
-      this.spawnBuggy(layout.start);
-    } else {
-      const wasDriving = this.drive !== null;
-      if (wasDriving) {
-        this.endSession();
-      }
-      const switchedWorld = this.ensureSceneWorld(scene);
-      if (scene === "demo") {
-        this.activeWorld.seedDemoScene();
-      } else {
-        this.activeWorld.clear();
-      }
-      if (switchedWorld) {
-        this.renderer.frameWorld(this.activeWorld);
-      }
-      if (wasDriving || switchedWorld) {
-        this.camera.configureForWorld(this.activeWorld, true);
-      }
-      this.refreshHoverBrushPreview(false);
-    }
+    this.loop.setPaused(false);
+    this.modeContext.clearInteraction();
+    this.activeMode.exit(this.modeContext);
+    this.activeMode = this.modes[modeId];
+    this.activeMode.enter(this.modeContext);
     this.camera.applyTo(this.renderer);
     this.renderer.render(this.activeWorld, 1);
     this.emitHudSnapshot(0, true);
+  }
+
+  toggleDrive(): void {
+    this.setMode(this.activeMode.id === "drive" ? "sandbox" : "drive");
+  }
+
+  resetDemo(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.clearInteractionState();
+    this.activeMode.reset(this.modeContext);
+    this.refreshHoverBrushPreview(false);
+    this.camera.applyTo(this.renderer);
+    this.renderer.render(this.activeWorld, 1);
+    this.emitHudSnapshot(0, true);
+  }
+
+  clearWorld(): void {
+    if (this.disposed || !this.activeMode.capabilities.clear || !this.activeMode.clear) {
+      return;
+    }
+    this.clearInteractionState();
+    this.activeMode.clear(this.modeContext);
+    this.refreshHoverBrushPreview(false);
+    this.camera.applyTo(this.renderer);
+    this.renderer.render(this.activeWorld, 1);
+    this.emitHudSnapshot(0, true);
+  }
+
+  /**
+   * Dispatch a keyboard shortcut gated by the active game mode's capabilities.
+   * Returns `true` if the active mode handled the key.
+   */
+  handleShortcut(key: string, repeat = false): boolean {
+    if (this.disposed) {
+      return false;
+    }
+
+    const { capabilities } = this.activeMode;
+    if (capabilities.brush) {
+      const mappedMaterial = SHORTCUT_TO_MATERIAL.get(key);
+      if (mappedMaterial !== undefined) {
+        this.setMaterial(mappedMaterial);
+        return true;
+      }
+      if (key === "[" || key === "]") {
+        this.setBrushRadius(this.brushRadius + (key === "[" ? -1 : 1));
+        return true;
+      }
+    }
+
+    switch (key.toLowerCase()) {
+      case " ":
+        if (!repeat) {
+          this.togglePaused();
+        }
+        return true;
+      case ".":
+        this.stepOnce();
+        return true;
+      case "r":
+        this.resetDemo();
+        return true;
+      case "c":
+        if (!capabilities.clear) {
+          return false;
+        }
+        this.clearWorld();
+        return true;
+      case "v":
+      case "0":
+        this.resetView();
+        return true;
+      default:
+        return false;
+    }
   }
 
   /** Smoothly ease (or immediately snap) the camera back to the scene's home view. */
@@ -423,6 +456,7 @@ export class EarthyGame {
 
   private onUpdate(dtSeconds: number): void {
     if (
+      this.activeMode.capabilities.brush &&
       this.interactionMode === "paint" &&
       this.activePointerId !== null &&
       isMobileMaterial(this.selectedMaterial)
@@ -430,18 +464,7 @@ export class EarthyGame {
       this.applyBrushAtClient(this.lastPointerX, this.lastPointerY, false);
     }
     this.world.step(dtSeconds);
-    if (this.drive) {
-      const { buggy, input } = this.drive;
-      buggy.step(input, dtSeconds);
-      if (buggy.chassis.y < 0) {
-        // Off the finite course. Recover the vehicle without rewinding the world.
-        this.spawnBuggy(this.drive.start);
-        this.emitHudSnapshot(0, true);
-      } else {
-        emitBuggyTireSpray(this.world, buggy, input, dtSeconds);
-        this.camera.followVehicle(buggy.chassis);
-      }
-    }
+    this.activeMode.step(this.modeContext, dtSeconds);
   }
 
   private onRender(alpha: number, stats: LoopStats): void {
@@ -464,6 +487,8 @@ export class EarthyGame {
       this.lastHudPushMs = performance.now();
     }
     this.onHudUpdate({
+      mode: this.activeMode.id,
+      capabilities: this.activeMode.capabilities,
       fps,
       activeParticles: this.world.activeParticles,
       width: this.world.width,
@@ -472,12 +497,7 @@ export class EarthyGame {
       paused: this.loop.isPaused,
       material: this.selectedMaterial,
       brushRadius: this.brushRadius,
-      drive: this.drive
-        ? {
-            speed: this.drive.buggy.speed,
-            contacts: this.drive.buggy.wheels.map((wheel) => wheel.material),
-          }
-        : null,
+      drive: this.activeMode.getDriveTelemetry(),
       rendererFallback: this.renderer.isFallback
         ? (this.renderer.fallbackReason ?? "WebGL2 context could not be initialized.")
         : null,
@@ -586,11 +606,12 @@ export class EarthyGame {
       return;
     }
 
+    const { capabilities } = this.activeMode;
     const isOrbitTrigger =
       event.button === 2 ||
       event.button === 1 ||
-      (event.button === 0 && (event.altKey || this.drive !== null));
-    const isPaintTrigger = event.button === 0 && !event.altKey;
+      (event.button === 0 && (event.altKey || capabilities.primaryDragOrbits));
+    const isPaintTrigger = !isOrbitTrigger && event.button === 0 && capabilities.brush;
 
     if (!isOrbitTrigger && !isPaintTrigger) {
       return;
@@ -768,7 +789,7 @@ export class EarthyGame {
 
   private updateBrushPreviewAtClient(clientX: number, clientY: number): void {
     const setPreview = this.renderer.setBrushPreview;
-    if (!setPreview || this.drive) {
+    if (!setPreview || !this.activeMode.capabilities.brush) {
       return;
     }
     const ray = this.renderer.clientToRay(clientX, clientY, this.rayScratch);

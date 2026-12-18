@@ -17,6 +17,15 @@ export interface OrbitCameraState {
   readonly target: Vec3Like;
 }
 
+export interface OrbitCameraPreset {
+  readonly homeAzimuth: number;
+  readonly homeElevation: number;
+  readonly homeDistance: number;
+  readonly homeTarget: Vec3Like;
+  readonly minDistance: number;
+  readonly maxDistance: number;
+}
+
 export interface OrbitCameraOptions {
   /** Horizontal and vertical orbit sensitivity in radians per CSS pixel. */
   rotateSpeed?: number;
@@ -32,7 +41,6 @@ export interface OrbitCameraOptions {
 
 const DEFAULT_HERO_AZIMUTH: number = HERO_CAMERA_FRAMING.azimuth;
 const DEFAULT_HERO_ELEVATION: number = HERO_CAMERA_FRAMING.elevation;
-const DRIVE_AZIMUTH = -0.8;
 const DEFAULT_ROTATE_SPEED = 0.0065;
 const DEFAULT_ZOOM_SPEED = 0.0014;
 const DEFAULT_DAMPING_RATE = 14;
@@ -54,6 +62,24 @@ function nearestEquivalentAngle(current: number, target: number): number {
     diff += TWO_PI;
   }
   return current + diff;
+}
+
+/** Build the default 3/4 hero diorama camera preset for a voxel world's dimensions. */
+export function createWorldCameraPreset(world: WorldDimensions): OrbitCameraPreset {
+  const span = Math.max(world.width, world.height, world.depth, 1);
+  const homeDistance = span * HERO_CAMERA_FRAMING.distanceSpanRatio;
+  return {
+    homeAzimuth: DEFAULT_HERO_AZIMUTH,
+    homeElevation: DEFAULT_HERO_ELEVATION,
+    homeDistance,
+    homeTarget: {
+      x: world.width * 0.5,
+      y: world.height * HERO_CAMERA_FRAMING.targetYRatio,
+      z: world.depth * 0.5,
+    },
+    minDistance: Math.max(10, span * 0.35),
+    maxDistance: Math.max(homeDistance * 1.5, span * 3.2),
+  };
 }
 
 /**
@@ -147,54 +173,45 @@ export class OrbitCameraController {
     );
   }
 
-  /** Recompute default hero framing and zoom limits for the given world dimensions. */
-  configureForWorld(world: WorldDimensions, snap = false): void {
-    const span = Math.max(world.width, world.height, world.depth, 1);
-    this.homeAzimuth = DEFAULT_HERO_AZIMUTH;
-    this.homeElevation = clamp(DEFAULT_HERO_ELEVATION, this.minElevation, this.maxElevation);
-    this.homeDistance = span * HERO_CAMERA_FRAMING.distanceSpanRatio;
-    this.homeTargetX = world.width * 0.5;
-    this.homeTargetY = world.height * HERO_CAMERA_FRAMING.targetYRatio;
-    this.homeTargetZ = world.depth * 0.5;
-
-    this.minDistance = Math.max(10, span * 0.35);
-    this.maxDistance = Math.max(this.homeDistance * 1.5, span * 3.2);
+  /** Apply a mode-defined camera preset (home framing and zoom distance limits). */
+  applyPreset(preset: OrbitCameraPreset, snap = false): void {
+    this.homeAzimuth = preset.homeAzimuth;
+    this.homeElevation = clamp(preset.homeElevation, this.minElevation, this.maxElevation);
+    this.homeDistance = preset.homeDistance;
+    this.homeTargetX = preset.homeTarget.x;
+    this.homeTargetY = preset.homeTarget.y;
+    this.homeTargetZ = preset.homeTarget.z;
+    this.minDistance = preset.minDistance;
+    this.maxDistance = preset.maxDistance;
 
     this.resetView(snap);
   }
 
-  /** Keep the orbit relative to the chassis so dragging and zooming still work in motion. */
-  followVehicle(body: Vec3Like & { heading: number }, initial = false): void {
-    // Orbit azimuth runs from +Z toward +X, opposite the vehicle's heading.
-    const azimuth = DRIVE_AZIMUTH - body.heading;
-    const turn = azimuth - this.homeAzimuth;
+  /** Recompute default hero framing and zoom limits for the given world dimensions. */
+  configureForWorld(world: WorldDimensions, snap = false): void {
+    this.applyPreset(createWorldCameraPreset(world), snap);
+  }
+
+  /** Move the orbit target and home azimuth with a moving subject while preserving user orbit/zoom. */
+  followTarget(target: Vec3Like, homeAzimuth: number): void {
+    const turn = homeAzimuth - this.homeAzimuth;
     if (
-      !initial &&
       turn === 0 &&
-      body.x === this.targetX &&
-      body.y === this.targetY &&
-      body.z === this.targetZ
+      target.x === this.targetX &&
+      target.y === this.targetY &&
+      target.z === this.targetZ
     ) {
       return;
     }
-    this.homeAzimuth = azimuth;
-    this.homeTargetX = body.x;
-    this.homeTargetY = body.y;
-    this.homeTargetZ = body.z;
-    if (initial) {
-      this.minDistance = 5;
-      this.maxDistance = 32;
-      this.homeDistance = 9;
-      this.homeElevation = clamp(0.28, this.minElevation, this.maxElevation);
-      this.resetView(true);
-      return;
-    }
-
+    this.homeAzimuth = homeAzimuth;
+    this.homeTargetX = target.x;
+    this.homeTargetY = target.y;
+    this.homeTargetZ = target.z;
     this.azimuth += turn;
     this.desiredAzimuth += turn;
-    this.targetX = this.desiredTargetX = body.x;
-    this.targetY = this.desiredTargetY = body.y;
-    this.targetZ = this.desiredTargetZ = body.z;
+    this.targetX = this.desiredTargetX = target.x;
+    this.targetY = this.desiredTargetY = target.y;
+    this.targetZ = this.desiredTargetZ = target.z;
     this.dirty = true;
   }
 

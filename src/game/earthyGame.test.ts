@@ -735,9 +735,10 @@ describe("EarthyGame driving course", () => {
     game.toggleDrive();
     expect(mock.overlays.size).toBe(0);
     game.toggleDrive();
+    // Clear is gated out in drive mode, so the live buggy overlay stays mounted.
     game.clearWorld();
-    expect(mock.overlays.size).toBe(0);
-    game.toggleDrive();
+    expect(game.mode).toBe("drive");
+    expect(mock.overlays.size).toBe(1);
     game.dispose();
     expect(mock.overlays.size).toBe(0);
   });
@@ -840,7 +841,7 @@ describe("EarthyGame driving course", () => {
     }
   });
 
-  it("drops held commands on lost focus, reset, exit, clear and disposal", () => {
+  it("drops held commands on lost focus, reset, mode exit, and disposal", () => {
     const { game, snapshots, surface, browser, key } = createDrivingSession();
     const sandboxView = game.camera.current;
     surface.dispatch("pointerdown", { button: 0, pointerId: 2, clientX: 3, clientY: 5 });
@@ -878,11 +879,18 @@ describe("EarthyGame driving course", () => {
     game.stepOnce();
     expect(game.buggy?.speed).toBe(0);
     key("a");
+    // Clear is disallowed in drive mode and leaves the driving session intact.
     game.clearWorld();
+    expect(game.mode).toBe("drive");
+    expect(game.buggy).not.toBeNull();
+    // Exiting back to sandbox drops driving input and enables Clear and painting again.
+    game.setMode("sandbox");
+    expect(game.mode).toBe("sandbox");
     expect(game.buggy).toBeNull();
+    expect(key("a")).toBe(false);
+    game.clearWorld();
     expect(game.world.activeParticles).toBe(0);
     expect(snapshots.at(-1)?.drive).toBeNull();
-    expect(key("a")).toBe(false);
     surface.dispatch("pointerdown", { button: 0, pointerId: 3 });
     expect(surface.canvas.dataset.interaction).toBe("paint");
     game.toggleDrive();
@@ -1046,13 +1054,22 @@ describe("EarthyGame driving course", () => {
         drive: null,
       });
 
-      // Re-enter Drive, then Clear: returns to empty 80x64x80 sandbox ready for painting with no stale input or overlays.
+      // Re-enter Drive: Clear is ignored in drive mode; leaving Drive then Clear returns to an empty 80x64x80 sandbox ready for painting.
       game.toggleDrive();
+      expect(game.mode).toBe("drive");
       expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
       expect(mock.overlays.size).toBe(1);
       expect(key("ArrowUp")).toBe(true);
 
       game.clearWorld();
+      expect(game.mode).toBe("drive");
+      expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
+      expect(game.buggy).not.toBeNull();
+      expect(mock.overlays.size).toBe(1);
+
+      game.setMode("sandbox");
+      game.clearWorld();
+      expect(game.mode).toBe("sandbox");
       expect(game.world).toBe(sandboxWorld);
       expect(game.world.width).toBe(DEFAULT_VOXEL_WORLD_WIDTH);
       expect(game.world.height).toBe(DEFAULT_VOXEL_WORLD_HEIGHT);
@@ -1065,6 +1082,7 @@ describe("EarthyGame driving course", () => {
       expect(game.camera.current).toEqual(sandboxView);
       expect(key("ArrowUp")).toBe(false);
       expect(snapshots.at(-1)).toMatchObject({
+        mode: "sandbox",
         width: DEFAULT_VOXEL_WORLD_WIDTH,
         height: DEFAULT_VOXEL_WORLD_HEIGHT,
         depth: DEFAULT_VOXEL_WORLD_DEPTH,
@@ -1104,6 +1122,99 @@ describe("EarthyGame driving course", () => {
       expect(game.world).toBe(sandboxWorld);
       expect(game.world.boulder).not.toBeNull();
       expect(mock.overlays.size).toBe(0);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("gates keyboard shortcuts and capabilities cleanly by the active game mode", () => {
+    const { game, mock, snapshots } = createDrivingSession();
+    try {
+      // Initial sandbox mode exposes brush and clear capabilities.
+      expect(game.mode).toBe("sandbox");
+      expect(game.modeCapabilities).toEqual({
+        brush: true,
+        clear: true,
+        primaryDragOrbits: false,
+      });
+      expect(snapshots.at(-1)).toMatchObject({
+        mode: "sandbox",
+        capabilities: { brush: true, clear: true, primaryDragOrbits: false },
+      });
+
+      // Sandbox shortcuts select materials, adjust brush radius, clear, reset, pause, step, and reset view.
+      expect(game.handleShortcut("2")).toBe(true);
+      expect(game.material).toBe(MaterialId.Water);
+      expect(game.handleShortcut("]")).toBe(true);
+      expect(game.radius).toBe(4);
+      expect(game.handleShortcut("[")).toBe(true);
+      expect(game.radius).toBe(3);
+
+      expect(game.handleShortcut("c")).toBe(true);
+      expect(game.world.activeParticles).toBe(0);
+      expect(game.handleShortcut("r")).toBe(true);
+      expect(game.world.activeParticles).toBeGreaterThan(0);
+
+      // Space pauses on initial press and ignores key repeats while remaining handled.
+      expect(game.handleShortcut(" ", false)).toBe(true);
+      expect(snapshots.at(-1)?.paused).toBe(true);
+      expect(game.handleShortcut(" ", true)).toBe(true);
+      expect(snapshots.at(-1)?.paused).toBe(true);
+      expect(game.handleShortcut(" ", false)).toBe(true);
+      expect(snapshots.at(-1)?.paused).toBe(false);
+
+      // Enter drive mode: sandbox-only shortcuts (material, brush size, clear) are rejected.
+      game.setMode("drive");
+      expect(game.mode).toBe("drive");
+      expect(game.modeCapabilities).toEqual({
+        brush: false,
+        clear: false,
+        primaryDragOrbits: true,
+      });
+      expect(snapshots.at(-1)).toMatchObject({
+        mode: "drive",
+        capabilities: { brush: false, clear: false, primaryDragOrbits: true },
+      });
+
+      const particlesBeforeBlockedShortcuts = game.world.activeParticles;
+      const buggyBeforeBlockedShortcuts = game.buggy;
+
+      expect(game.handleShortcut("1")).toBe(false);
+      expect(game.handleShortcut("3")).toBe(false);
+      expect(game.handleShortcut("4")).toBe(false);
+      expect(game.handleShortcut("[")).toBe(false);
+      expect(game.handleShortcut("]")).toBe(false);
+      expect(game.handleShortcut("c")).toBe(false);
+      expect(game.handleShortcut("C")).toBe(false);
+
+      expect(game.mode).toBe("drive");
+      expect(game.material).toBe(MaterialId.Water);
+      expect(game.radius).toBe(3);
+      expect(game.world.activeParticles).toBe(particlesBeforeBlockedShortcuts);
+      expect(game.buggy).toBe(buggyBeforeBlockedShortcuts);
+      expect(mock.overlays.size).toBe(1);
+
+      // Shared playback, reset, and camera shortcuts continue to work in drive mode.
+      expect(game.handleShortcut(".")).toBe(true);
+      expect(snapshots.at(-1)?.paused).toBe(true);
+      expect(game.world.tick).toBe(1);
+
+      expect(game.handleShortcut("r")).toBe(true);
+      expect(game.mode).toBe("drive");
+      expect(game.world.tick).toBe(0);
+      expect(game.buggy).not.toBe(buggyBeforeBlockedShortcuts);
+
+      game.camera.orbitByPixels(80, 20);
+      const orbitedAzimuth = game.camera.desired.azimuth;
+      expect(game.handleShortcut("v")).toBe(true);
+      expect(game.camera.desired.azimuth).not.toBe(orbitedAzimuth);
+
+      expect(game.handleShortcut("0")).toBe(true);
+      expect(game.handleShortcut(" ", false)).toBe(true);
+      expect(snapshots.at(-1)?.paused).toBe(false);
+
+      // Unrecognized keys return false.
+      expect(game.handleShortcut("x")).toBe(false);
     } finally {
       game.dispose();
     }
