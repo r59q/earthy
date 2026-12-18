@@ -8,6 +8,7 @@ import {
 import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import { hash3D } from "./prng.ts";
 import type { VoxelDebrisHost, VoxelDebrisSystem } from "./voxelDebris.ts";
+import { normalizeOutwardNormal, scanOccupiedSphereVoxels } from "./voxelSphere.ts";
 import {
   seedStratifiedTerrain,
   type TerrainSeedOptions,
@@ -15,6 +16,32 @@ import {
 } from "./voxelTerrain.ts";
 
 const MAX_IMPACT_RADIUS = 16;
+
+interface BlockingScanScratch {
+  normX: number;
+  normY: number;
+  normZ: number;
+  count: number;
+}
+
+function accumulateUnyieldingVoxel(
+  _x: number,
+  _y: number,
+  _z: number,
+  ox: number,
+  oy: number,
+  oz: number,
+  material: MaterialId,
+  acc: BlockingScanScratch,
+): boolean {
+  if (MATERIALS[material].hardness >= UNYIELDING_HARDNESS) {
+    acc.normX -= ox;
+    acc.normY -= oy;
+    acc.normZ -= oz;
+    acc.count += 1;
+  }
+  return false;
+}
 
 export interface VoxelImpactRequest {
   readonly cellX: number;
@@ -52,6 +79,12 @@ export class VoxelImpactController {
   // Bound scratch references used during `stepBoulder` so `handleBoulderPenetration` allocates nothing per step.
   private stepHost: VoxelImpactHost | null = null;
   private stepDebris: VoxelDebrisSystem | null = null;
+  private readonly blockScan: BlockingScanScratch = {
+    normX: 0,
+    normY: 0,
+    normZ: 0,
+    count: 0,
+  };
 
   get boulder(): Boulder3D | null {
     return this.activeBoulder;
@@ -275,64 +308,23 @@ export class VoxelImpactController {
       return;
     }
 
-    const rSq = radius * radius;
-    const coreMinX = Math.max(0, Math.floor(bx - radius));
-    const coreMaxX = Math.min(host.width - 1, Math.floor(bx + radius));
-    const coreMinY = Math.max(0, Math.floor(by - radius));
-    const coreMaxY = Math.min(host.height - 1, Math.floor(by + radius));
-    const coreMinZ = Math.max(0, Math.floor(bz - radius));
-    const coreMaxZ = Math.min(host.depth - 1, Math.floor(bz + radius));
-
     // Pass 1: unyielding bedrock (Stone) inside the boulder core blocks further penetration.
-    let blockNormX = 0;
-    let blockNormY = 0;
-    let blockNormZ = 0;
-    let blockCount = 0;
+    const blockScan = this.blockScan;
+    blockScan.normX = 0;
+    blockScan.normY = 0;
+    blockScan.normZ = 0;
+    blockScan.count = 0;
 
-    for (let y = coreMinY; y <= coreMaxY; y += 1) {
-      const oy = y + 0.5 - by;
-      const oySq = oy * oy;
-      const yOffset = y * host.strideY;
-      for (let z = coreMinZ; z <= coreMaxZ; z += 1) {
-        const oz = z + 0.5 - bz;
-        const oyzSq = oySq + oz * oz;
-        if (oyzSq > rSq) {
-          continue;
-        }
-        const rowOffset = yOffset + z * host.strideZ;
-        for (let x = coreMinX; x <= coreMaxX; x += 1) {
-          const ox = x + 0.5 - bx;
-          if (ox * ox + oyzSq > rSq) {
-            continue;
-          }
-          const mat = (host.cells[rowOffset + x] ?? MaterialId.Empty) as MaterialId;
-          if (mat !== MaterialId.Empty && MATERIALS[mat].hardness >= UNYIELDING_HARDNESS) {
-            blockNormX -= ox;
-            blockNormY -= oy;
-            blockNormZ -= oz;
-            blockCount += 1;
-          }
-        }
-      }
-    }
+    scanOccupiedSphereVoxels(host, bx, by, bz, radius, accumulateUnyieldingVoxel, blockScan);
 
-    if (blockCount > 0) {
+    if (blockScan.count > 0) {
       out.blocked = true;
-      const normLen = Math.hypot(blockNormX, blockNormY, blockNormZ);
-      if (normLen > 1e-6) {
-        const inv = 1 / normLen;
-        out.normalX = blockNormX * inv;
-        out.normalY = blockNormY * inv;
-        out.normalZ = blockNormZ * inv;
-      } else {
-        out.normalX = 0;
-        out.normalY = 1;
-        out.normalZ = 0;
-      }
+      normalizeOutwardNormal(blockScan.normX, blockScan.normY, blockScan.normZ, out);
       return;
     }
 
     // Pass 2: excavate yieldable core voxels and carve an irregular, layered 3D bowl shock rim.
+    const rSq = radius * radius;
     const speed = Math.hypot(vx, vy, vz);
     const speedFactor = Math.min(1.25, speed / 68);
     const maxShock = Math.min(5.2, speedFactor * (1.7 + radius * 0.68));
