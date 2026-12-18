@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { MATERIALS, MaterialId, type MaterialSpec } from "../sim/materials.ts";
+import { type DisplacedSoilVoxel, launchTireDirt } from "../sim/tireDirt.ts";
 import {
   CLOD_MAX_VOXELS,
   MAX_VOXEL_CLODS,
@@ -476,5 +477,66 @@ describe("debrisInstancer — clod, ejecta, and dust packing & GPU lifecycle", (
     expect(dustMeshDispose).toHaveBeenCalledTimes(1);
     expect(dustGeoDispose).toHaveBeenCalledTimes(1);
     expect(dustMatDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders airborne clods, ejecta, and dust launched from a 20-voxel-scale accelerating tire and hides them after settling", () => {
+    const world = new VoxelWorld(96, 32, 64, 2026);
+    const layout = world.seedDrivingCourse();
+    const sx = Math.floor(layout.start.x);
+    const sy = layout.corridor.surfaceY;
+    const sz = Math.floor(layout.start.z);
+
+    const displaced: DisplacedSoilVoxel[] = [];
+    for (let y = sy; y >= sy - 1; y -= 1) {
+      for (let z = sz - 2; z <= sz + 1; z += 1) {
+        for (let x = sx - 2; x <= sx + 1; x += 1) {
+          const mat = world.get(x, y, z);
+          const shade = world.getShade(x, y, z);
+          world.set(x, y, z, MaterialId.Empty);
+          displaced.push({ x, y, z, material: mat, shade });
+        }
+      }
+    }
+
+    const res = launchTireDirt(world, {
+      wheel: {
+        contactX: layout.start.x,
+        contactY: layout.start.y,
+        contactZ: layout.start.z,
+        contactMaterial: MaterialId.Grass,
+        grounded: true,
+        wheelRadius: 10,
+        wheelHeading: layout.start.heading,
+        speed: 14,
+      },
+      throttle: 1,
+      displaced,
+    });
+    expect(res.launchedCount).toBeGreaterThan(10);
+
+    const overlay = new VoxelDebrisOverlay(DEFAULT_MATERIAL_PALETTE);
+    world.step(1 / 60);
+    overlay.update(world, 0.5);
+
+    expect(overlay.activeClodInstances + overlay.activeEjectaInstances).toBe(
+      world.airborneVoxelCount,
+    );
+    expect(overlay.activeClodInstances).toBeGreaterThan(0);
+    expect(overlay.activeDustInstances).toBeGreaterThan(0);
+    expect(overlay.clodMesh.visible).toBe(true);
+    expect(overlay.dustMesh.visible).toBe(true);
+
+    for (let tick = 0; tick < 300 && world.isSettling; tick += 1) {
+      world.step(1 / 60);
+    }
+    overlay.update(world, 1);
+    expect(overlay.activeClodInstances).toBe(0);
+    expect(overlay.activeEjectaInstances).toBe(0);
+    expect(overlay.activeDustInstances).toBe(0);
+    expect(overlay.clodMesh.visible).toBe(false);
+    expect(overlay.ejectaMesh.visible).toBe(false);
+    expect(overlay.dustMesh.visible).toBe(false);
+
+    overlay.dispose();
   });
 });

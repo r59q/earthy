@@ -9,6 +9,8 @@ import {
   seedDrivingCourse,
 } from "./voxelCourse.ts";
 import {
+  type DirectionalDebrisBatchConfig,
+  type DirectionalDebrisFlushStats,
   type ReadonlyVoxelClodView,
   type ReadonlyVoxelDustView,
   type ReadonlyVoxelEjectaView,
@@ -32,6 +34,8 @@ import type {
 
 export type {
   ChunkBounds,
+  DirectionalDebrisBatchConfig,
+  DirectionalDebrisFlushStats,
   TerrainReadTarget,
   TerrainWriteTarget,
   VoxelDemoOptions,
@@ -181,6 +185,16 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     return this.debris.dustCount;
   }
 
+  /** Total airborne debris voxels deposited back onto the grid since the last clear/reset. */
+  get depositedDebrisVoxelCount(): number {
+    return this.debris.depositedVoxelCount;
+  }
+
+  /** Total airborne debris voxels that exited world bounds or could not be deposited since the last clear/reset. */
+  get exitedDebrisVoxelCount(): number {
+    return this.debris.exitedVoxelCount;
+  }
+
   /** Emit a short-lived visual dust/spray particle into the debris pool without mutating voxels. */
   spawnDust(
     x: number,
@@ -195,6 +209,30 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     maxAge: number,
   ): void {
     this.debris.spawnDust(x, y, z, vx, vy, vz, material, shade, size, maxAge);
+  }
+
+  /** Begin a directional ballistic debris batch without mutating terrain voxels. */
+  beginDirectionalDebrisBatch(config: DirectionalDebrisBatchConfig): void {
+    this.debris.beginDirectionalBatch(config);
+  }
+
+  /**
+   * Add one caller-excavated voxel into the active directional debris batch.
+   * Returns `false` without mutating the terrain grid if the debris pools are full.
+   */
+  addDirectionalDebrisVoxel(
+    x: number,
+    y: number,
+    z: number,
+    material: MaterialId,
+    shade: number,
+  ): boolean {
+    return this.debris.tryAddDirectionalVoxel(this, x, y, z, material, shade);
+  }
+
+  /** Finalize and launch all clods assembled during the active directional debris batch. */
+  flushDirectionalDebrisBatch(out?: DirectionalDebrisFlushStats): DirectionalDebrisFlushStats {
+    return this.debris.flushDirectionalBatch(this, out);
   }
 
   /** True while impact ejecta, clods, dust, rim slumping, or post-contact boulder settling is active. */
