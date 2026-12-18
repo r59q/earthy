@@ -265,14 +265,7 @@ export function packEjectaInstances(
     const shade = (ejecta.shade[i] ?? 0) & 3;
 
     // Distinct finer grit scale compared to chunky multi-voxel clods (swap-remove invariant).
-    let scale: number;
-    if (mat === MaterialId.Water) {
-      scale = 0.58 + shade * 0.03;
-    } else if (mat === MaterialId.Sand) {
-      scale = 0.64 + shade * 0.03;
-    } else {
-      scale = 0.72 + shade * 0.045;
-    }
+    const scale = palette.ejectaScale(mat, shade);
 
     const ax = px * 0.55 + py * 0.31 + shade * 0.7;
     const ay = py * 0.48 + pz * 0.52 + mat * 0.5;
