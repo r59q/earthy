@@ -3,7 +3,11 @@ import type { Boulder3DState } from "../sim/boulder3d.ts";
 import { MaterialId } from "../sim/materials.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
-import type { VoxelSceneContext, VoxelSceneOverlay } from "./voxelRenderer.ts";
+import type {
+  MutableVoxelRendererStats,
+  VoxelSceneContext,
+  VoxelSceneOverlay,
+} from "./voxelRenderer.ts";
 
 /** Minimal structural boulder snapshot needed for smooth interpolated 3D rendering. */
 export interface BoulderPoseSource {
@@ -465,6 +469,10 @@ export class BoulderMeshOverlay implements VoxelSceneOverlay {
     this.mesh.position.set(pose.x, pose.y, pose.z);
     this.mesh.quaternion.set(pose.qx, pose.qy, pose.qz, pose.qw);
     this.mesh.scale.setScalar(pose.radius);
+  }
+
+  collectStats(stats: MutableVoxelRendererStats): void {
+    stats.boulderVisible = this.mesh.visible;
   }
 
   dispose(): void {
