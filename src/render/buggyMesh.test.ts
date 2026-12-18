@@ -118,7 +118,7 @@ function expectVec3Close(actual: THREE.Vector3, expected: { x: number; y: number
 
 describe("BuggyMeshOverlay", () => {
   it("applies chassis angles in local order and poses upright wheels at their live hubs", () => {
-    const world = new VoxelWorld(48, 16, 24);
+    const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
     const buggy = new Buggy(world, world.seedDrivingCourse().start);
     const overlay = new BuggyMeshOverlay(buggy);
     for (let i = 0; i < 30; i++) {
@@ -145,7 +145,7 @@ describe("BuggyMeshOverlay", () => {
   });
 
   it("unmounts all parts and frees the shared wheel, axle, and chassis resources once", () => {
-    const world = new VoxelWorld(48, 16, 24);
+    const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
     const overlay = new BuggyMeshOverlay(new Buggy(world, world.seedDrivingCourse().start));
     const overlayRoot = new THREE.Group();
     overlay.attach({

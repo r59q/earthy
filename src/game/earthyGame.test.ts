@@ -11,7 +11,7 @@ import type {
   VoxelSceneOverlay,
   VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-import { Buggy, type BuggyStart, type DrivingCommand } from "../sim/buggy.ts";
+import { BUGGY_WHEEL_RADIUS, Buggy } from "../sim/buggy.ts";
 import { MaterialId } from "../sim/materials.ts";
 import {
   BUGGY_PLANNING_ENVELOPE,
@@ -697,19 +697,26 @@ function createDrivingSession() {
   const surface = createMockCanvas();
   const mock = createMockRenderer();
   const snapshots: GameHudSnapshot[] = [];
+  const driveWorld = { width: 300, height: 24, depth: 120, chunkSize: 16 };
+  const seed = 777;
   const game = new EarthyGame({
     canvas: surface.canvas,
-    width: 60,
-    height: 20,
-    depth: 24,
+    width: 32,
+    height: 24,
+    depth: 32,
+    driveWorld,
     stepHz: 50,
-    seed: 777,
+    seed,
     renderer: mock.renderer,
     onHudUpdate: (snapshot) => snapshots.push(snapshot),
   });
   game.start();
-  const { width, height, depth, initialSeed } = game.world;
-  const layout = computeDrivingCourseLayout(width, height, depth, initialSeed);
+  const layout = computeDrivingCourseLayout(
+    driveWorld.width,
+    driveWorld.height,
+    driveWorld.depth,
+    seed,
+  );
 
   function key(key: string, type = "keydown", repeat = false): boolean {
     const event = Object.assign(new Event(type, { cancelable: true }), { key, repeat });
@@ -727,13 +734,19 @@ describe("EarthyGame driving course", () => {
       game.toggleDrive();
       const original = game.buggy;
       key("s");
-      for (let time = 0; time <= 4000 && game.buggy === original; time += 20) {
+      for (let time = 0; time <= 6000 && game.buggy === original; time += 20) {
         runFrame(time);
       }
       expect(game.buggy).not.toBe(original);
       expect(game.world.tick).toBeGreaterThan(50);
       expect(mock.overlays.size).toBe(1);
       expect(snapshots.at(-1)?.drive?.speed).toBe(0);
+      expect(snapshots.at(-1)?.drive?.contacts).toEqual([
+        MaterialId.Grass,
+        MaterialId.Grass,
+        MaterialId.Grass,
+        MaterialId.Grass,
+      ]);
       game.stepOnce();
       expect(game.buggy?.chassis.x).toBe(layout.start.x);
       expect(game.buggy?.speed).toBe(0);
@@ -805,6 +818,12 @@ describe("EarthyGame driving course", () => {
       expect(buggy?.wheels).toEqual(reference.wheels);
       expect(mock.renderCalls.at(-1)?.alpha).toBe(1);
       expect(snapshots.at(-1)?.drive?.speed).toBe(reference.speed);
+      expect(snapshots.at(-1)?.drive?.contacts).toEqual([
+        MaterialId.Grass,
+        MaterialId.Grass,
+        MaterialId.Grass,
+        MaterialId.Grass,
+      ]);
       key("ArrowUp", "keyup");
       key("ArrowLeft", "keyup");
       key("b");
@@ -823,7 +842,7 @@ describe("EarthyGame driving course", () => {
   });
 
   it("follows both live axle transitions with orbit, zoom and view reset available", () => {
-    const { game, mock, layout, surface, runFrame, key } = createDrivingSession();
+    const { game, mock, snapshots, layout, surface, runFrame, key } = createDrivingSession();
     try {
       game.toggleDrive();
       const buggy = game.buggy;
@@ -862,6 +881,7 @@ describe("EarthyGame driving course", () => {
       key("a");
       game.stepOnce();
       expect(game.camera.current.azimuth).toBeCloseTo(home.azimuth - buggy.chassis.heading);
+      expect(snapshots.at(-1)?.drive?.contacts).toEqual(buggy.wheels.map((w) => w.material));
     } finally {
       game.dispose();
     }
@@ -1017,12 +1037,17 @@ describe("EarthyGame driving course", () => {
       expect(mock.overlays.size).toBe(1);
       expect(game.buggy?.chassis.x).toBe(expectedDriveLayout.start.x);
       expect(game.buggy?.chassis.z).toBe(expectedDriveLayout.start.z);
+      expect(game.buggy?.wheels.every((wheel) => wheel.radius === BUGGY_WHEEL_RADIUS)).toBe(true);
+      expect(game.buggy?.wheels.every((wheel) => wheel.grounded)).toBe(true);
       expect(snapshots.at(-1)).toMatchObject({
         width: DEFAULT_DRIVING_COURSE_WIDTH,
         height: DEFAULT_DRIVING_COURSE_HEIGHT,
         depth: DEFAULT_DRIVING_COURSE_DEPTH,
+        drive: {
+          speed: 0,
+          contacts: [MaterialId.Grass, MaterialId.Grass, MaterialId.Grass, MaterialId.Grass],
+        },
       });
-      expect(snapshots.at(-1)?.drive).not.toBeNull();
 
       // Verify Grass, Sand, Stone sections exist on the expanded world.
       for (const section of expectedDriveLayout.sections) {
@@ -1246,47 +1271,8 @@ describe("EarthyGame driving course", () => {
     }
   });
 
-  it("scales drive camera and mesh for target 20-voxel tires, supports moving/paused/post-respawn orbit and zoom, and restores sandbox framing", () => {
+  it("scales drive camera and mesh for the 20-voxel-tire buggy, supports moving/paused/post-respawn orbit and zoom, and restores sandbox framing", () => {
     const scale = BUGGY_PLANNING_ENVELOPE.tireDiameter / 1.2;
-
-    class ScaledTestBuggy extends Buggy {
-      private readonly groundY: number;
-
-      constructor(world: VoxelWorld, start: BuggyStart) {
-        super(world, start);
-        this.groundY = start.y;
-        for (const wheel of this.wheels) {
-          const mutable = wheel as { radius: number; forward: number; right: number };
-          mutable.radius *= scale;
-          mutable.forward *= scale;
-          mutable.right *= scale;
-        }
-        this.syncScaledPose(false);
-      }
-
-      override step(command: DrivingCommand, dtSeconds = 1 / 60): void {
-        const prevX = this.chassis.x;
-        const prevZ = this.chassis.z;
-        super.step(command, dtSeconds);
-        this.chassis.x = prevX + (this.chassis.x - prevX) * scale;
-        this.chassis.z = prevZ + (this.chassis.z - prevZ) * scale;
-        this.syncScaledPose(this.chassis.y < 0);
-      }
-
-      private syncScaledPose(dropped: boolean): void {
-        const cos = Math.cos(this.chassis.heading);
-        const sin = Math.sin(this.chassis.heading);
-        const baseY = dropped ? this.chassis.y : this.groundY;
-        if (!dropped) {
-          this.chassis.y = this.groundY + 1.1 * scale;
-        }
-        for (const wheel of this.wheels) {
-          wheel.x = this.chassis.x + wheel.forward * cos - wheel.right * sin;
-          wheel.z = this.chassis.z + wheel.forward * sin + wheel.right * cos;
-          wheel.y = baseY + wheel.radius;
-        }
-      }
-    }
 
     const { runFrame } = stubAnimationFrames();
     const browser = Object.assign(new EventTarget(), { document: new EventTarget() });
@@ -1299,7 +1285,6 @@ describe("EarthyGame driving course", () => {
       seed: 0x517cc1b7,
       stepHz: 50,
       renderer: mock.renderer,
-      createBuggy: (world, start) => new ScaledTestBuggy(world, start),
     });
 
     function key(keyName: string, type = "keydown"): void {

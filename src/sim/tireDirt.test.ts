@@ -876,9 +876,9 @@ describe("Tire dirt launch — exact accounting, edge cases, pool pressure, clea
 
   it("replays bit-for-bit identically for equal seeds, wheel inputs, and fixed ticks", () => {
     const runReplay = () => {
-      const world = new VoxelWorld(96, 32, 64, 1337);
+      const world = new VoxelWorld(300, 32, 120, 1337, 16);
       const layout = world.seedDrivingCourse();
-      const buggy = new Buggy(world, layout.start);
+      const buggy = new Buggy(world, { ...layout.start, x: layout.start.x + 30 });
       const command = { throttle: 1, steer: 0.35, brake: 0 };
 
       const snapshots: Array<{
