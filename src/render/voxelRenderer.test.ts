@@ -198,17 +198,31 @@ describe("ThreeVoxelWorldRenderer — fallback, camera hooks, ray unprojection, 
     const overlayA: VoxelSceneOverlay = {
       attach: vi.fn(),
       update: vi.fn(),
+      collectStats(stats) {
+        stats.boulderVisible = true;
+        stats.activeClodInstances = 5;
+      },
       dispose: vi.fn(),
     };
     const overlayB: VoxelSceneOverlay = {
       update: vi.fn(),
+      collectStats(stats) {
+        stats.activeDustInstances = 3;
+      },
       dispose: vi.fn(),
     };
 
     renderer.addOverlay(overlayA);
     renderer.addOverlay(overlayB);
+    expect(renderer.stats.boulderVisible).toBe(true);
+    expect(renderer.stats.activeClodInstances).toBe(5);
+    expect(renderer.stats.activeDustInstances).toBe(3);
+
     renderer.removeOverlay(overlayA);
     expect(overlayA.dispose).toHaveBeenCalledTimes(1);
+    expect(renderer.stats.boulderVisible).toBe(false);
+    expect(renderer.stats.activeClodInstances).toBe(0);
+    expect(renderer.stats.activeDustInstances).toBe(3);
 
     renderer.dispose();
     expect(overlayB.dispose).toHaveBeenCalledTimes(1);
