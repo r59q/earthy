@@ -710,38 +710,51 @@ export class EarthyGame {
     }
   }
 
+  private raycastBrushAtClient(
+    clientX: number,
+    clientY: number,
+  ): { target: VoxelCoord; kind: VoxelRaycastHit["kind"] } | null {
+    const ray = this.renderer.clientToRay(clientX, clientY, this.rayScratch);
+    if (!ray) {
+      this.renderer.setBrushPreview?.(null);
+      return null;
+    }
+
+    const material = this.selectedMaterial;
+    const hit = raycastVoxelWorld(this.world, ray, {
+      allowPlaneFallback: material !== MaterialId.Empty,
+      fallbackPlaneY: 0,
+    });
+    if (!hit) {
+      this.renderer.setBrushPreview?.(null);
+      return null;
+    }
+
+    const target = resolveBrushTarget(hit, material);
+    this.pushBrushPreview(target);
+    return { target, kind: hit.kind };
+  }
+
   private applyBrushAtClient(
     clientX: number,
     clientY: number,
     interpolateStroke: boolean,
   ): boolean {
-    const ray = this.renderer.clientToRay(clientX, clientY, this.rayScratch);
-    if (!ray) {
-      return false;
-    }
-
-    const material = this.selectedMaterial;
-    const isErase = material === MaterialId.Empty;
-    const hit = raycastVoxelWorld(this.world, ray, {
-      allowPlaneFallback: !isErase,
-      fallbackPlaneY: 0,
-    });
-
-    if (!hit) {
+    const brushHit = this.raycastBrushAtClient(clientX, clientY);
+    if (!brushHit) {
       this.lastStrokeTarget = null;
       this.lastStrokeKind = null;
-      this.renderer.setBrushPreview?.(null);
       return false;
     }
 
-    const target = resolveBrushTarget(hit, material);
-    this.pushBrushPreview(target);
+    const { target, kind } = brushHit;
+    const material = this.selectedMaterial;
     const maxStrokeJump = Math.max(24, this.brushRadius * 6);
 
     if (
       interpolateStroke &&
       this.lastStrokeTarget !== null &&
-      this.lastStrokeKind === hit.kind &&
+      this.lastStrokeKind === kind &&
       Math.hypot(
         target.x - this.lastStrokeTarget.x,
         target.y - this.lastStrokeTarget.y,
@@ -763,7 +776,7 @@ export class EarthyGame {
     }
 
     this.lastStrokeTarget = target;
-    this.lastStrokeKind = hit.kind;
+    this.lastStrokeKind = kind;
     return true;
   }
 
@@ -781,25 +794,10 @@ export class EarthyGame {
   }
 
   private updateBrushPreviewAtClient(clientX: number, clientY: number): void {
-    const setPreview = this.renderer.setBrushPreview;
-    if (!setPreview || !this.activeMode.capabilities.brush) {
+    if (!this.renderer.setBrushPreview || !this.activeMode.capabilities.brush) {
       return;
     }
-    const ray = this.renderer.clientToRay(clientX, clientY, this.rayScratch);
-    if (!ray) {
-      setPreview.call(this.renderer, null);
-      return;
-    }
-    const material = this.selectedMaterial;
-    const hit = raycastVoxelWorld(this.world, ray, {
-      allowPlaneFallback: material !== MaterialId.Empty,
-      fallbackPlaneY: 0,
-    });
-    if (!hit) {
-      setPreview.call(this.renderer, null);
-      return;
-    }
-    this.pushBrushPreview(resolveBrushTarget(hit, material));
+    this.raycastBrushAtClient(clientX, clientY);
   }
 
   private refreshHoverBrushPreview(renderIfPaused = true): void {

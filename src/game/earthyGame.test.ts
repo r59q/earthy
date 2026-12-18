@@ -660,6 +660,30 @@ describe("EarthyGame — 3D session controller", () => {
     dispatch("pointerleave", {});
     expect(mock.brushPreviews.at(-1)).toBeNull();
 
+    // Missing all voxels while erasing clears the preview during both hover and paint strokes.
+    mock.setClientRayResolver(() => ({
+      origin: { x: 1.5, y: 20, z: 1.5 },
+      direction: { x: 0, y: -1, z: 0 },
+    }));
+    dispatch("pointermove", { pointerId: 1, clientX: 40, clientY: 40 });
+    expect(mock.brushPreviews.at(-1)).toBeNull();
+    dispatch("pointerdown", { pointerId: 3, button: 0, clientX: 40, clientY: 40, altKey: false });
+    expect(mock.brushPreviews.at(-1)).toBeNull();
+    dispatch("pointerup", { pointerId: 3, button: 0, clientX: 40, clientY: 40, altKey: false });
+
+    // Null ray from renderer also clears an active brush preview.
+    game.setMaterial(MaterialId.Sand);
+    mock.setClientRayResolver(() => ({
+      origin: { x: 10.5, y: 20, z: 10.5 },
+      direction: { x: 0, y: -1, z: 0 },
+    }));
+    dispatch("pointermove", { pointerId: 1, clientX: 200, clientY: 150 });
+    expect(mock.brushPreviews.at(-1)?.material).toBe(MaterialId.Sand);
+
+    mock.setClientRayResolver(() => null);
+    dispatch("pointermove", { pointerId: 1, clientX: 200, clientY: 150 });
+    expect(mock.brushPreviews.at(-1)).toBeNull();
+
     game.dispose();
   });
 });

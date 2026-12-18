@@ -105,4 +105,95 @@ describe("3D voxel DDA raycaster & fallback plane", () => {
     });
     expect(missOutside).toBeNull();
   });
+
+  it("computes accurate AABB entry normals across all six world boundary faces", () => {
+    const world = new VoxelWorld(8, 8, 8, 1, 8);
+    world.set(0, 4, 4, MaterialId.Stone);
+    world.set(7, 4, 4, MaterialId.Stone);
+    world.set(4, 0, 4, MaterialId.Stone);
+    world.set(4, 7, 4, MaterialId.Stone);
+    world.set(4, 4, 0, MaterialId.Stone);
+    world.set(4, 4, 7, MaterialId.Stone);
+
+    const cases = [
+      {
+        origin: { x: -4, y: 4.5, z: 4.5 },
+        direction: { x: 1, y: 0, z: 0 },
+        voxel: { x: 0, y: 4, z: 4 },
+        normal: { x: -1, y: 0, z: 0 },
+      },
+      {
+        origin: { x: 12, y: 4.5, z: 4.5 },
+        direction: { x: -1, y: 0, z: 0 },
+        voxel: { x: 7, y: 4, z: 4 },
+        normal: { x: 1, y: 0, z: 0 },
+      },
+      {
+        origin: { x: 4.5, y: -4, z: 4.5 },
+        direction: { x: 0, y: 1, z: 0 },
+        voxel: { x: 4, y: 0, z: 4 },
+        normal: { x: 0, y: -1, z: 0 },
+      },
+      {
+        origin: { x: 4.5, y: 12, z: 4.5 },
+        direction: { x: 0, y: -1, z: 0 },
+        voxel: { x: 4, y: 7, z: 4 },
+        normal: { x: 0, y: 1, z: 0 },
+      },
+      {
+        origin: { x: 4.5, y: 4.5, z: -4 },
+        direction: { x: 0, y: 0, z: 1 },
+        voxel: { x: 4, y: 4, z: 0 },
+        normal: { x: 0, y: 0, z: -1 },
+      },
+      {
+        origin: { x: 4.5, y: 4.5, z: 12 },
+        direction: { x: 0, y: 0, z: -1 },
+        voxel: { x: 4, y: 4, z: 7 },
+        normal: { x: 0, y: 0, z: 1 },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const hit = raycastVoxelWorld(world, {
+        origin: testCase.origin,
+        direction: testCase.direction,
+      });
+      expect(hit?.kind).toBe("voxel");
+      expect(hit?.voxel).toEqual(testCase.voxel);
+      expect(hit?.normal).toEqual(testCase.normal);
+    }
+  });
+
+  it("handles degenerate rays and axis-parallel rays outside the world slabs", () => {
+    const world = new VoxelWorld(8, 8, 8, 1, 8);
+    world.set(4, 4, 4, MaterialId.Stone);
+
+    expect(
+      raycastVoxelWorld(world, {
+        origin: { x: 4.5, y: 4.5, z: 4.5 },
+        direction: { x: 0, y: 0, z: 0 },
+      }),
+    ).toBeNull();
+
+    // Parallel to X and outside [0, width].
+    expect(
+      raycastVoxelWorld(
+        world,
+        {
+          origin: { x: -2, y: 4.5, z: 4.5 },
+          direction: { x: 0, y: -1, z: 0 },
+        },
+        { allowPlaneFallback: true },
+      ),
+    ).toBeNull();
+
+    // Parallel to Z and outside [0, depth], pointing horizontally.
+    expect(
+      raycastVoxelWorld(world, {
+        origin: { x: 4.5, y: 4.5, z: 12 },
+        direction: { x: -1, y: 0, z: 0 },
+      }),
+    ).toBeNull();
+  });
 });
