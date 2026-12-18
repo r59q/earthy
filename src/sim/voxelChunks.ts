@@ -7,6 +7,29 @@ export interface ChunkBounds {
   readonly maxZ: number;
 }
 
+interface ChunkActivityBuffer {
+  readonly chunks: Uint8Array;
+  readonly layerCounts: Uint16Array;
+  total: number;
+}
+
+function createActivityBuffer(chunkCount: number, chunksY: number): ChunkActivityBuffer {
+  return {
+    chunks: new Uint8Array(chunkCount),
+    layerCounts: new Uint16Array(chunksY),
+    total: 0,
+  };
+}
+
+function clearActivityBuffer(buffer: ChunkActivityBuffer): void {
+  if (buffer.total === 0) {
+    return;
+  }
+  buffer.chunks.fill(0);
+  buffer.layerCounts.fill(0);
+  buffer.total = 0;
+}
+
 /**
  * Tracks dirty (render-mesh rebuild) and double-buffered active (cellular simulation)
  * 3D chunks for a {@link VoxelWorld} using flat typed arrays with zero hot-loop allocations.
@@ -24,12 +47,8 @@ export class VoxelChunkTracker {
   private readonly dirtyChunks: Uint8Array;
   private dirtyChunkTotal = 0;
 
-  private activeChunks: Uint8Array;
-  private nextActiveChunks: Uint8Array;
-  private activeLayerCounts: Uint16Array;
-  private nextActiveLayerCounts: Uint16Array;
-  private activeChunkTotal = 0;
-  private nextActiveChunkTotal = 0;
+  private currentActivity: ChunkActivityBuffer;
+  private nextActivity: ChunkActivityBuffer;
   private lastStepVisitedChunkCount = 0;
 
   constructor(width: number, height: number, depth: number, chunkSize: number) {
@@ -43,10 +62,8 @@ export class VoxelChunkTracker {
     this.chunkCount = this.chunksX * this.chunksY * this.chunksZ;
 
     this.dirtyChunks = new Uint8Array(this.chunkCount);
-    this.activeChunks = new Uint8Array(this.chunkCount);
-    this.nextActiveChunks = new Uint8Array(this.chunkCount);
-    this.activeLayerCounts = new Uint16Array(this.chunksY);
-    this.nextActiveLayerCounts = new Uint16Array(this.chunksY);
+    this.currentActivity = createActivityBuffer(this.chunkCount, this.chunksY);
+    this.nextActivity = createActivityBuffer(this.chunkCount, this.chunksY);
   }
 
   get dirtyChunkCount(): number {
@@ -54,7 +71,7 @@ export class VoxelChunkTracker {
   }
 
   get activeChunkCount(): number {
-    return this.activeChunkTotal;
+    return this.currentActivity.total;
   }
 
   get lastStepVisitedChunks(): number {
@@ -63,12 +80,12 @@ export class VoxelChunkTracker {
 
   /** Read-only view of the current tick's active chunk bitmap (used by cellular sweeps). */
   get currentActiveChunks(): Uint8Array {
-    return this.activeChunks;
+    return this.currentActivity.chunks;
   }
 
   /** Read-only view of the current tick's active chunk count per `cy` layer. */
   get currentActiveLayerCounts(): Uint16Array {
-    return this.activeLayerCounts;
+    return this.currentActivity.layerCounts;
   }
 
   inChunkBounds(cx: number, cy: number, cz: number): boolean {
@@ -106,7 +123,7 @@ export class VoxelChunkTracker {
     if (!this.inChunkBounds(cx, cy, cz)) {
       return false;
     }
-    return this.activeChunks[this.chunkIndexOf(cx, cy, cz)] !== 0;
+    return this.currentActivity.chunks[this.chunkIndexOf(cx, cy, cz)] !== 0;
   }
 
   markChunkDirty(cx: number, cy: number, cz: number): void {
@@ -228,68 +245,12 @@ export class VoxelChunkTracker {
 
   /** Wake chunks in the current-tick active set around `(x, y, z)`. */
   wakeCurrentForVoxel(x: number, y: number, z: number, horizontalMargin: number): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
-    const hMargin = Math.min(horizontalMargin, cs);
-
-    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
-    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
-    const minCy = ly === 0 && cy > 0 ? cy - 1 : cy;
-    const maxCy = ly === cs - 1 && cy + 1 < this.chunksY ? cy + 1 : cy;
-    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
-    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
-
-    for (let ny = minCy; ny <= maxCy; ny += 1) {
-      for (let nz = minCz; nz <= maxCz; nz += 1) {
-        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
-        for (let nx = minCx; nx <= maxCx; nx += 1) {
-          const idx = rowBase + nx;
-          if (this.activeChunks[idx] === 0) {
-            this.activeChunks[idx] = 1;
-            this.activeLayerCounts[ny] = (this.activeLayerCounts[ny] ?? 0) + 1;
-            this.activeChunkTotal += 1;
-          }
-        }
-      }
-    }
+    this.wakeBufferForVoxel(this.currentActivity, x, y, z, horizontalMargin);
   }
 
   /** Wake chunks in the next-tick active set around `(x, y, z)`. */
   wakeNextForVoxel(x: number, y: number, z: number, horizontalMargin: number): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
-    const hMargin = Math.min(horizontalMargin, cs);
-
-    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
-    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
-    const minCy = ly === 0 && cy > 0 ? cy - 1 : cy;
-    const maxCy = ly === cs - 1 && cy + 1 < this.chunksY ? cy + 1 : cy;
-    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
-    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
-
-    for (let ny = minCy; ny <= maxCy; ny += 1) {
-      for (let nz = minCz; nz <= maxCz; nz += 1) {
-        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
-        for (let nx = minCx; nx <= maxCx; nx += 1) {
-          const idx = rowBase + nx;
-          if (this.nextActiveChunks[idx] === 0) {
-            this.nextActiveChunks[idx] = 1;
-            this.nextActiveLayerCounts[ny] = (this.nextActiveLayerCounts[ny] ?? 0) + 1;
-            this.nextActiveChunkTotal += 1;
-          }
-        }
-      }
-    }
+    this.wakeBufferForVoxel(this.nextActivity, x, y, z, horizontalMargin);
   }
 
   /** Reset visited count at the start of a simulation step. */
@@ -299,31 +260,58 @@ export class VoxelChunkTracker {
 
   /** Record how many active chunks were visited and swap double-buffered active sets. */
   finishCellularStep(): void {
-    this.lastStepVisitedChunkCount = this.activeChunkTotal;
+    this.lastStepVisitedChunkCount = this.currentActivity.total;
 
-    const prevActive = this.activeChunks;
-    this.activeChunks = this.nextActiveChunks;
-    this.nextActiveChunks = prevActive;
-    this.nextActiveChunks.fill(0);
-
-    const prevLayers = this.activeLayerCounts;
-    this.activeLayerCounts = this.nextActiveLayerCounts;
-    this.nextActiveLayerCounts = prevLayers;
-    this.nextActiveLayerCounts.fill(0);
-
-    this.activeChunkTotal = this.nextActiveChunkTotal;
-    this.nextActiveChunkTotal = 0;
+    const previous = this.currentActivity;
+    this.currentActivity = this.nextActivity;
+    this.nextActivity = previous;
+    clearActivityBuffer(this.nextActivity);
   }
 
   /** Clear all active chunk tracking state (called on world clear). */
   resetActivity(): void {
-    this.activeChunks.fill(0);
-    this.nextActiveChunks.fill(0);
-    this.activeLayerCounts.fill(0);
-    this.nextActiveLayerCounts.fill(0);
-    this.activeChunkTotal = 0;
-    this.nextActiveChunkTotal = 0;
+    clearActivityBuffer(this.currentActivity);
+    clearActivityBuffer(this.nextActivity);
     this.lastStepVisitedChunkCount = 0;
+  }
+
+  private wakeBufferForVoxel(
+    buffer: ChunkActivityBuffer,
+    x: number,
+    y: number,
+    z: number,
+    horizontalMargin: number,
+  ): void {
+    const cs = this.chunkSize;
+    const cx = Math.floor(x / cs);
+    const cy = Math.floor(y / cs);
+    const cz = Math.floor(z / cs);
+    const lx = x - cx * cs;
+    const ly = y - cy * cs;
+    const lz = z - cz * cs;
+    const hMargin = Math.min(horizontalMargin, cs);
+
+    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
+    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
+    const minCy = ly === 0 && cy > 0 ? cy - 1 : cy;
+    const maxCy = ly === cs - 1 && cy + 1 < this.chunksY ? cy + 1 : cy;
+    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
+    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
+
+    const { chunks, layerCounts } = buffer;
+    for (let ny = minCy; ny <= maxCy; ny += 1) {
+      for (let nz = minCz; nz <= maxCz; nz += 1) {
+        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
+        for (let nx = minCx; nx <= maxCx; nx += 1) {
+          const idx = rowBase + nx;
+          if (chunks[idx] === 0) {
+            chunks[idx] = 1;
+            layerCounts[ny] = (layerCounts[ny] ?? 0) + 1;
+            buffer.total += 1;
+          }
+        }
+      }
+    }
   }
 
   private markChunkDirtyUnchecked(cx: number, cy: number, cz: number): void {
