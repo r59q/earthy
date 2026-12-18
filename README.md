@@ -26,7 +26,7 @@ Select **Drive buggy** to load the course. Hold **W** to drive straight from gra
 | `S` / `↓`               | Reverse                   |
 | `A` / `←` and `D` / `→` | Steer left and right      |
 
-Brush controls apply only in the sandbox. Playback and view controls work in both scenes.
+Brush and clear controls apply only in the sandbox. Playback and view controls work in both scenes.
 
 | Input                                       | Action                                      |
 | ------------------------------------------- | ------------------------------------------- |
@@ -39,7 +39,7 @@ Brush controls apply only in the sandbox. Playback and view controls work in bot
 | `Space`                                     | Pause or resume simulation                  |
 | `.`                                         | Step forward one simulation tick            |
 | `R`                                         | Restart the drive or boulder drop           |
-| `C`                                         | Clear the world and return to the sandbox   |
+| `C`                                         | Clear the sandbox world                     |
 
 ## Scripts
 

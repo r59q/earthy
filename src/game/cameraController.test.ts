@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { HERO_CAMERA_FRAMING } from "../render/voxelRenderer.ts";
-import { OrbitCameraController } from "./cameraController.ts";
+import {
+  createWorldCameraPreset,
+  OrbitCameraController,
+  type OrbitCameraPreset,
+} from "./cameraController.ts";
 
 describe("OrbitCameraController", () => {
   it("initializes to hero diorama framing and smoothly damps orbit/zoom inputs", () => {
@@ -91,5 +95,57 @@ describe("OrbitCameraController", () => {
     controller.orbitByPixels(150, -30);
     controller.resetView(true);
     expect(controller.current.azimuth).toBeCloseTo(homeAzimuth, 5);
+  });
+
+  it("applies mode camera presets and follows a moving target while preserving user orbit and zoom", () => {
+    const world = { width: 80, height: 64, depth: 80 };
+    const controller = new OrbitCameraController(world);
+    const sandboxPreset = createWorldCameraPreset(world);
+    const sandboxBounds = controller.bounds;
+
+    const customPreset: OrbitCameraPreset = {
+      homeAzimuth: -0.8,
+      homeElevation: 0.28,
+      homeDistance: 9,
+      homeTarget: { x: 12, y: 4, z: 20 },
+      minDistance: 5,
+      maxDistance: 32,
+    };
+
+    controller.applyPreset(customPreset, true);
+    expect(controller.current).toEqual({
+      azimuth: -0.8,
+      elevation: 0.28,
+      distance: 9,
+      target: { x: 12, y: 4, z: 20 },
+    });
+    expect(controller.bounds).toMatchObject({ minDistance: 5, maxDistance: 32 });
+
+    // User orbits and zooms relative to the followed target.
+    controller.orbitByPixels(40, -10);
+    controller.zoomByDelta(-120, 0);
+    const desiredOffset = controller.desired.azimuth - customPreset.homeAzimuth;
+    const desiredDistance = controller.desired.distance;
+
+    // Target translates and rotates; camera carries the user's orbit and zoom offset along.
+    controller.followTarget({ x: 18, y: 4.5, z: 22 }, -1.1);
+    expect(controller.current.target).toEqual({ x: 18, y: 4.5, z: 22 });
+    expect(controller.desired.target).toEqual({ x: 18, y: 4.5, z: 22 });
+    expect(controller.desired.azimuth).toBeCloseTo(-1.1 + desiredOffset, 6);
+    expect(controller.desired.distance).toBeCloseTo(desiredDistance, 6);
+
+    // Reset view snaps to the updated followed home pose.
+    controller.resetView(true);
+    expect(controller.current).toEqual({
+      azimuth: -1.1,
+      elevation: 0.28,
+      distance: 9,
+      target: { x: 18, y: 4.5, z: 22 },
+    });
+
+    // Switching back to the world preset restores sandbox framing and bounds.
+    controller.applyPreset(sandboxPreset, true);
+    expect(controller.bounds).toEqual(sandboxBounds);
+    expect(controller.current.distance).toBeCloseTo(sandboxPreset.homeDistance, 5);
   });
 });
