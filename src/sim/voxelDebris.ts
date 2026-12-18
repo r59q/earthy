@@ -1,4 +1,5 @@
 import type { Boulder3D } from "./boulder3d.ts";
+import { CARDINAL_PERMS, DIAGONAL_PERMS, PERM_INDICES } from "./directions.ts";
 import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import {
   type BallisticLaunchResult,
@@ -89,62 +90,6 @@ export interface VoxelDebrisHost {
   clearDebrisVoxel(x: number, y: number, z: number, idx: number): void;
   wasUpdatedThisTick(idx: number): boolean;
 }
-
-const PERM_INDICES: readonly (readonly [number, number, number, number])[] = [
-  [0, 1, 2, 3],
-  [0, 1, 3, 2],
-  [0, 2, 1, 3],
-  [0, 2, 3, 1],
-  [0, 3, 1, 2],
-  [0, 3, 2, 1],
-  [1, 0, 2, 3],
-  [1, 0, 3, 2],
-  [1, 2, 0, 3],
-  [1, 2, 3, 0],
-  [1, 3, 0, 2],
-  [1, 3, 2, 0],
-  [2, 0, 1, 3],
-  [2, 0, 3, 1],
-  [2, 1, 0, 3],
-  [2, 1, 3, 0],
-  [2, 3, 0, 1],
-  [2, 3, 1, 0],
-  [3, 0, 1, 2],
-  [3, 0, 2, 1],
-  [3, 1, 0, 2],
-  [3, 1, 2, 0],
-  [3, 2, 0, 1],
-  [3, 2, 1, 0],
-];
-
-function buildOffsetPermutations(
-  offsets: readonly (readonly [dx: number, dz: number])[],
-): Int8Array {
-  const table = new Int8Array(PERM_INDICES.length * 8);
-  let cursor = 0;
-  for (const perm of PERM_INDICES) {
-    for (const dirIndex of perm) {
-      const offset = offsets[dirIndex];
-      table[cursor++] = offset?.[0] ?? 0;
-      table[cursor++] = offset?.[1] ?? 0;
-    }
-  }
-  return table;
-}
-
-const CARDINAL_PERMS = buildOffsetPermutations([
-  [1, 0],
-  [-1, 0],
-  [0, 1],
-  [0, -1],
-]);
-
-const DIAGONAL_PERMS = buildOffsetPermutations([
-  [1, 1],
-  [-1, 1],
-  [1, -1],
-  [-1, -1],
-]);
 
 /**
  * Build a precomputed 3D local deposit search table sorted by proximity and
