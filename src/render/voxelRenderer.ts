@@ -1,12 +1,13 @@
 import * as THREE from "three";
 import type { MaterialId } from "../sim/materials.ts";
+import { clampAlpha } from "../sim/quat.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
   DEFAULT_VOXEL_WORLD_HEIGHT,
   DEFAULT_VOXEL_WORLD_WIDTH,
   type VoxelWorld,
 } from "../sim/voxelWorld.ts";
-import { BoulderMeshOverlay, clampRenderAlpha } from "./boulderMesh.ts";
+import { BoulderMeshOverlay } from "./boulderMesh.ts";
 import { VoxelDebrisOverlay } from "./debrisInstancer.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import { BrushPreviewOverlay, BuildPlateOverlay } from "./sceneOverlays.ts";
@@ -434,7 +435,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
 
     this.chunkStore?.sync(world, this.elapsedSeconds);
 
-    const clampedAlpha = clampRenderAlpha(alpha);
+    const clampedAlpha = clampAlpha(alpha);
     for (const overlay of this.overlays) {
       overlay.update(world, clampedAlpha, this.elapsedSeconds);
     }

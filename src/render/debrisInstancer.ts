@@ -1,6 +1,12 @@
 import * as THREE from "three";
 import { MaterialId } from "../sim/materials.ts";
 import {
+  clampAlpha,
+  createIdentityQuat,
+  interpolateQuaternion,
+  type MutableQuat,
+} from "../sim/quat.ts";
+import {
   CLOD_MAX_VOXELS,
   MAX_VOXEL_CLODS,
   MAX_VOXEL_DUST,
@@ -10,7 +16,6 @@ import {
   type ReadonlyVoxelEjectaView,
 } from "../sim/voxelDebris.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
-import { clampRenderAlpha } from "./boulderMesh.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import type {
   MutableVoxelRendererStats,
@@ -21,12 +26,14 @@ import type {
 /** Pre-allocated instance capacity for all constituent sub-voxels across active multi-voxel clods. */
 export const MAX_CLOD_VOXEL_INSTANCES = MAX_VOXEL_CLODS * CLOD_MAX_VOXELS;
 
-const EPSILON = 1e-8;
 /** Slight plump overlap so adjacent sub-voxels in a tumbling clod weld seamlessly without cracks. */
 const CLOD_OFFSET_SCALE = 1.02;
 const CLOD_CUBE_SCALE = 1.05;
 const DUST_SCALE_GAIN = 1.35;
 const DUST_RISE_FRACTION = 0.18;
+
+/** Pre-allocated scratch quaternion reused across synchronous `packClodInstances` calls. */
+const clodQuatScratch: MutableQuat = createIdentityQuat();
 
 /**
  * Write a column-major 4x4 transform matrix (`scale * R_z(az) * R_y(ay) * R_x(ax)` + translation)
@@ -101,7 +108,7 @@ export function packClodInstances(
     return 0;
   }
 
-  const t = clampRenderAlpha(alpha);
+  const t = clampAlpha(alpha);
   const lut = palette.linearRgbLut;
   const stride = clods.maxVoxelsPerClod;
   let written = 0;
@@ -119,42 +126,22 @@ export function packClodInstances(
     const cy = py0 + ((clods.y[c] ?? py0) - py0) * t;
     const cz = pz0 + ((clods.z[c] ?? pz0) - pz0) * t;
 
-    // Shortest-arc normalized linear interpolation (NLERP) for tumbling clod orientation.
-    const aqx = clods.previousQx[c] ?? 0;
-    const aqy = clods.previousQy[c] ?? 0;
-    const aqz = clods.previousQz[c] ?? 0;
-    const aqw = clods.previousQw[c] ?? 1;
-
-    let bqx = clods.qx[c] ?? 0;
-    let bqy = clods.qy[c] ?? 0;
-    let bqz = clods.qz[c] ?? 0;
-    let bqw = clods.qw[c] ?? 1;
-
-    const dot = aqx * bqx + aqy * bqy + aqz * bqz + aqw * bqw;
-    if (dot < 0) {
-      bqx = -bqx;
-      bqy = -bqy;
-      bqz = -bqz;
-      bqw = -bqw;
-    }
-
-    let qx = aqx + (bqx - aqx) * t;
-    let qy = aqy + (bqy - aqy) * t;
-    let qz = aqz + (bqz - aqz) * t;
-    let qw = aqw + (bqw - aqw) * t;
-    const qLen = Math.hypot(qx, qy, qz, qw);
-    if (qLen > EPSILON) {
-      const invLen = 1 / qLen;
-      qx *= invLen;
-      qy *= invLen;
-      qz *= invLen;
-      qw *= invLen;
-    } else {
-      qx = 0;
-      qy = 0;
-      qz = 0;
-      qw = 1;
-    }
+    const q = interpolateQuaternion(
+      clods.previousQx[c] ?? 0,
+      clods.previousQy[c] ?? 0,
+      clods.previousQz[c] ?? 0,
+      clods.previousQw[c] ?? 1,
+      clods.qx[c] ?? 0,
+      clods.qy[c] ?? 0,
+      clods.qz[c] ?? 0,
+      clods.qw[c] ?? 1,
+      t,
+      clodQuatScratch,
+    );
+    const qx = q.qx;
+    const qy = q.qy;
+    const qz = q.qz;
+    const qw = q.qw;
 
     const xx = qx * qx;
     const yy = qy * qy;
@@ -254,7 +241,7 @@ export function packEjectaInstances(
     return 0;
   }
 
-  const t = clampRenderAlpha(alpha);
+  const t = clampAlpha(alpha);
   const lut = palette.linearRgbLut;
 
   for (let i = 0; i < count; i += 1) {
@@ -304,7 +291,7 @@ export function packDustInstances(
     return 0;
   }
 
-  const t = clampRenderAlpha(alpha);
+  const t = clampAlpha(alpha);
   const lut = palette.linearRgbLut;
   let written = 0;
 
@@ -535,7 +522,7 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
       return;
     }
 
-    const t = clampRenderAlpha(alpha);
+    const t = clampAlpha(alpha);
 
     const clods = world.clods;
     const clodInstances =

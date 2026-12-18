@@ -1,6 +1,13 @@
 import * as THREE from "three";
-import type { Boulder3DState } from "../sim/boulder3d.ts";
+import type { Boulder3DState, Boulder3DTransform } from "../sim/boulder3d.ts";
 import { MaterialId } from "../sim/materials.ts";
+import {
+  clampAlpha,
+  interpolatePose,
+  interpolateQuaternion,
+  type MutableQuat,
+  type PoseSnapshot,
+} from "../sim/quat.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import type {
@@ -9,44 +16,23 @@ import type {
   VoxelSceneOverlay,
 } from "./voxelRenderer.ts";
 
+export {
+  clampAlpha as clampRenderAlpha,
+  interpolateQuaternion,
+  type MutableQuat as MutableQuatLike,
+};
+
 /** Minimal structural boulder snapshot needed for smooth interpolated 3D rendering. */
-export interface BoulderPoseSource {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-  readonly previousX: number;
-  readonly previousY: number;
-  readonly previousZ: number;
-  readonly qx: number;
-  readonly qy: number;
-  readonly qz: number;
-  readonly qw: number;
-  readonly previousQx: number;
-  readonly previousQy: number;
-  readonly previousQz: number;
-  readonly previousQw: number;
+export interface BoulderPoseSource extends PoseSnapshot {
   readonly radius: number;
   readonly state: Boulder3DState;
+  /** Optional rigid-body interpolator (provided by {@link Boulder3D}) reused when present. */
+  interpolate?(alpha: number, out: Boulder3DTransform): Boulder3DTransform;
 }
 
 /** Reusable mutable render pose written by {@link sampleBoulderRenderPose} without heap allocation. */
-export interface BoulderRenderPose {
+export interface BoulderRenderPose extends Boulder3DTransform {
   visible: boolean;
-  x: number;
-  y: number;
-  z: number;
-  qx: number;
-  qy: number;
-  qz: number;
-  qw: number;
-  radius: number;
-}
-
-export interface MutableQuatLike {
-  qx: number;
-  qy: number;
-  qz: number;
-  qw: number;
 }
 
 export interface SculptedBoulderOptions {
@@ -73,116 +59,7 @@ const CLEAVAGE_PLANES: readonly (readonly [number, number, number, number, numbe
   [-0.51, -0.71, -0.48, 0.84, 0.42],
 ];
 
-const SLERP_LINEAR_THRESHOLD = 0.9995;
 const EPSILON = 1e-8;
-
-/** Clamp render interpolation `alpha` into `[0, 1]`, defaulting to `1` for `undefined` or `NaN`. */
-export function clampRenderAlpha(alpha = 1): number {
-  if (Number.isNaN(alpha)) {
-    return 1;
-  }
-  if (alpha <= 0) {
-    return 0;
-  }
-  if (alpha >= 1) {
-    return 1;
-  }
-  return alpha;
-}
-
-/**
- * Compute shortest-arc spherical linear interpolation (SLERP) between two quaternions
- * `(ax, ay, az, aw)` and `(bx, by, bz, bw)` at `t` in `[0, 1]`, writing a normalized
- * unit quaternion into `out` with zero heap allocations.
- */
-export function interpolateQuaternion(
-  ax: number,
-  ay: number,
-  az: number,
-  aw: number,
-  bx: number,
-  by: number,
-  bz: number,
-  bw: number,
-  t: number,
-  out: MutableQuatLike,
-): MutableQuatLike {
-  // Normalize inputs so non-unit or degenerate quaternions never corrupt the output.
-  const aLen = Math.hypot(ax, ay, az, aw);
-  let nax = 0;
-  let nay = 0;
-  let naz = 0;
-  let naw = 1;
-  if (aLen > EPSILON) {
-    const invA = 1 / aLen;
-    nax = ax * invA;
-    nay = ay * invA;
-    naz = az * invA;
-    naw = aw * invA;
-  }
-
-  const bLen = Math.hypot(bx, by, bz, bw);
-  let nbx = 0;
-  let nby = 0;
-  let nbz = 0;
-  let nbw = 1;
-  if (bLen > EPSILON) {
-    const invB = 1 / bLen;
-    nbx = bx * invB;
-    nby = by * invB;
-    nbz = bz * invB;
-    nbw = bw * invB;
-  }
-
-  const u = clampRenderAlpha(t);
-  let dot = nax * nbx + nay * nby + naz * nbz + naw * nbw;
-  if (dot < 0) {
-    dot = -dot;
-    nbx = -nbx;
-    nby = -nby;
-    nbz = -nbz;
-    nbw = -nbw;
-  }
-
-  let rx: number;
-  let ry: number;
-  let rz: number;
-  let rw: number;
-
-  if (dot >= SLERP_LINEAR_THRESHOLD) {
-    rx = nax + (nbx - nax) * u;
-    ry = nay + (nby - nay) * u;
-    rz = naz + (nbz - naz) * u;
-    rw = naw + (nbw - naw) * u;
-  } else {
-    const clampedDot = Math.min(dot, 1);
-    const theta = Math.acos(clampedDot);
-    const sinTheta = Math.sin(theta);
-    const invSin = sinTheta > EPSILON ? 1 / sinTheta : 1;
-    const w0 = Math.sin((1 - u) * theta) * invSin;
-    const w1 = Math.sin(u * theta) * invSin;
-    rx = nax * w0 + nbx * w1;
-    ry = nay * w0 + nby * w1;
-    rz = naz * w0 + nbz * w1;
-    rw = naw * w0 + nbw * w1;
-  }
-
-  const rLen = Math.hypot(rx, ry, rz, rw);
-  if (rLen > EPSILON) {
-    const invR = 1 / rLen;
-    out.qx = rx * invR;
-    out.qy = ry * invR;
-    out.qz = rz * invR;
-    out.qw = rw * invR;
-  } else {
-    out.qx = 0;
-    out.qy = 0;
-    out.qz = 0;
-    out.qw = 1;
-  }
-
-  return out;
-}
 
 /** Create a zero-initialized mutable {@link BoulderRenderPose} scratch record. */
 export function createBoulderRenderPose(): BoulderRenderPose {
@@ -201,8 +78,10 @@ export function createBoulderRenderPose(): BoulderRenderPose {
 
 /**
  * Sample the smoothly interpolated 3D render pose for `boulder` at frame `alpha`.
- * Hides cleanly when `boulder` is `null`/`undefined`, in the `"exited"` state, or has
- * non-positive radius. Performs zero heap allocations.
+ * Delegates to `boulder.interpolate` when available (e.g., {@link Boulder3D}) and falls back
+ * to the shared {@link interpolatePose} helper for plain snapshots. Hides cleanly when `boulder`
+ * is `null`/`undefined`, in the `"exited"` state, or has non-positive radius. Performs zero
+ * heap allocations.
  */
 export function sampleBoulderRenderPose(
   boulder: BoulderPoseSource | null | undefined,
@@ -214,25 +93,14 @@ export function sampleBoulderRenderPose(
     return out;
   }
 
-  const t = clampRenderAlpha(alpha);
+  const t = clampAlpha(alpha);
   out.visible = true;
-  out.x = boulder.previousX + (boulder.x - boulder.previousX) * t;
-  out.y = boulder.previousY + (boulder.y - boulder.previousY) * t;
-  out.z = boulder.previousZ + (boulder.z - boulder.previousZ) * t;
-  out.radius = boulder.radius;
-
-  interpolateQuaternion(
-    boulder.previousQx,
-    boulder.previousQy,
-    boulder.previousQz,
-    boulder.previousQw,
-    boulder.qx,
-    boulder.qy,
-    boulder.qz,
-    boulder.qw,
-    t,
-    out,
-  );
+  if (boulder.interpolate) {
+    boulder.interpolate(t, out);
+  } else {
+    interpolatePose(boulder, t, out);
+    out.radius = boulder.radius;
+  }
 
   return out;
 }
