@@ -1,8 +1,120 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { Buggy } from "../sim/buggy.ts";
+import { BUGGY_PLANNING_ENVELOPE } from "../sim/voxelCourse.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
-import { BuggyMeshOverlay } from "./buggyMesh.ts";
+import { BuggyMeshOverlay, type BuggyPoseSource, type BuggyWheelPose } from "./buggyMesh.ts";
+
+interface RepresentativePoseParams {
+  readonly radius: number;
+  readonly wheelbase: number;
+  readonly track: number;
+  readonly rideHeight: number;
+  readonly x?: number;
+  readonly groundY?: number;
+  readonly z?: number;
+  readonly heading?: number;
+  readonly steering?: number;
+  readonly roll?: number;
+  readonly pitchSlope?: number;
+  readonly bankSlope?: number;
+}
+
+/**
+ * Construct a representative kinematic pose obeying the same conventions as `Buggy`
+ * (heading about -Y, pitch about local +Z, bank about local -X, upright world-space hubs).
+ */
+function createRepresentativePose(params: RepresentativePoseParams): {
+  pose: BuggyPoseSource;
+  groundHeights: readonly [number, number, number, number];
+} {
+  const x = params.x ?? 56.5;
+  const groundY = params.groundY ?? 14;
+  const z = params.z ?? 96;
+  const heading = params.heading ?? 0;
+  const steering = params.steering ?? 0;
+  const roll = params.roll ?? 0;
+  const pitchSlope = params.pitchSlope ?? 0;
+  const bankSlope = params.bankSlope ?? 0;
+
+  const cos = Math.cos(heading);
+  const sin = Math.sin(heading);
+  const halfWb = params.wheelbase * 0.5;
+  const halfTrack = params.track * 0.5;
+  const offsets: readonly [number, number, boolean][] = [
+    [halfWb, -halfTrack, true],
+    [halfWb, halfTrack, true],
+    [-halfWb, -halfTrack, false],
+    [-halfWb, halfTrack, false],
+  ];
+
+  const groundHeights: [number, number, number, number] = [0, 0, 0, 0];
+  const wheels: BuggyWheelPose[] = offsets.map(([forward, right, isFront], index) => {
+    const wheelGroundY = groundY + forward * pitchSlope + right * bankSlope;
+    groundHeights[index] = wheelGroundY;
+    return {
+      x: x + forward * cos - right * sin,
+      y: wheelGroundY + params.radius,
+      z: z + forward * sin + right * cos,
+      radius: params.radius,
+      forward,
+      right,
+      steering: isFront ? steering : 0,
+      roll,
+    };
+  });
+
+  const avgGroundY =
+    (groundHeights[0] + groundHeights[1] + groundHeights[2] + groundHeights[3]) * 0.25;
+  const [fl, fr, rl, rr] = wheels as [
+    BuggyWheelPose,
+    BuggyWheelPose,
+    BuggyWheelPose,
+    BuggyWheelPose,
+  ];
+  const pitch = Math.atan2(fl.y + fr.y - (rl.y + rr.y), 2 * params.wheelbase);
+  const bank = Math.atan2(fr.y + rr.y - (fl.y + rl.y), 2 * params.track);
+
+  return {
+    pose: {
+      chassis: {
+        x,
+        y: avgGroundY + params.rideHeight,
+        z,
+        heading,
+        pitch,
+        bank,
+      },
+      wheels,
+    },
+    groundHeights,
+  };
+}
+
+function getAxleWorldEndpoints(axle: THREE.Mesh): [THREE.Vector3, THREE.Vector3] {
+  axle.updateWorldMatrix(true, false);
+  const left = new THREE.Vector3(0, 0, -0.5).applyMatrix4(axle.matrixWorld);
+  const right = new THREE.Vector3(0, 0, 0.5).applyMatrix4(axle.matrixWorld);
+  return [left, right];
+}
+
+function getMeshWorldMinY(mesh: THREE.Mesh): number {
+  mesh.updateWorldMatrix(true, false);
+  const pos = mesh.geometry.getAttribute("position");
+  const v = new THREE.Vector3();
+  let minY = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < pos.count; i += 1) {
+    v.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+    if (v.y < minY) minY = v.y;
+  }
+  return minY;
+}
+
+function expectVec3Close(actual: THREE.Vector3, expected: { x: number; y: number; z: number }) {
+  expect(actual.x).toBeCloseTo(expected.x, 4);
+  expect(actual.y).toBeCloseTo(expected.y, 4);
+  expect(actual.z).toBeCloseTo(expected.z, 4);
+}
 
 describe("BuggyMeshOverlay", () => {
   it("applies chassis angles in local order and poses upright wheels at their live hubs", () => {
@@ -32,7 +144,7 @@ describe("BuggyMeshOverlay", () => {
     overlay.dispose();
   });
 
-  it("unmounts all parts and frees the shared wheel geometry and material once", () => {
+  it("unmounts all parts and frees the shared wheel, axle, and chassis resources once", () => {
     const world = new VoxelWorld(48, 16, 24);
     const overlay = new BuggyMeshOverlay(new Buggy(world, world.seedDrivingCourse().start));
     const overlayRoot = new THREE.Group();
@@ -44,14 +156,219 @@ describe("BuggyMeshOverlay", () => {
     expect(overlayRoot.children).toHaveLength(5);
     const tire = overlay.wheels[0]?.geometry;
     if (!tire) throw new Error("Missing wheel geometry");
+    const axleGeo = overlay.axles[0].geometry;
+    expect(overlay.axles[1].geometry).toBe(axleGeo);
     const disposeTire = vi.spyOn(tire, "dispose");
+    const disposeAxle = vi.spyOn(axleGeo, "dispose");
     const disposeBody = vi.spyOn(overlay.chassis.geometry, "dispose");
     const disposeMaterial = vi.spyOn(overlay.chassis.material, "dispose");
     overlay.dispose();
     overlay.dispose();
     expect(overlayRoot.children).toHaveLength(0);
+    expect(overlay.chassis.children).toHaveLength(0);
     expect(disposeTire).toHaveBeenCalledTimes(1);
+    expect(disposeAxle).toHaveBeenCalledTimes(1);
     expect(disposeBody).toHaveBeenCalledTimes(1);
     expect(disposeMaterial).toHaveBeenCalledTimes(1);
+  });
+
+  it("scales chassis and axles proportionally from baseline 1.2-voxel tires to 20-voxel target tires", () => {
+    const scale = BUGGY_PLANNING_ENVELOPE.tireDiameter / 1.2;
+    const baseline = createRepresentativePose({
+      radius: 0.6,
+      wheelbase: 3,
+      track: 2,
+      rideHeight: 1.1,
+    });
+    const target = createRepresentativePose({
+      radius: BUGGY_PLANNING_ENVELOPE.tireDiameter * 0.5,
+      wheelbase: BUGGY_PLANNING_ENVELOPE.wheelbase,
+      track: BUGGY_PLANNING_ENVELOPE.track,
+      rideHeight: 1.1 * scale,
+    });
+
+    const baseOverlay = new BuggyMeshOverlay(baseline.pose);
+    const targetOverlay = new BuggyMeshOverlay(target.pose);
+    try {
+      expect(baseOverlay.dimensions.scaleX).toBeCloseTo(1, 5);
+      expect(baseOverlay.dimensions.scaleY).toBeCloseTo(1, 5);
+      expect(baseOverlay.dimensions.bodyScaleZ).toBeCloseTo(1, 5);
+
+      expect(targetOverlay.dimensions.scaleX).toBeCloseTo(scale, 5);
+      expect(targetOverlay.dimensions.scaleY).toBeCloseTo(scale, 5);
+      expect(targetOverlay.dimensions.bodyScaleZ).toBeCloseTo(scale, 5);
+      expect(targetOverlay.dimensions.bodyOffsetY).toBeCloseTo(0, 5);
+
+      baseOverlay.chassis.geometry.computeBoundingBox();
+      targetOverlay.chassis.geometry.computeBoundingBox();
+      const baseSize = baseOverlay.chassis.geometry.boundingBox?.getSize(new THREE.Vector3());
+      const targetSize = targetOverlay.chassis.geometry.boundingBox?.getSize(new THREE.Vector3());
+      if (!baseSize || !targetSize) throw new Error("Missing chassis bounding box");
+
+      expect(targetSize.x / baseSize.x).toBeCloseTo(scale, 4);
+      expect(targetSize.y / baseSize.y).toBeCloseTo(scale, 4);
+      expect(targetSize.z / baseSize.z).toBeCloseTo(scale, 4);
+
+      // Chassis body stays clear of inner tire treads while spanning the scaled wheelbase.
+      const innerTireFaceZ =
+        BUGGY_PLANNING_ENVELOPE.track * 0.5 - 0.4 * (BUGGY_PLANNING_ENVELOPE.tireDiameter * 0.5);
+      expect(targetSize.z * 0.5).toBeLessThan(innerTireFaceZ);
+      expect(targetSize.x).toBeGreaterThan(BUGGY_PLANNING_ENVELOPE.wheelbase);
+      expect(targetSize.x).toBeLessThan(BUGGY_PLANNING_ENVELOPE.length);
+
+      // Axles connect all four wheel hubs cleanly at both scales.
+      for (const [overlay, pose] of [
+        [baseOverlay, baseline.pose],
+        [targetOverlay, target.pose],
+      ] as const) {
+        const [fl, fr, rl, rr] = pose.wheels as [
+          BuggyWheelPose,
+          BuggyWheelPose,
+          BuggyWheelPose,
+          BuggyWheelPose,
+        ];
+        const [frontLeft, frontRight] = getAxleWorldEndpoints(overlay.axles[0]);
+        const [rearLeft, rearRight] = getAxleWorldEndpoints(overlay.axles[1]);
+        expectVec3Close(frontLeft, fl);
+        expectVec3Close(frontRight, fr);
+        expectVec3Close(rearLeft, rl);
+        expectVec3Close(rearRight, rr);
+      }
+    } finally {
+      baseOverlay.dispose();
+      targetOverlay.dispose();
+    }
+  });
+
+  it.each([
+    {
+      label: "baseline (1.2-voxel tires)",
+      radius: 0.6,
+      wheelbase: 3,
+      track: 2,
+      rideHeight: 1.1,
+    },
+    {
+      label: "target (20-voxel tires)",
+      radius: BUGGY_PLANNING_ENVELOPE.tireDiameter * 0.5,
+      wheelbase: BUGGY_PLANNING_ENVELOPE.wheelbase,
+      track: BUGGY_PLANNING_ENVELOPE.track,
+      rideHeight: (1.1 * BUGGY_PLANNING_ENVELOPE.tireDiameter) / 1.2,
+    },
+  ])(
+    "preserves axle hub alignment and upright tire contact through turning, rolling, pitching, and banking at $label",
+    ({ radius, wheelbase, track, rideHeight }) => {
+      const scenarios = [
+        {
+          name: "level turn",
+          heading: 0.75,
+          steering: 0.45,
+          roll: 2.3,
+          pitchSlope: 0,
+          bankSlope: 0,
+        },
+        {
+          name: "pitch climb",
+          heading: 0.2,
+          steering: 0,
+          roll: 1.4,
+          pitchSlope: 0.22,
+          bankSlope: 0,
+        },
+        {
+          name: "side bank",
+          heading: -0.6,
+          steering: -0.3,
+          roll: 3.1,
+          pitchSlope: 0,
+          bankSlope: 0.25,
+        },
+        {
+          name: "combined turn + slope + bank",
+          heading: 1.15,
+          steering: 0.5,
+          roll: -1.8,
+          pitchSlope: -0.18,
+          bankSlope: 0.2,
+        },
+      ];
+
+      const initial = createRepresentativePose({ radius, wheelbase, track, rideHeight });
+      const overlay = new BuggyMeshOverlay(initial.pose);
+      try {
+        for (const scenario of scenarios) {
+          const next = createRepresentativePose({
+            radius,
+            wheelbase,
+            track,
+            rideHeight,
+            ...scenario,
+          });
+          Object.assign(initial.pose.chassis, next.pose.chassis);
+          for (let i = 0; i < initial.pose.wheels.length; i += 1) {
+            const targetWheel = initial.pose.wheels[i];
+            const sourceWheel = next.pose.wheels[i];
+            if (targetWheel && sourceWheel) {
+              Object.assign(targetWheel, sourceWheel);
+            }
+          }
+          overlay.update();
+
+          const [fl, fr, rl, rr] = initial.pose.wheels as [
+            BuggyWheelPose,
+            BuggyWheelPose,
+            BuggyWheelPose,
+            BuggyWheelPose,
+          ];
+          const [frontLeft, frontRight] = getAxleWorldEndpoints(overlay.axles[0]);
+          const [rearLeft, rearRight] = getAxleWorldEndpoints(overlay.axles[1]);
+          expectVec3Close(frontLeft, fl);
+          expectVec3Close(frontRight, fr);
+          expectVec3Close(rearLeft, rl);
+          expectVec3Close(rearRight, rr);
+
+          // Upright tire contact: lowest actual mesh vertex stays right on the supporting ground plane.
+          for (const [i, wheel] of initial.pose.wheels.entries()) {
+            const mesh = overlay.wheels[i];
+            if (!mesh) throw new Error(`Missing wheel mesh ${i}`);
+            const minY = getMeshWorldMinY(mesh);
+            const groundY = next.groundHeights[i] ?? 0;
+            // Tread lugs have outer radius ~0.995..1.0005 of wheel.radius across the 20-lug perimeter.
+            expect(Math.abs(minY - groundY)).toBeLessThan(radius * 0.02);
+            expect(mesh.position.y - wheel.radius).toBeCloseTo(groundY, 5);
+          }
+        }
+      } finally {
+        overlay.dispose();
+      }
+    },
+  );
+
+  it("adapts frame clearance cleanly for non-uniform track and ride height", () => {
+    const { pose } = createRepresentativePose({
+      radius: 10,
+      wheelbase: 48,
+      track: 28,
+      rideHeight: 15,
+    });
+    const overlay = new BuggyMeshOverlay(pose);
+    try {
+      overlay.chassis.geometry.computeBoundingBox();
+      const box = overlay.chassis.geometry.boundingBox;
+      if (!box) throw new Error("Missing chassis bounding box");
+
+      // Narrower track clamps body width inside the inner tire faces (14 - 4 = 10).
+      expect(box.max.z).toBeLessThan(10);
+      expect(box.min.z).toBeGreaterThan(-10);
+
+      // Lower ride height shifts chassis frame so it stays above the axle centerline (-5).
+      expect(box.min.y).toBeGreaterThan(overlay.dimensions.hubOffsetY);
+
+      // Axles still span the full 28-voxel hub track exactly.
+      const [frontLeft, frontRight] = getAxleWorldEndpoints(overlay.axles[0]);
+      expect(frontLeft.distanceTo(frontRight)).toBeCloseTo(28, 4);
+    } finally {
+      overlay.dispose();
+    }
   });
 });
