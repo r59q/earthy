@@ -21,6 +21,33 @@ export interface TerrainColumnProfile {
   readonly earthTop: number;
 }
 
+export interface NoiseStrataLayerSpec {
+  /** Target layer thickness as a fraction of total column height. */
+  readonly ratio: number;
+  /** Noise amplitude as a fraction of total column height. */
+  readonly noiseRatio: number;
+  /** Minimum noise amplitude in voxels. */
+  readonly minNoiseAmplitude: number;
+  /** Optional hard upper bound on layer thickness in voxels. */
+  readonly maxThickness?: number;
+}
+
+export interface FixedStrataLayerSpec {
+  /** Fixed target thickness in voxels (clamped to available column height). */
+  readonly fixedThickness: number;
+}
+
+export type SurfaceLayerSpec = NoiseStrataLayerSpec | FixedStrataLayerSpec;
+
+export interface StratifiedLayerConfig {
+  /** Topmost surface layer specification (e.g., Grass or Sand). */
+  readonly surface: SurfaceLayerSpec;
+  /** Subsurface Earth layer specification. */
+  readonly earth: NoiseStrataLayerSpec;
+  /** Deep Clay layer specification above Stone bedrock. */
+  readonly clay: NoiseStrataLayerSpec;
+}
+
 export interface TerrainWriteTarget {
   readonly width: number;
   readonly height: number;
@@ -31,8 +58,162 @@ export interface TerrainWriteTarget {
   set(x: number, y: number, z: number, material: MaterialId): void;
 }
 
+const SURFACE_STRATA_OFFSET_X = 11.3;
+const SURFACE_STRATA_OFFSET_Z = -7.1;
+const SURFACE_STRATA_SEED_SALT = 0x85ebca6b;
+
+const EARTH_STRATA_OFFSET_X = -19.7;
+const EARTH_STRATA_OFFSET_Z = 23.4;
+const EARTH_STRATA_SEED_SALT = 0xc2b2ae35;
+
+const CLAY_STRATA_OFFSET_X = 31.1;
+const CLAY_STRATA_OFFSET_Z = 13.9;
+const CLAY_STRATA_SEED_SALT = 0x27d4eb2f;
+
+export const DEFAULT_TERRAIN_LAYER_CONFIG: StratifiedLayerConfig = {
+  surface: { ratio: 0.11, noiseRatio: 0.04, minNoiseAmplitude: 0.6 },
+  earth: { ratio: 0.26, noiseRatio: 0.075, minNoiseAmplitude: 1 },
+  clay: { ratio: 0.28, noiseRatio: 0.075, minNoiseAmplitude: 1 },
+};
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function computeNoiseLayerThickness(
+  surfaceHeight: number,
+  noise: number,
+  spec: NoiseStrataLayerSpec,
+  maxAvailable: number,
+): number {
+  const upperBound =
+    spec.maxThickness !== undefined ? Math.min(spec.maxThickness, maxAvailable) : maxAvailable;
+  return clamp(
+    Math.round(
+      surfaceHeight * spec.ratio +
+        noise * Math.max(spec.minNoiseAmplitude, surfaceHeight * spec.noiseRatio),
+    ),
+    1,
+    upperBound,
+  );
+}
+
+/**
+ * Compute the spatial frequency used for geological strata thickness noise across a world span.
+ */
+export function computeStrataFrequency(width: number, depth: number): number {
+  const horizontalSpan = Math.max(1, Math.min(width, depth));
+  return 1 / Math.max(5, horizontalSpan * 0.28);
+}
+
+/**
+ * Compute deterministic `Stone -> Clay -> Earth -> Surface` strata bounds for a single
+ * `(x, z)` column of total solid height `surfaceHeight`.
+ *
+ * Columns shorter than 4 voxels fall back to Stone bedrock topped by a 1-voxel surface cap.
+ */
+export function computeStratifiedLayers(
+  x: number,
+  z: number,
+  surfaceHeight: number,
+  strataFreq: number,
+  seed: number,
+  config: StratifiedLayerConfig = DEFAULT_TERRAIN_LAYER_CONFIG,
+): TerrainColumnProfile {
+  if (surfaceHeight <= 0) {
+    return { surfaceHeight: 0, stoneTop: 0, clayTop: 0, earthTop: 0 };
+  }
+  if (surfaceHeight < 4) {
+    const stoneTop = surfaceHeight - 1;
+    return {
+      surfaceHeight,
+      stoneTop,
+      clayTop: stoneTop,
+      earthTop: stoneTop,
+    };
+  }
+
+  const maxSurface = Math.max(1, surfaceHeight - 3);
+  let surfaceThickness: number;
+  if ("fixedThickness" in config.surface) {
+    surfaceThickness = clamp(config.surface.fixedThickness, 1, maxSurface);
+  } else {
+    const surfaceNoise = fbm2D(
+      x * strataFreq + SURFACE_STRATA_OFFSET_X,
+      z * strataFreq + SURFACE_STRATA_OFFSET_Z,
+      seed ^ SURFACE_STRATA_SEED_SALT,
+      2,
+    );
+    surfaceThickness = computeNoiseLayerThickness(
+      surfaceHeight,
+      surfaceNoise,
+      config.surface,
+      maxSurface,
+    );
+  }
+
+  const remainingAfterSurface = surfaceHeight - surfaceThickness;
+  const maxEarth = Math.max(1, remainingAfterSurface - 2);
+  const earthNoise = fbm2D(
+    x * strataFreq + EARTH_STRATA_OFFSET_X,
+    z * strataFreq + EARTH_STRATA_OFFSET_Z,
+    seed ^ EARTH_STRATA_SEED_SALT,
+    2,
+  );
+  const earthThickness = computeNoiseLayerThickness(
+    surfaceHeight,
+    earthNoise,
+    config.earth,
+    maxEarth,
+  );
+
+  const remainingAfterEarth = remainingAfterSurface - earthThickness;
+  const maxClay = Math.max(1, remainingAfterEarth - 1);
+  const clayNoise = fbm2D(
+    x * strataFreq + CLAY_STRATA_OFFSET_X,
+    z * strataFreq + CLAY_STRATA_OFFSET_Z,
+    seed ^ CLAY_STRATA_SEED_SALT,
+    2,
+  );
+  const clayThickness = computeNoiseLayerThickness(surfaceHeight, clayNoise, config.clay, maxClay);
+
+  const stoneTop = remainingAfterEarth - clayThickness;
+  const clayTop = stoneTop + clayThickness;
+  const earthTop = clayTop + earthThickness;
+
+  return {
+    surfaceHeight,
+    stoneTop,
+    clayTop,
+    earthTop,
+  };
+}
+
+/**
+ * Fill a single vertical `(x, z)` column bottom-to-top using a computed
+ * {@link TerrainColumnProfile}: Stone bedrock -> Clay -> Earth -> `surfaceMaterial`.
+ */
+export function fillStratifiedColumn(
+  world: Pick<TerrainWriteTarget, "set">,
+  x: number,
+  z: number,
+  profile: TerrainColumnProfile,
+  surfaceMaterial: MaterialId = MaterialId.Grass,
+): void {
+  const { surfaceHeight, stoneTop, clayTop, earthTop } = profile;
+  for (let y = 0; y < surfaceHeight; y += 1) {
+    let material: MaterialId;
+    if (y < stoneTop) {
+      material = MaterialId.Stone;
+    } else if (y < clayTop) {
+      material = MaterialId.Clay;
+    } else if (y < earthTop) {
+      material = MaterialId.Earth;
+    } else {
+      material = surfaceMaterial;
+    }
+    world.set(x, y, z, material);
+  }
 }
 
 /**
@@ -51,7 +232,7 @@ export function sampleTerrainColumn(
   const baseHeightRatio = clamp(options.baseHeightRatio ?? 0.52, 0.15, 0.85);
   const horizontalSpan = Math.max(1, Math.min(width, depth));
   const surfaceFreq = 1 / Math.max(6, horizontalSpan * 0.34);
-  const strataFreq = 1 / Math.max(5, horizontalSpan * 0.28);
+  const strataFreq = computeStrataFrequency(width, depth);
 
   if (height < 4) {
     const surfaceHeight = Math.max(1, Math.min(height, Math.round(height * baseHeightRatio) || 1));
@@ -83,45 +264,14 @@ export function sampleTerrainColumn(
     maxSurface,
   );
 
-  // Decorrelated noise fields for undulating layer thicknesses.
-  const grassNoise = fbm2D(x * strataFreq + 11.3, z * strataFreq - 7.1, seed ^ 0x85ebca6b, 2);
-  const earthNoise = fbm2D(x * strataFreq - 19.7, z * strataFreq + 23.4, seed ^ 0xc2b2ae35, 2);
-  const clayNoise = fbm2D(x * strataFreq + 31.1, z * strataFreq + 13.9, seed ^ 0x27d4eb2f, 2);
-
-  const maxGrass = Math.max(1, surfaceHeight - 3);
-  const grassThickness = clamp(
-    Math.round(surfaceHeight * 0.11 + grassNoise * Math.max(0.6, surfaceHeight * 0.04)),
-    1,
-    maxGrass,
-  );
-
-  const remainingAfterGrass = surfaceHeight - grassThickness;
-  const maxEarth = Math.max(1, remainingAfterGrass - 2);
-  const earthThickness = clamp(
-    Math.round(surfaceHeight * 0.26 + earthNoise * Math.max(1, surfaceHeight * 0.075)),
-    1,
-    maxEarth,
-  );
-
-  const remainingAfterEarth = remainingAfterGrass - earthThickness;
-  const maxClay = Math.max(1, remainingAfterEarth - 1);
-  const clayThickness = clamp(
-    Math.round(surfaceHeight * 0.28 + clayNoise * Math.max(1, surfaceHeight * 0.075)),
-    1,
-    maxClay,
-  );
-
-  const stoneThickness = remainingAfterEarth - clayThickness;
-  const stoneTop = stoneThickness;
-  const clayTop = stoneTop + clayThickness;
-  const earthTop = clayTop + earthThickness;
-
-  return {
+  return computeStratifiedLayers(
+    x,
+    z,
     surfaceHeight,
-    stoneTop,
-    clayTop,
-    earthTop,
-  };
+    strataFreq,
+    seed,
+    DEFAULT_TERRAIN_LAYER_CONFIG,
+  );
 }
 
 /**
@@ -159,20 +309,7 @@ export function seedStratifiedTerrain(
         world.initialSeed,
         options,
       );
-
-      for (let y = 0; y < profile.surfaceHeight; y += 1) {
-        let material: MaterialId;
-        if (y < profile.stoneTop) {
-          material = MaterialId.Stone;
-        } else if (y < profile.clayTop) {
-          material = MaterialId.Clay;
-        } else if (y < profile.earthTop) {
-          material = MaterialId.Earth;
-        } else {
-          material = MaterialId.Grass;
-        }
-        world.set(x, y, z, material);
-      }
+      fillStratifiedColumn(world, x, z, profile, MaterialId.Grass);
     }
   }
 }

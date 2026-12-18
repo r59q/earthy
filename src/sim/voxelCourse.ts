@@ -1,6 +1,13 @@
 import { MaterialId } from "./materials.ts";
 import { fbm2D } from "./prng.ts";
-import type { TerrainWriteTarget } from "./voxelTerrain.ts";
+import {
+  computeStrataFrequency,
+  computeStratifiedLayers,
+  fillStratifiedColumn,
+  type NoiseStrataLayerSpec,
+  type StratifiedLayerConfig,
+  type TerrainWriteTarget,
+} from "./voxelTerrain.ts";
 
 export type DrivingCourseMaterial =
   typeof MaterialId.Sand | typeof MaterialId.Grass | typeof MaterialId.Stone;
@@ -309,6 +316,24 @@ function sectionMaterialAtX(
   return sections[2].material;
 }
 
+const COURSE_SAND_EARTH_LAYER: NoiseStrataLayerSpec = {
+  ratio: 0.22,
+  noiseRatio: 0.06,
+  minNoiseAmplitude: 1,
+};
+
+const COURSE_SAND_CLAY_LAYER: NoiseStrataLayerSpec = {
+  ratio: 0.26,
+  noiseRatio: 0.06,
+  minNoiseAmplitude: 1,
+};
+
+const COURSE_GRASS_LAYER_CONFIG: StratifiedLayerConfig = {
+  surface: { ratio: 0.08, noiseRatio: 0.03, minNoiseAmplitude: 0.5, maxThickness: 3 },
+  earth: { ratio: 0.26, noiseRatio: 0.07, minNoiseAmplitude: 1 },
+  clay: { ratio: 0.28, noiseRatio: 0.07, minNoiseAmplitude: 1 },
+};
+
 /**
  * Populate a 3D voxel world with a deterministic connected driving course featuring
  * adjacent exposed Grass, Sand, and Stone sections over realistic geological strata.
@@ -332,9 +357,13 @@ export function seedDrivingCourse(
   world.resetRng(world.initialSeed);
 
   const seed = world.initialSeed;
-  const horizontalSpan = Math.max(1, Math.min(world.width, world.depth));
-  const strataFreq = 1 / Math.max(5, horizontalSpan * 0.28);
+  const strataFreq = computeStrataFrequency(world.width, world.depth);
   const requestedSandDepth = Math.max(1, Math.floor(options.sandDepth ?? 4));
+  const sandLayerConfig: StratifiedLayerConfig = {
+    surface: { fixedThickness: requestedSandDepth },
+    earth: COURSE_SAND_EARTH_LAYER,
+    clay: COURSE_SAND_CLAY_LAYER,
+  };
   const { corridor, sections } = layout;
 
   for (let z = 0; z < world.depth; z += 1) {
@@ -350,93 +379,10 @@ export function seedDrivingCourse(
         continue;
       }
 
-      if (colHeight < 4) {
-        for (let y = 0; y < colHeight - 1; y += 1) {
-          world.set(x, y, z, MaterialId.Stone);
-        }
-        world.set(x, colHeight - 1, z, surfaceMaterial);
-        continue;
-      }
-
-      const earthNoise = fbm2D(x * strataFreq - 19.7, z * strataFreq + 23.4, seed ^ 0xc2b2ae35, 2);
-      const clayNoise = fbm2D(x * strataFreq + 31.1, z * strataFreq + 13.9, seed ^ 0x27d4eb2f, 2);
-
-      if (surfaceMaterial === MaterialId.Sand) {
-        const maxSand = Math.max(1, colHeight - 3);
-        const sandThickness = clamp(requestedSandDepth, 1, maxSand);
-        const remainingAfterSand = colHeight - sandThickness;
-        const maxEarth = Math.max(1, remainingAfterSand - 2);
-        const earthThickness = clamp(
-          Math.round(colHeight * 0.22 + earthNoise * Math.max(1, colHeight * 0.06)),
-          1,
-          maxEarth,
-        );
-        const remainingAfterEarth = remainingAfterSand - earthThickness;
-        const maxClay = Math.max(1, remainingAfterEarth - 1);
-        const clayThickness = clamp(
-          Math.round(colHeight * 0.26 + clayNoise * Math.max(1, colHeight * 0.06)),
-          1,
-          maxClay,
-        );
-        const stoneTop = remainingAfterEarth - clayThickness;
-        const clayTop = stoneTop + clayThickness;
-        const earthTop = clayTop + earthThickness;
-
-        for (let y = 0; y < colHeight; y += 1) {
-          let mat: MaterialId;
-          if (y < stoneTop) {
-            mat = MaterialId.Stone;
-          } else if (y < clayTop) {
-            mat = MaterialId.Clay;
-          } else if (y < earthTop) {
-            mat = MaterialId.Earth;
-          } else {
-            mat = MaterialId.Sand;
-          }
-          world.set(x, y, z, mat);
-        }
-        continue;
-      }
-
-      // Grass section: Stone bedrock -> Clay -> Earth -> Grass.
-      const grassNoise = fbm2D(x * strataFreq + 11.3, z * strataFreq - 7.1, seed ^ 0x85ebca6b, 2);
-      const maxGrass = Math.max(1, colHeight - 3);
-      const grassThickness = clamp(
-        Math.round(colHeight * 0.08 + grassNoise * Math.max(0.5, colHeight * 0.03)),
-        1,
-        Math.min(3, maxGrass),
-      );
-      const remainingAfterGrass = colHeight - grassThickness;
-      const maxEarth = Math.max(1, remainingAfterGrass - 2);
-      const earthThickness = clamp(
-        Math.round(colHeight * 0.26 + earthNoise * Math.max(1, colHeight * 0.07)),
-        1,
-        maxEarth,
-      );
-      const remainingAfterEarth = remainingAfterGrass - earthThickness;
-      const maxClay = Math.max(1, remainingAfterEarth - 1);
-      const clayThickness = clamp(
-        Math.round(colHeight * 0.28 + clayNoise * Math.max(1, colHeight * 0.07)),
-        1,
-        maxClay,
-      );
-      const stoneTop = remainingAfterEarth - clayThickness;
-      const clayTop = stoneTop + clayThickness;
-      const earthTop = clayTop + earthThickness;
-
-      for (let y = 0; y < colHeight; y += 1) {
-        let mat: MaterialId;
-        if (y < stoneTop) {
-          mat = MaterialId.Stone;
-        } else if (y < clayTop) {
-          mat = MaterialId.Clay;
-        } else if (y < earthTop) {
-          mat = MaterialId.Earth;
-        } else {
-          mat = MaterialId.Grass;
-        }
-        world.set(x, y, z, mat);
-      }
+      const layerConfig =
+        surfaceMaterial === MaterialId.Sand ? sandLayerConfig : COURSE_GRASS_LAYER_CONFIG;
+      const profile = computeStratifiedLayers(x, z, colHeight, strataFreq, seed, layerConfig);
+      fillStratifiedColumn(world, x, z, profile, surfaceMaterial);
     }
   }
 
