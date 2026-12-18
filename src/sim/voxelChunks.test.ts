@@ -43,4 +43,67 @@ describe("VoxelChunkTracker", () => {
     expect(tracker.activeChunkCount).toBe(0);
     expect(tracker.lastStepVisitedChunks).toBe(0);
   });
+
+  it("swaps and reuses pre-allocated activity buffers without reallocating across steps", () => {
+    const tracker = new VoxelChunkTracker(24, 24, 24, 8);
+    const firstChunks = tracker.currentActiveChunks;
+    const firstLayers = tracker.currentActiveLayerCounts;
+
+    tracker.wakeCurrentForVoxel(10, 10, 10, 1);
+    tracker.wakeNextForVoxel(18, 18, 18, 1);
+    tracker.finishCellularStep();
+
+    const secondChunks = tracker.currentActiveChunks;
+    const secondLayers = tracker.currentActiveLayerCounts;
+    expect(secondChunks).not.toBe(firstChunks);
+    expect(secondLayers).not.toBe(firstLayers);
+    expect(tracker.activeChunkCount).toBe(1);
+    expect(tracker.isChunkActive(2, 2, 2)).toBe(true);
+    expect(tracker.isChunkActive(1, 1, 1)).toBe(false);
+    expect(Array.from(secondLayers)).toEqual([0, 0, 1]);
+
+    // The previous buffer must be zeroed immediately on swap so it is clean for the next step.
+    expect(firstChunks.every((v) => v === 0)).toBe(true);
+    expect(firstLayers.every((v) => v === 0)).toBe(true);
+
+    // Second swap rotates back to the original typed arrays without allocating new ones.
+    tracker.wakeNextForVoxel(2, 2, 2, 1);
+    tracker.finishCellularStep();
+    expect(tracker.currentActiveChunks).toBe(firstChunks);
+    expect(tracker.currentActiveLayerCounts).toBe(firstLayers);
+    expect(tracker.activeChunkCount).toBe(1);
+    expect(tracker.isChunkActive(0, 0, 0)).toBe(true);
+    expect(Array.from(firstLayers)).toEqual([1, 0, 0]);
+    expect(secondChunks.every((v) => v === 0)).toBe(true);
+    expect(secondLayers.every((v) => v === 0)).toBe(true);
+  });
+
+  it("wakes identical chunk neighborhoods and layer counts for current and next buffers", () => {
+    const tracker = new VoxelChunkTracker(24, 24, 24, 8);
+
+    // Voxel at (8, 8, 8) with horizontalMargin 2 touches -X, -Y, -Z neighbors: 2x2x2 = 8 chunks.
+    tracker.wakeCurrentForVoxel(8, 8, 8, 2);
+    // Repeated wake on the same voxel must not double-count chunks or layer counts.
+    tracker.wakeCurrentForVoxel(8, 8, 8, 2);
+    expect(tracker.activeChunkCount).toBe(8);
+    expect(Array.from(tracker.currentActiveLayerCounts)).toEqual([4, 4, 0]);
+
+    const currentSnapshot = tracker.currentActiveChunks.slice();
+    const currentLayersSnapshot = tracker.currentActiveLayerCounts.slice();
+
+    // Waking the exact same voxel in the next buffer yields the exact same bitmap and layer counts.
+    tracker.wakeNextForVoxel(8, 8, 8, 2);
+    tracker.finishCellularStep();
+    expect(tracker.lastStepVisitedChunks).toBe(8);
+    expect(tracker.activeChunkCount).toBe(8);
+    expect(tracker.currentActiveChunks).toEqual(currentSnapshot);
+    expect(tracker.currentActiveLayerCounts).toEqual(currentLayersSnapshot);
+
+    // Queued next-tick wakes are also cleared by resetActivity().
+    tracker.wakeNextForVoxel(20, 20, 20, 1);
+    tracker.resetActivity();
+    tracker.finishCellularStep();
+    expect(tracker.activeChunkCount).toBe(0);
+    expect(Array.from(tracker.currentActiveLayerCounts)).toEqual([0, 0, 0]);
+  });
 });
