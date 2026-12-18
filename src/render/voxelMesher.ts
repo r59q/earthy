@@ -2,12 +2,24 @@ import { MaterialId } from "../sim/materials.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 
+export type VoxelAoCurve = readonly [number, number, number, number];
+
 /**
  * Linear-space brightness multipliers for voxel AO levels 0 (deepest corner) through 3 (open).
  * Tuned for physically based lighting + ACES tone mapping so crater walls and strata crevices
  * read crisply without crushing shadowed pockets to pure black.
  */
-export const VOXEL_AO_CURVE: readonly [number, number, number, number] = [0.36, 0.56, 0.78, 1.0];
+export const VOXEL_AO_CURVE: VoxelAoCurve = [0.36, 0.56, 0.78, 1.0];
+
+/**
+ * Softer shoreline contact AO curve for translucent water so banks read cleanly without dark bands.
+ */
+export const WATER_AO_CURVE: VoxelAoCurve = [
+  0.65 + 0.35 * VOXEL_AO_CURVE[0],
+  0.65 + 0.35 * VOXEL_AO_CURVE[1],
+  0.65 + 0.35 * VOXEL_AO_CURVE[2],
+  0.65 + 0.35 * VOXEL_AO_CURVE[3],
+];
 
 const WATER_UV_SCALE = 0.125;
 
@@ -231,6 +243,105 @@ function axisCoord(axis: 0 | 1 | 2, x: number, y: number, z: number): number {
 }
 
 /**
+ * Emit a single CCW-wound face quad with 4-corner voxel AO, AO-anisotropy-aware diagonal selection,
+ * and optional world-aligned UVs into `out` without allocating.
+ */
+function emitFaceQuad(
+  world: VoxelWorld,
+  palette: MaterialRenderPalette,
+  out: LayerMeshBuffer,
+  face: FaceDescriptor,
+  x: number,
+  y: number,
+  z: number,
+  r: number,
+  g: number,
+  b: number,
+  aoCurve: VoxelAoCurve,
+  uvScale: number,
+): void {
+  out.ensureQuadCapacity(1);
+  const vStart = out.vertexCount;
+  const posOut = out.positions;
+  const normOut = out.normals;
+  const colOut = out.colors;
+  const uvOut = uvScale !== 0 ? out.uvs : null;
+  const idxOut = out.indices;
+
+  const { nx, ny, nz, uAxis, vAxis, corners } = face;
+  let ao0 = 3;
+  let ao1 = 3;
+  let ao2 = 3;
+  let ao3 = 3;
+
+  for (let c = 0; c < 4; c += 1) {
+    const corner = corners[c];
+    if (!corner) {
+      continue;
+    }
+    const s1 = palette.isAoOccluder(
+      readCellOrEmpty(world, x + corner.s1x, y + corner.s1y, z + corner.s1z),
+    );
+    const s2 = palette.isAoOccluder(
+      readCellOrEmpty(world, x + corner.s2x, y + corner.s2y, z + corner.s2z),
+    );
+    const diag = palette.isAoOccluder(
+      readCellOrEmpty(world, x + corner.cx, y + corner.cy, z + corner.cz),
+    );
+    const aoLevel = computeCornerAo(s1, s2, diag);
+    if (c === 0) ao0 = aoLevel;
+    else if (c === 1) ao1 = aoLevel;
+    else if (c === 2) ao2 = aoLevel;
+    else ao3 = aoLevel;
+
+    const aoFactor = aoCurve[aoLevel] ?? 1.0;
+    const wx = x + corner.vx;
+    const wy = y + corner.vy;
+    const wz = z + corner.vz;
+
+    const vOff = (vStart + c) * 3;
+    posOut[vOff] = wx;
+    posOut[vOff + 1] = wy;
+    posOut[vOff + 2] = wz;
+
+    normOut[vOff] = nx;
+    normOut[vOff + 1] = ny;
+    normOut[vOff + 2] = nz;
+
+    colOut[vOff] = Math.min(1, r * aoFactor);
+    colOut[vOff + 1] = Math.min(1, g * aoFactor);
+    colOut[vOff + 2] = Math.min(1, b * aoFactor);
+
+    if (uvOut) {
+      const uvOff = (vStart + c) * 2;
+      uvOut[uvOff] = axisCoord(uAxis, wx, wy, wz) * uvScale;
+      uvOut[uvOff + 1] = axisCoord(vAxis, wx, wy, wz) * uvScale;
+    }
+  }
+
+  // Anisotropy-aware diagonal selection: connect the brighter diagonal to avoid sawtooth shading.
+  const iStart = out.indexCount;
+  if (ao0 + ao2 >= ao1 + ao3) {
+    idxOut[iStart] = vStart;
+    idxOut[iStart + 1] = vStart + 1;
+    idxOut[iStart + 2] = vStart + 2;
+    idxOut[iStart + 3] = vStart;
+    idxOut[iStart + 4] = vStart + 2;
+    idxOut[iStart + 5] = vStart + 3;
+  } else {
+    idxOut[iStart] = vStart + 1;
+    idxOut[iStart + 1] = vStart + 2;
+    idxOut[iStart + 2] = vStart + 3;
+    idxOut[iStart + 3] = vStart + 1;
+    idxOut[iStart + 4] = vStart + 3;
+    idxOut[iStart + 5] = vStart;
+  }
+
+  out.vertexCount = vStart + 4;
+  out.indexCount = iStart + 6;
+}
+
+/**
  * Mesh a single chunk `(cx, cy, cz)` of `world` into reusable opaque terrain and translucent water buffers.
  *
  * Visibility & culling rules:
@@ -238,7 +349,8 @@ function axisCoord(axis: 0 | 1 | 2, x: number, y: number, z: number): number {
  * - Opaque voxels emit a face whenever the neighbor is `Empty` or `Water` (keeping submerged terrain visible).
  * - Water voxels emit a face ONLY when the neighbor is `Empty` (culling water-water interior faces and
  *   preventing coplanar z-fighting against opaque terrain walls).
- * - Opaque faces compute 4-corner per-vertex voxel AO and flip the quad diagonal based on AO anisotropy.
+ * - Emitted faces compute 4-corner per-vertex voxel AO (using a softer shoreline curve for water)
+ *   and flip the quad diagonal based on AO anisotropy.
  */
 export function meshVoxelChunk(
   world: VoxelWorld,
@@ -317,13 +429,8 @@ export function meshVoxelChunk(
             continue;
           }
 
-          const nx = face.nx;
           const ny = face.ny;
-          const nz = face.nz;
-          const adjX = x + nx;
-          const adjY = y + ny;
-          const adjZ = z + nz;
-          const neighbor = readCellOrEmpty(world, adjX, adjY, adjZ);
+          const neighbor = readCellOrEmpty(world, x + face.nx, y + ny, z + face.nz);
 
           if (isOpaque) {
             // Cull only when adjacent voxel is also opaque; stay visible against air and translucent water.
@@ -331,74 +438,20 @@ export function meshVoxelChunk(
               continue;
             }
 
-            opaqueBuf.ensureQuadCapacity(1);
-            const vStart = opaqueBuf.vertexCount;
-            const posOut = opaqueBuf.positions;
-            const normOut = opaqueBuf.normals;
-            const colOut = opaqueBuf.colors;
-            const idxOut = opaqueBuf.indices;
-
-            const corners = face.corners;
-            let ao0 = 3;
-            let ao1 = 3;
-            let ao2 = 3;
-            let ao3 = 3;
-
-            for (let c = 0; c < 4; c += 1) {
-              const corner = corners[c];
-              if (!corner) {
-                continue;
-              }
-              const s1 = palette.isAoOccluder(
-                readCellOrEmpty(world, x + corner.s1x, y + corner.s1y, z + corner.s1z),
-              );
-              const s2 = palette.isAoOccluder(
-                readCellOrEmpty(world, x + corner.s2x, y + corner.s2y, z + corner.s2z),
-              );
-              const diag = palette.isAoOccluder(
-                readCellOrEmpty(world, x + corner.cx, y + corner.cy, z + corner.cz),
-              );
-              const aoLevel = computeCornerAo(s1, s2, diag);
-              if (c === 0) ao0 = aoLevel;
-              else if (c === 1) ao1 = aoLevel;
-              else if (c === 2) ao2 = aoLevel;
-              else ao3 = aoLevel;
-
-              const aoFactor = VOXEL_AO_CURVE[aoLevel] ?? 1.0;
-              const vOff = (vStart + c) * 3;
-              posOut[vOff] = x + corner.vx;
-              posOut[vOff + 1] = y + corner.vy;
-              posOut[vOff + 2] = z + corner.vz;
-
-              normOut[vOff] = nx;
-              normOut[vOff + 1] = ny;
-              normOut[vOff + 2] = nz;
-
-              colOut[vOff] = baseR * aoFactor;
-              colOut[vOff + 1] = baseG * aoFactor;
-              colOut[vOff + 2] = baseB * aoFactor;
-            }
-
-            // Anisotropy-aware diagonal selection: connect the brighter diagonal to avoid sawtooth shading.
-            const iStart = opaqueBuf.indexCount;
-            if (ao0 + ao2 >= ao1 + ao3) {
-              idxOut[iStart] = vStart;
-              idxOut[iStart + 1] = vStart + 1;
-              idxOut[iStart + 2] = vStart + 2;
-              idxOut[iStart + 3] = vStart;
-              idxOut[iStart + 4] = vStart + 2;
-              idxOut[iStart + 5] = vStart + 3;
-            } else {
-              idxOut[iStart] = vStart + 1;
-              idxOut[iStart + 1] = vStart + 2;
-              idxOut[iStart + 2] = vStart + 3;
-              idxOut[iStart + 3] = vStart + 1;
-              idxOut[iStart + 4] = vStart + 3;
-              idxOut[iStart + 5] = vStart;
-            }
-
-            opaqueBuf.vertexCount = vStart + 4;
-            opaqueBuf.indexCount = iStart + 6;
+            emitFaceQuad(
+              world,
+              palette,
+              opaqueBuf,
+              face,
+              x,
+              y,
+              z,
+              baseR,
+              baseG,
+              baseB,
+              VOXEL_AO_CURVE,
+              0,
+            );
           } else {
             // Water emits faces ONLY against air/out-of-bounds:
             // - Water-to-water faces are culled internally.
@@ -439,87 +492,20 @@ export function meshVoxelChunk(
             const tintG = surfaceBoost * (1.0 - depthT * 0.16);
             const tintB = surfaceBoost * (1.0 - depthT * 0.06);
 
-            waterBuf.ensureQuadCapacity(1);
-            const vStart = waterBuf.vertexCount;
-            const posOut = waterBuf.positions;
-            const normOut = waterBuf.normals;
-            const colOut = waterBuf.colors;
-            const uvOut = waterBuf.uvs;
-            const idxOut = waterBuf.indices;
-
-            const corners = face.corners;
-            let ao0 = 3;
-            let ao1 = 3;
-            let ao2 = 3;
-            let ao3 = 3;
-
-            for (let c = 0; c < 4; c += 1) {
-              const corner = corners[c];
-              if (!corner) {
-                continue;
-              }
-              const s1 = palette.isAoOccluder(
-                readCellOrEmpty(world, x + corner.s1x, y + corner.s1y, z + corner.s1z),
-              );
-              const s2 = palette.isAoOccluder(
-                readCellOrEmpty(world, x + corner.s2x, y + corner.s2y, z + corner.s2z),
-              );
-              const diag = palette.isAoOccluder(
-                readCellOrEmpty(world, x + corner.cx, y + corner.cy, z + corner.cz),
-              );
-              const aoLevel = computeCornerAo(s1, s2, diag);
-              if (c === 0) ao0 = aoLevel;
-              else if (c === 1) ao1 = aoLevel;
-              else if (c === 2) ao2 = aoLevel;
-              else ao3 = aoLevel;
-
-              // Softer shoreline contact AO for translucent water so banks read cleanly.
-              const rawAo = VOXEL_AO_CURVE[aoLevel] ?? 1.0;
-              const waterAo = 0.65 + 0.35 * rawAo;
-
-              const wx = x + corner.vx;
-              const wy = y + corner.vy;
-              const wz = z + corner.vz;
-
-              const vOff = (vStart + c) * 3;
-              posOut[vOff] = wx;
-              posOut[vOff + 1] = wy;
-              posOut[vOff + 2] = wz;
-
-              normOut[vOff] = nx;
-              normOut[vOff + 1] = ny;
-              normOut[vOff + 2] = nz;
-
-              colOut[vOff] = Math.min(1, baseR * tintR * waterAo);
-              colOut[vOff + 1] = Math.min(1, baseG * tintG * waterAo);
-              colOut[vOff + 2] = Math.min(1, baseB * tintB * waterAo);
-
-              if (uvOut) {
-                const uvOff = (vStart + c) * 2;
-                uvOut[uvOff] = axisCoord(face.uAxis, wx, wy, wz) * WATER_UV_SCALE;
-                uvOut[uvOff + 1] = axisCoord(face.vAxis, wx, wy, wz) * WATER_UV_SCALE;
-              }
-            }
-
-            const iStart = waterBuf.indexCount;
-            if (ao0 + ao2 >= ao1 + ao3) {
-              idxOut[iStart] = vStart;
-              idxOut[iStart + 1] = vStart + 1;
-              idxOut[iStart + 2] = vStart + 2;
-              idxOut[iStart + 3] = vStart;
-              idxOut[iStart + 4] = vStart + 2;
-              idxOut[iStart + 5] = vStart + 3;
-            } else {
-              idxOut[iStart] = vStart + 1;
-              idxOut[iStart + 1] = vStart + 2;
-              idxOut[iStart + 2] = vStart + 3;
-              idxOut[iStart + 3] = vStart + 1;
-              idxOut[iStart + 4] = vStart + 3;
-              idxOut[iStart + 5] = vStart;
-            }
-
-            waterBuf.vertexCount = vStart + 4;
-            waterBuf.indexCount = iStart + 6;
+            emitFaceQuad(
+              world,
+              palette,
+              waterBuf,
+              face,
+              x,
+              y,
+              z,
+              baseR * tintR,
+              baseG * tintG,
+              baseB * tintB,
+              WATER_AO_CURVE,
+              WATER_UV_SCALE,
+            );
           }
         }
       }
