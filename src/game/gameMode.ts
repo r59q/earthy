@@ -5,9 +5,10 @@ import type { MaterialId } from "../sim/materials.ts";
 import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
 import {
+  createVehicleCameraPreset,
   createWorldCameraPreset,
+  DRIVE_CAMERA_FRAMING,
   type OrbitCameraController,
-  type OrbitCameraPreset,
 } from "./cameraController.ts";
 import { DrivingInput } from "./drivingInput.ts";
 
@@ -63,34 +64,13 @@ const SANDBOX_CAPABILITIES: GameModeCapabilities = {
   primaryDragOrbits: false,
 };
 
+export type BuggyFactory = (world: VoxelWorld, start: BuggyStart) => Buggy;
+
 const DRIVE_CAPABILITIES: GameModeCapabilities = {
   brush: false,
   clear: false,
   primaryDragOrbits: true,
 };
-
-const DRIVE_CAMERA_AZIMUTH_OFFSET = -0.8;
-const DRIVE_CAMERA_ELEVATION = 0.28;
-const DRIVE_CAMERA_DISTANCE = 9;
-const DRIVE_CAMERA_MIN_DISTANCE = 5;
-const DRIVE_CAMERA_MAX_DISTANCE = 32;
-
-function createDriveCameraPreset(body: {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-  readonly heading: number;
-}): OrbitCameraPreset {
-  return {
-    // Orbit azimuth runs from +Z toward +X, opposite the vehicle's heading.
-    homeAzimuth: DRIVE_CAMERA_AZIMUTH_OFFSET - body.heading,
-    homeElevation: DRIVE_CAMERA_ELEVATION,
-    homeDistance: DRIVE_CAMERA_DISTANCE,
-    homeTarget: { x: body.x, y: body.y, z: body.z },
-    minDistance: DRIVE_CAMERA_MIN_DISTANCE,
-    maxDistance: DRIVE_CAMERA_MAX_DISTANCE,
-  };
-}
 
 /** Interactive boulder diorama and 3D voxel painting mode. */
 export class SandboxGameMode implements GameMode {
@@ -151,12 +131,18 @@ export class DriveGameMode implements GameMode {
 
   private readonly sandboxWorld: VoxelWorld;
   private readonly worldConfig: ResolvedWorldSizeConfig;
+  private readonly createBuggy: BuggyFactory;
   private world: VoxelWorld | null = null;
   private session: DriveSession | null = null;
 
-  constructor(sandboxWorld: VoxelWorld, worldConfig: ResolvedWorldSizeConfig) {
+  constructor(
+    sandboxWorld: VoxelWorld,
+    worldConfig: ResolvedWorldSizeConfig,
+    createBuggy: BuggyFactory = (world, start) => new Buggy(world, start),
+  ) {
     this.sandboxWorld = sandboxWorld;
     this.worldConfig = worldConfig;
+    this.createBuggy = createBuggy;
   }
 
   get buggy(): Buggy | null {
@@ -197,7 +183,10 @@ export class DriveGameMode implements GameMode {
       ctx.notifyHud();
     } else {
       emitBuggyTireSpray(this.world, buggy, input, dtSeconds);
-      ctx.camera.followTarget(buggy.chassis, DRIVE_CAMERA_AZIMUTH_OFFSET - buggy.chassis.heading);
+      ctx.camera.followTarget(
+        buggy.chassis,
+        DRIVE_CAMERA_FRAMING.azimuthOffset - buggy.chassis.heading,
+      );
     }
   }
 
@@ -242,11 +231,11 @@ export class DriveGameMode implements GameMode {
     if (!this.world) {
       return;
     }
-    const buggy = new Buggy(this.world, start);
+    const buggy = this.createBuggy(this.world, start);
     const overlay = new BuggyMeshOverlay(buggy);
     this.session = { start, buggy, input: new DrivingInput(), overlay };
     ctx.renderer.addOverlay(overlay);
-    ctx.camera.applyPreset(createDriveCameraPreset(buggy.chassis), true);
+    ctx.camera.applyPreset(createVehicleCameraPreset(buggy), true);
   }
 
   private disposeSession(ctx: GameModeContext): void {

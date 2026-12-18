@@ -11,9 +11,10 @@ import type {
   VoxelSceneOverlay,
   VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
-import { Buggy } from "../sim/buggy.ts";
+import { Buggy, type BuggyStart, type DrivingCommand } from "../sim/buggy.ts";
 import { MaterialId } from "../sim/materials.ts";
 import {
+  BUGGY_PLANNING_ENVELOPE,
   computeDrivingCourseLayout,
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
   DEFAULT_DRIVING_COURSE_DEPTH,
@@ -27,6 +28,7 @@ import {
   DEFAULT_VOXEL_WORLD_WIDTH,
   type VoxelWorld,
 } from "../sim/voxelWorld.ts";
+import { DRIVE_CAMERA_FRAMING } from "./cameraController.ts";
 import { EarthyGame, type GameHudSnapshot } from "./earthyGame.ts";
 
 type EventListenerMap = Map<string, Set<EventListener>>;
@@ -1239,6 +1241,191 @@ describe("EarthyGame driving course", () => {
 
       // Unrecognized keys return false.
       expect(game.handleShortcut("x")).toBe(false);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("scales drive camera and mesh for target 20-voxel tires, supports moving/paused/post-respawn orbit and zoom, and restores sandbox framing", () => {
+    const scale = BUGGY_PLANNING_ENVELOPE.tireDiameter / 1.2;
+
+    class ScaledTestBuggy extends Buggy {
+      private readonly groundY: number;
+
+      constructor(world: VoxelWorld, start: BuggyStart) {
+        super(world, start);
+        this.groundY = start.y;
+        for (const wheel of this.wheels) {
+          const mutable = wheel as { radius: number; forward: number; right: number };
+          mutable.radius *= scale;
+          mutable.forward *= scale;
+          mutable.right *= scale;
+        }
+        this.syncScaledPose(false);
+      }
+
+      override step(command: DrivingCommand, dtSeconds = 1 / 60): void {
+        const prevX = this.chassis.x;
+        const prevZ = this.chassis.z;
+        super.step(command, dtSeconds);
+        this.chassis.x = prevX + (this.chassis.x - prevX) * scale;
+        this.chassis.z = prevZ + (this.chassis.z - prevZ) * scale;
+        this.syncScaledPose(this.chassis.y < 0);
+      }
+
+      private syncScaledPose(dropped: boolean): void {
+        const cos = Math.cos(this.chassis.heading);
+        const sin = Math.sin(this.chassis.heading);
+        const baseY = dropped ? this.chassis.y : this.groundY;
+        if (!dropped) {
+          this.chassis.y = this.groundY + 1.1 * scale;
+        }
+        for (const wheel of this.wheels) {
+          wheel.x = this.chassis.x + wheel.forward * cos - wheel.right * sin;
+          wheel.z = this.chassis.z + wheel.forward * sin + wheel.right * cos;
+          wheel.y = baseY + wheel.radius;
+        }
+      }
+    }
+
+    const { runFrame } = stubAnimationFrames();
+    const browser = Object.assign(new EventTarget(), { document: new EventTarget() });
+    vi.stubGlobal("window", browser);
+    const surface = createMockCanvas(960, 600);
+    const mock = createMockRenderer();
+
+    const game = new EarthyGame({
+      canvas: surface.canvas,
+      seed: 0x517cc1b7,
+      stepHz: 50,
+      renderer: mock.renderer,
+      createBuggy: (world, start) => new ScaledTestBuggy(world, start),
+    });
+
+    function key(keyName: string, type = "keydown"): void {
+      const event = Object.assign(new Event(type, { cancelable: true }), {
+        key: keyName,
+        repeat: false,
+      });
+      browser.dispatchEvent(event);
+    }
+
+    game.start();
+    try {
+      const sandboxView = game.camera.current;
+      const sandboxBounds = game.camera.bounds;
+
+      // Entering Drive frames the target-scale vehicle and mounts a single scaled overlay.
+      game.toggleDrive();
+      const firstBuggy = game.buggy;
+      if (!firstBuggy) throw new Error("Missing scaled buggy");
+      expect(mock.overlays.size).toBe(1);
+      const [firstOverlay] = mock.overlays;
+      if (!(firstOverlay instanceof BuggyMeshOverlay)) throw new Error("Missing buggy overlay");
+      const disposeFirst = vi.spyOn(firstOverlay, "dispose");
+
+      expect(firstOverlay.dimensions.scaleX).toBeCloseTo(scale, 4);
+      expect(firstOverlay.dimensions.scaleY).toBeCloseTo(scale, 4);
+
+      const expectedHomeDistance = DRIVE_CAMERA_FRAMING.homeDistance * scale;
+      const expectedMinDistance = DRIVE_CAMERA_FRAMING.minDistance * scale;
+      const expectedMaxDistance = DRIVE_CAMERA_FRAMING.maxDistance * scale;
+      expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 4);
+      expect(game.camera.bounds.minDistance).toBeCloseTo(expectedMinDistance, 4);
+      expect(game.camera.bounds.maxDistance).toBeCloseTo(expectedMaxDistance, 4);
+
+      // Orbit and zoom while moving.
+      key("w");
+      key("d");
+      runFrame(0);
+      runFrame(40);
+      surface.dispatch("pointerdown", { button: 0, pointerId: 1, clientX: 300, clientY: 200 });
+      surface.dispatch("pointermove", { pointerId: 1, clientX: 380, clientY: 170 });
+      surface.dispatch("pointerup", { pointerId: 1 });
+      surface.dispatch("wheel", { deltaY: 120, deltaMode: 0 });
+      const movingDesiredDistance = game.camera.desired.distance;
+      expect(movingDesiredDistance).toBeGreaterThan(expectedHomeDistance);
+      expect(movingDesiredDistance).toBeLessThanOrEqual(expectedMaxDistance);
+      runFrame(60);
+      expect(game.camera.current.target).toEqual({
+        x: firstBuggy.chassis.x,
+        y: firstBuggy.chassis.y,
+        z: firstBuggy.chassis.z,
+      });
+
+      // Reset view while moving returns to scaled home distance at the live chassis position.
+      game.resetView(true);
+      expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 4);
+      expect(game.camera.current.azimuth).toBeCloseTo(
+        DRIVE_CAMERA_FRAMING.azimuthOffset - firstBuggy.chassis.heading,
+        5,
+      );
+
+      // Orbit, zoom, and smooth view reset remain usable while paused without advancing ticks.
+      game.togglePaused();
+      const pausedTick = game.world.tick;
+      const pausedAzimuth = game.camera.current.azimuth;
+      surface.dispatch("pointerdown", { button: 0, pointerId: 2, clientX: 400, clientY: 250 });
+      surface.dispatch("pointermove", { pointerId: 2, clientX: 490, clientY: 290 });
+      surface.dispatch("pointerup", { pointerId: 2 });
+      surface.dispatch("wheel", { deltaY: -120, deltaMode: 0 });
+      for (let t = 80; t <= 480; t += 20) {
+        runFrame(t);
+      }
+      expect(game.world.tick).toBe(pausedTick);
+      expect(game.camera.current.azimuth).not.toBeCloseTo(pausedAzimuth, 2);
+      expect(game.camera.current.distance).toBeLessThan(expectedHomeDistance);
+
+      game.resetView(false);
+      for (let t = 500; t <= 1500; t += 20) {
+        runFrame(t);
+      }
+      expect(game.world.tick).toBe(pausedTick);
+      expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 2);
+
+      // Simulate driving off the edge -> respawn disposes old overlay and restores scaled framing.
+      game.togglePaused();
+      key("w", "keyup");
+      key("d", "keyup");
+      firstBuggy.chassis.x = -100;
+      firstBuggy.chassis.y = -5;
+      runFrame(1520);
+      expect(game.buggy).not.toBe(firstBuggy);
+      expect(disposeFirst).toHaveBeenCalledTimes(1);
+      expect(mock.overlays.size).toBe(1);
+      expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 4);
+      expect(game.camera.bounds.minDistance).toBeCloseTo(expectedMinDistance, 4);
+      expect(game.camera.bounds.maxDistance).toBeCloseTo(expectedMaxDistance, 4);
+
+      // Orbit and zoom remain usable after respawn.
+      const postRespawnAzimuth = game.camera.current.azimuth;
+      surface.dispatch("pointerdown", { button: 0, pointerId: 3, clientX: 200, clientY: 200 });
+      surface.dispatch("pointermove", { pointerId: 3, clientX: 260, clientY: 220 });
+      surface.dispatch("pointerup", { pointerId: 3 });
+      surface.dispatch("wheel", { deltaY: -120, deltaMode: 0 });
+      runFrame(1540);
+      expect(game.camera.desired.azimuth).toBeLessThan(postRespawnAzimuth);
+      expect(game.camera.desired.distance).toBeLessThan(expectedHomeDistance);
+      expect(game.camera.desired.distance).toBeGreaterThanOrEqual(expectedMinDistance);
+
+      // Restart Drive disposes the post-respawn overlay and mounts a single fresh scaled overlay.
+      const [secondOverlay] = mock.overlays;
+      if (!(secondOverlay instanceof BuggyMeshOverlay)) throw new Error("Missing second overlay");
+      const disposeSecond = vi.spyOn(secondOverlay, "dispose");
+      game.resetDemo();
+      expect(disposeSecond).toHaveBeenCalledTimes(1);
+      expect(mock.overlays.size).toBe(1);
+      expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 4);
+
+      // Switching back to sandbox disposes the active overlay and restores sandbox framing & bounds.
+      const [thirdOverlay] = mock.overlays;
+      if (!(thirdOverlay instanceof BuggyMeshOverlay)) throw new Error("Missing third overlay");
+      const disposeThird = vi.spyOn(thirdOverlay, "dispose");
+      game.setMode("sandbox");
+      expect(disposeThird).toHaveBeenCalledTimes(1);
+      expect(mock.overlays.size).toBe(0);
+      expect(game.camera.current).toEqual(sandboxView);
+      expect(game.camera.bounds).toEqual(sandboxBounds);
     } finally {
       game.dispose();
     }

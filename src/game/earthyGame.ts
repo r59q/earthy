@@ -25,6 +25,7 @@ import {
 } from "../sim/voxelWorld.ts";
 import { OrbitCameraController } from "./cameraController.ts";
 import {
+  type BuggyFactory,
   DriveGameMode,
   type DriveTelemetry,
   type GameMode,
@@ -41,7 +42,7 @@ import {
   type VoxelRaycastHit,
 } from "./voxelRaycast.ts";
 
-export type { DriveTelemetry, GameModeCapabilities, GameModeId };
+export type { BuggyFactory, DriveTelemetry, GameModeCapabilities, GameModeId };
 
 export interface GameHudSnapshot {
   mode: GameModeId;
@@ -80,6 +81,8 @@ export interface EarthyGameOptions {
   renderer?: VoxelWorldRenderer;
   /** Optional custom renderer factory used when `renderer` is omitted. */
   createRenderer?: VoxelWorldRendererFactory;
+  /** Optional custom buggy factory for Drive mode (defaults to the standard kinematic Buggy). */
+  createBuggy?: BuggyFactory;
   onHudUpdate?: (snapshot: GameHudSnapshot) => void;
   /** Called if the 3D WebGL renderer enters fallback mode. */
   onRendererFallback?: (reason: string) => void;
@@ -213,7 +216,7 @@ export class EarthyGame {
     this.camera = new OrbitCameraController(this.sandboxWorld);
     this.modes = {
       sandbox: new SandboxGameMode(this.sandboxWorld),
-      drive: new DriveGameMode(this.sandboxWorld, driveWorldConfig),
+      drive: new DriveGameMode(this.sandboxWorld, driveWorldConfig, options.createBuggy),
     };
     this.modeContext = {
       renderer: this.renderer,
