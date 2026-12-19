@@ -21,6 +21,7 @@ import {
   DEFAULT_DRIVING_COURSE_WIDTH,
 } from "./voxelCourse.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
+import { WheelTracks } from "./wheelTracks.ts";
 
 const FLAT_WIDTH = 220;
 const FLAT_HEIGHT = 20;
@@ -134,9 +135,9 @@ describe("Buggy scale and default driving course", () => {
       expect(wheel.contact.maxZ).toBeLessThan(firstSection.maxZ);
     }
 
-    // Traverses Grass -> Sand -> Stone across the default course at fixed ticks.
+    // Traverses Grass -> Sand -> Stone across the expanded default course at fixed ticks.
     const seenSections = new Set<MaterialId>([fl.material]);
-    for (let tick = 0; tick < 600; tick += 1) {
+    for (let tick = 0; tick < 1400; tick += 1) {
       buggy.step(FORWARD);
       if (fl.grounded) {
         seenSections.add(fl.material);
@@ -148,6 +149,191 @@ describe("Buggy scale and default driving course", () => {
     expect(seenSections).toEqual(new Set([MaterialId.Grass, MaterialId.Sand, MaterialId.Stone]));
     expect(buggy.wheels.every((wheel) => wheel.material === MaterialId.Stone)).toBe(true);
     expectValidPose(buggy);
+  });
+
+  it("launches all four wheels airborne over the jump, works the suspension across rough terrain, and delivers substantially longer driving time than the 480-wide course", () => {
+    function simulateFullCourseRun(
+      width: number,
+      height: number,
+      depth: number,
+      chunkSize: number,
+    ) {
+      const world = new VoxelWorld(width, height, depth, 0x517cc1b7, chunkSize);
+      const layout = world.seedDrivingCourse();
+      const buggy = new Buggy(world, layout.start);
+      const tracks = new WheelTracks(world);
+
+      let maxConsecutiveAllAirTicks = 0;
+      let currentAllAirTicks = 0;
+      let maxMinWheelClearance = 0;
+      let landedAfterJump = false;
+      let sawPostJumpDrive = false;
+      let minChassisYOnCourse = Number.POSITIVE_INFINITY;
+      let reachedEdgeTick = -1;
+
+      const roughStats = {
+        minComp: Number.POSITIVE_INFINITY,
+        maxComp: Number.NEGATIVE_INFINITY,
+        maxAbsPitch: 0,
+        maxAbsBank: 0,
+        maxLeftRightDiff: 0,
+        minSpeed: Number.POSITIVE_INFINITY,
+        samples: 0,
+      };
+      const smoothStats = {
+        minComp: Number.POSITIVE_INFINITY,
+        maxComp: Number.NEGATIVE_INFINITY,
+        maxAbsPitch: 0,
+        maxAbsBank: 0,
+        samples: 0,
+      };
+      const seenMaterials = new Set<MaterialId>();
+
+      for (let tick = 1; tick <= 1800; tick += 1) {
+        world.step(1 / 60);
+        buggy.step(FORWARD, 1 / 60, tracks.onRoll);
+        const cx = buggy.chassis.x;
+
+        if (cx < world.width - BUGGY_WHEELBASE * 0.5) {
+          minChassisYOnCourse = Math.min(minChassisYOnCourse, buggy.chassis.y);
+        }
+        for (const wheel of buggy.wheels) {
+          if (wheel.grounded) {
+            seenMaterials.add(wheel.material);
+          }
+        }
+
+        if (layout.jump && cx >= layout.jump.rampStartX && cx <= layout.jump.landingEndX + 40) {
+          const allAirborne = buggy.wheels.every((w) => !w.grounded);
+          if (allAirborne) {
+            currentAllAirTicks += 1;
+            maxConsecutiveAllAirTicks = Math.max(maxConsecutiveAllAirTicks, currentAllAirTicks);
+            const flGround =
+              world.getSurfaceY(Math.floor(buggy.wheels[0].x), Math.floor(buggy.wheels[0].z)) + 1;
+            const rlGround =
+              world.getSurfaceY(Math.floor(buggy.wheels[2].x), Math.floor(buggy.wheels[2].z)) + 1;
+            const clearance = Math.min(
+              buggy.wheels[0].y - buggy.wheels[0].radius - flGround,
+              buggy.wheels[2].y - buggy.wheels[2].radius - rlGround,
+            );
+            maxMinWheelClearance = Math.max(maxMinWheelClearance, clearance);
+          } else {
+            if (currentAllAirTicks >= 5) {
+              landedAfterJump = true;
+            }
+            currentAllAirTicks = 0;
+          }
+        }
+        if (
+          layout.jump &&
+          landedAfterJump &&
+          cx > layout.jump.landingEndX + 20 &&
+          buggy.wheels.every((w) => w.grounded) &&
+          buggy.speed > 20
+        ) {
+          sawPostJumpDrive = true;
+        }
+
+        if (layout.rough && cx >= layout.rough.minX + 10 && cx <= layout.rough.maxX - 10) {
+          roughStats.samples += 1;
+          for (const wheel of buggy.wheels) {
+            roughStats.minComp = Math.min(roughStats.minComp, wheel.compression);
+            roughStats.maxComp = Math.max(roughStats.maxComp, wheel.compression);
+          }
+          roughStats.maxAbsPitch = Math.max(roughStats.maxAbsPitch, Math.abs(buggy.chassis.pitch));
+          roughStats.maxAbsBank = Math.max(roughStats.maxAbsBank, Math.abs(buggy.chassis.bank));
+          roughStats.maxLeftRightDiff = Math.max(
+            roughStats.maxLeftRightDiff,
+            Math.abs(buggy.wheels[0].compression - buggy.wheels[1].compression),
+            Math.abs(buggy.wheels[2].compression - buggy.wheels[3].compression),
+          );
+          roughStats.minSpeed = Math.min(roughStats.minSpeed, buggy.speed);
+        }
+
+        const stone = layout.sections[2];
+        if (cx >= stone.minX + 60 && cx <= stone.maxX - 60) {
+          smoothStats.samples += 1;
+          for (const wheel of buggy.wheels) {
+            smoothStats.minComp = Math.min(smoothStats.minComp, wheel.compression);
+            smoothStats.maxComp = Math.max(smoothStats.maxComp, wheel.compression);
+          }
+          smoothStats.maxAbsPitch = Math.max(
+            smoothStats.maxAbsPitch,
+            Math.abs(buggy.chassis.pitch),
+          );
+          smoothStats.maxAbsBank = Math.max(smoothStats.maxAbsBank, Math.abs(buggy.chassis.bank));
+        }
+
+        if (buggy.wheels[0].x >= world.width) {
+          reachedEdgeTick = tick;
+          break;
+        }
+      }
+
+      return {
+        layout,
+        usableLength: world.width - layout.start.x,
+        reachedEdgeTick,
+        maxConsecutiveAllAirTicks,
+        maxMinWheelClearance,
+        landedAfterJump,
+        sawPostJumpDrive,
+        minChassisYOnCourse,
+        roughStats,
+        smoothStats,
+        seenMaterials,
+        finalPose: { ...buggy.chassis },
+      };
+    }
+
+    const original = simulateFullCourseRun(480, 32, 192, 16);
+    const expanded = simulateFullCourseRun(
+      DEFAULT_DRIVING_COURSE_WIDTH,
+      DEFAULT_DRIVING_COURSE_HEIGHT,
+      DEFAULT_DRIVING_COURSE_DEPTH,
+      DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+    );
+    const replay = simulateFullCourseRun(
+      DEFAULT_DRIVING_COURSE_WIDTH,
+      DEFAULT_DRIVING_COURSE_HEIGHT,
+      DEFAULT_DRIVING_COURSE_DEPTH,
+      DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+    );
+
+    // Substantially longer usable route and full-throttle driving time vs the 480-wide course.
+    expect(original.reachedEdgeTick).toBeGreaterThan(0);
+    expect(expanded.reachedEdgeTick).toBeGreaterThan(0);
+    expect(expanded.usableLength).toBeGreaterThan(original.usableLength * 2);
+    expect(expanded.reachedEdgeTick).toBeGreaterThan(original.reachedEdgeTick * 2);
+
+    // Jump lifts all four wheels simultaneously, lands cleanly on the course without respawn, and continues driving.
+    expect(expanded.maxConsecutiveAllAirTicks).toBeGreaterThanOrEqual(10);
+    expect(expanded.maxMinWheelClearance).toBeGreaterThanOrEqual(4);
+    expect(expanded.landedAfterJump).toBe(true);
+    expect(expanded.sawPostJumpDrive).toBe(true);
+    expect(expanded.minChassisYOnCourse).toBeGreaterThan(10);
+
+    // Rough terrain visibly varies wheel compression and chassis attitude compared with the smooth stretch and stays passable.
+    expect(expanded.roughStats.samples).toBeGreaterThan(100);
+    expect(expanded.smoothStats.samples).toBeGreaterThan(100);
+    const roughCompSpan = expanded.roughStats.maxComp - expanded.roughStats.minComp;
+    const smoothCompSpan = expanded.smoothStats.maxComp - expanded.smoothStats.minComp;
+    expect(roughCompSpan).toBeGreaterThan(smoothCompSpan + 4);
+    expect(expanded.roughStats.maxLeftRightDiff).toBeGreaterThan(3);
+    expect(expanded.roughStats.maxAbsPitch).toBeGreaterThan(
+      expanded.smoothStats.maxAbsPitch + 0.03,
+    );
+    expect(expanded.roughStats.maxAbsBank).toBeGreaterThan(expanded.smoothStats.maxAbsBank + 0.06);
+    expect(expanded.roughStats.minSpeed).toBeGreaterThan(25);
+
+    // Reaches Grass, Sand, and Stone in one continuous run and replays identically.
+    expect(expanded.seenMaterials.has(MaterialId.Grass)).toBe(true);
+    expect(expanded.seenMaterials.has(MaterialId.Sand)).toBe(true);
+    expect(expanded.seenMaterials.has(MaterialId.Stone)).toBe(true);
+    expect(replay.reachedEdgeTick).toBe(expanded.reachedEdgeTick);
+    expect(replay.maxConsecutiveAllAirTicks).toBe(expanded.maxConsecutiveAllAirTicks);
+    expect(replay.maxMinWheelClearance).toBeCloseTo(expanded.maxMinWheelClearance, 6);
+    expect(replay.finalPose).toEqual(expanded.finalPose);
   });
 });
 
