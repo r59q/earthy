@@ -17,7 +17,7 @@ Open the local URL printed by Vite (by default `http://localhost:5173`).
 
 ## Controls
 
-Select **Drive buggy** to load the course. Hold **W** to drive straight from grass through sand onto stone. The readout shows signed speed in voxels per second and the surfaces touching the tires. Drag to orbit around the buggy and use the wheel to zoom, even while paused. Select **Boulder demo** to return to a fresh drop. Switching scenes resumes playback. If you drive off the edge, the buggy returns to the start at rest. Release and press the accelerator again to drive.
+Select **Drive buggy** to load the course. Hold **W** to accelerate along the grass approach, launch off the jump ramp, cross the uneven sand moguls, and settle onto the stone runout. The readout shows signed speed in voxels per second and the surfaces touching the tires. Drag to orbit around the buggy and use the wheel to zoom, even while paused. Select **Boulder demo** to return to a fresh drop. Switching scenes resumes playback. If you drive off the edge, the buggy returns to the start at rest. Release and press the accelerator again to drive.
 
 | Driving input           | Action                    |
 | ----------------------- | ------------------------- |
