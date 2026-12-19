@@ -265,7 +265,6 @@ export class EarthyGame {
       return;
     }
     this.syncViewportSize();
-    this.camera.applyTo(this.renderer);
     this.renderer.render(this.world, 1);
     this.emitHudSnapshot(0, true);
     this.loop.start();
@@ -480,7 +479,13 @@ export class EarthyGame {
     if (!size) {
       return;
     }
-    this.renderer.resize(size.width, size.height, getDevicePixelRatio());
+    this.resizeViewport(size.width, size.height);
+  }
+
+  private resizeViewport(width: number, height: number): void {
+    this.renderer.resize(width, height, getDevicePixelRatio());
+    this.camera.setViewportAspect(width / height);
+    this.camera.applyTo(this.renderer);
   }
 
   private onUpdate(dtSeconds: number): void {
@@ -574,7 +579,7 @@ export class EarthyGame {
         }
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
-          this.renderer.resize(width, height, getDevicePixelRatio());
+          this.resizeViewport(width, height);
           if (this.loop.isPaused) {
             this.renderer.render(this.world, 1);
           }

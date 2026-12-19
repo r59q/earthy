@@ -526,6 +526,14 @@ body {
     max-height: calc(100% - 16px);
   }
 
+  #tuning-panel {
+    width: clamp(180px, 100vw - 178px, 228px);
+  }
+
+  .setup-actions button {
+    padding: 0 7px;
+  }
+
   .drive-gauge {
     left: 8px;
     padding: 6px 8px;
@@ -547,5 +555,15 @@ body {
 
   #rpm-bar {
     background-size: 76px;
+  }
+}
+
+@media (max-width: 360px) {
+  .drive-gauge {
+    top: 58px;
+  }
+
+  #buggy-hud:has(#btn-tune[aria-expanded="true"]) .drive-gauge {
+    display: none;
   }
 }

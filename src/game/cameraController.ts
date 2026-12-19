@@ -31,6 +31,8 @@ export interface OrbitCameraState {
 }
 
 export interface OrbitCameraPreset {
+  /** Preserve horizontal framing on tall canvases. */
+  readonly framingAspect?: number;
   readonly homeAzimuth: number;
   readonly homeElevation: number;
   readonly homeDistance: number;
@@ -162,6 +164,7 @@ export function computeVehicleCameraScale(vehicle: VehicleCameraSubject): number
 export function createVehicleCameraPreset(vehicle: VehicleCameraSubject): OrbitCameraPreset {
   const scale = computeVehicleCameraScale(vehicle);
   return {
+    framingAspect: 1.2,
     // Orbit azimuth runs from +Z toward +X, opposite the vehicle's heading.
     homeAzimuth: DRIVE_CAMERA_FRAMING.azimuthOffset - vehicle.chassis.heading,
     homeElevation: DRIVE_CAMERA_FRAMING.elevation,
@@ -212,6 +215,8 @@ export class OrbitCameraController {
   private desiredTargetZ = 40;
 
   private dirty = true;
+  private framingAspect = 0;
+  private aspect = 4 / 3;
 
   constructor(world: WorldDimensions, options: OrbitCameraOptions = {}) {
     this.rotateSpeed = options.rotateSpeed ?? DEFAULT_ROTATE_SPEED;
@@ -269,6 +274,7 @@ export class OrbitCameraController {
 
   /** Apply a mode-defined camera preset (home framing and zoom distance limits). */
   applyPreset(preset: OrbitCameraPreset, snap = false): void {
+    this.framingAspect = preset.framingAspect ?? 0;
     this.homeAzimuth = preset.homeAzimuth;
     this.homeElevation = clamp(preset.homeElevation, this.minElevation, this.maxElevation);
     this.homeDistance = preset.homeDistance;
@@ -279,6 +285,11 @@ export class OrbitCameraController {
     this.maxDistance = preset.maxDistance;
 
     this.resetView(snap);
+  }
+
+  setViewportAspect(aspect: number): void {
+    this.aspect = aspect;
+    this.dirty = true;
   }
 
   /** Recompute default hero framing and zoom limits for the given world dimensions. */
@@ -393,7 +404,9 @@ export class OrbitCameraController {
 
   /** Immediately write the current spherical orbit pose to `renderer`. */
   applyTo(renderer: Pick<VoxelWorldRenderer, "setCameraOrbit">): void {
-    renderer.setCameraOrbit(this.azimuth, this.elevation, this.distance, {
+    // Apply after zoom so rotating the device preserves the user's orbit and zoom.
+    const distance = this.distance * Math.max(1, this.framingAspect / Math.max(0.3, this.aspect));
+    renderer.setCameraOrbit(this.azimuth, this.elevation, distance, {
       x: this.targetX,
       y: this.targetY,
       z: this.targetZ,
