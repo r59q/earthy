@@ -2,7 +2,7 @@ import type { BuggyTuning } from "./buggyTuning.ts";
 import { clamp } from "./math.ts";
 
 const IDLE_RPM = 950;
-const REDLINE = 6500;
+export const REDLINE = 6500;
 const RATIOS = [3.2, 2.32, 1.73, 1.32];
 const REVERSE_RATIO = 2.85;
 // The course runs at arcade scale. Map wheel rad/s to engine RPM and geared

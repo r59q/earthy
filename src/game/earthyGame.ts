@@ -81,7 +81,7 @@ export interface EarthyGameOptions {
   renderer?: VoxelWorldRenderer;
   /** Optional custom renderer factory used when `renderer` is omitted. */
   createRenderer?: VoxelWorldRendererFactory;
-  /** Optional custom buggy factory for Drive mode (defaults to the standard kinematic Buggy). */
+  /** Optional custom buggy factory for Drive mode. */
   createBuggy?: BuggyFactory;
   onHudUpdate?: (snapshot: GameHudSnapshot) => void;
   /** Called if the 3D WebGL renderer enters fallback mode. */
@@ -106,7 +106,7 @@ export class EarthyGame {
   readonly camera: OrbitCameraController;
 
   private readonly sandboxWorld: VoxelWorld;
-  private readonly modes: Readonly<Record<GameModeId, GameMode>>;
+  private readonly modes: { sandbox: SandboxGameMode; drive: DriveGameMode };
   private readonly modeContext: GameModeContext;
   private activeMode: GameMode;
   private activeWorld: VoxelWorld;
@@ -336,6 +336,10 @@ export class EarthyGame {
 
   get buggy(): Buggy | null {
     return this.activeMode.buggy;
+  }
+
+  get buggyTuning() {
+    return this.modes.drive.tuning;
   }
 
   setMode(modeId: GameModeId): void {
@@ -614,6 +618,7 @@ export class EarthyGame {
     }
 
     event.preventDefault();
+    this.canvas.focus?.({ preventScroll: true });
     if (typeof this.canvas.setPointerCapture === "function") {
       this.canvas.setPointerCapture(event.pointerId);
     }

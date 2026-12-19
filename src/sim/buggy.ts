@@ -231,7 +231,7 @@ export class Buggy {
     new BuggyWheel(-BUGGY_WHEELBASE / 2, BUGGY_TRACK / 2),
   ] as const;
 
-  readonly tuning = new BuggyTuning();
+  readonly tuning: BuggyTuning;
   readonly drivetrain = new BuggyDrivetrain(this.wheels);
 
   readonly suspension = new BuggySuspension();
@@ -252,8 +252,9 @@ export class Buggy {
   private readonly materialMinDistSq = new Float32Array(256);
   private readonly seenMaterials = new Uint8Array(256);
 
-  constructor(terrain: TerrainReadTarget, start: BuggyStart) {
+  constructor(terrain: TerrainReadTarget, start: BuggyStart, tuning = new BuggyTuning()) {
     this.terrain = terrain;
+    this.tuning = tuning;
     this.chassis = {
       x: start.x,
       y: start.y + BUGGY_RIDE_HEIGHT,

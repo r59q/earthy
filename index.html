@@ -28,8 +28,35 @@
         <div class="stage-frame">
           <canvas
             id="sim-canvas"
+            tabindex="0"
             aria-label="Earthy interactive 3D voxel simulation canvas"
           ></canvas>
+          <div id="buggy-hud" hidden>
+            <div class="drive-gauge" aria-live="off">
+              <span class="sr-only">Gear</span>
+              <strong id="drive-gear">1</strong>
+              <div>
+                <span id="drive-rpm"></span>
+                <div class="tachometer" aria-hidden="true"><div id="rpm-bar"></div></div>
+                <span id="drive-output"></span>
+              </div>
+            </div>
+            <div class="drive-setup">
+              <div class="setup-actions">
+                <button id="btn-tune" class="action-btn" type="button" aria-expanded="false" aria-controls="tuning-panel">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <path d="M1 4h3m4 0h7M1 12h7m4 0h3" />
+                    <circle cx="6" cy="4" r="2" /><circle cx="10" cy="12" r="2" />
+                  </svg>
+                  Tune buggy
+                </button>
+              </div>
+              <section id="tuning-panel" aria-label="Buggy tuning" hidden>
+                <div id="buggy-sliders"></div>
+                <button id="btn-defaults" class="action-btn" type="button">Restore defaults</button>
+              </section>
+            </div>
+          </div>
           <div id="webgl-fallback" class="stage-fallback" role="alert" hidden>
             <div class="stage-fallback-card">
               <h2 class="stage-fallback-title">3D WebGL Renderer Unavailable</h2>

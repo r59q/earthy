@@ -1,0 +1,71 @@
+import { BUGGY_RANGES, type BuggySetting, type BuggyTuning } from "../sim/buggyTuning.ts";
+
+const groups = [
+  ["Powertrain", "horsepower", "differential"],
+  ["Suspension", "stiffness", "damping"],
+  ["Tires", "friction", "pressure"],
+] as const;
+
+const labels: Record<BuggySetting, string> = {
+  horsepower: "Engine power",
+  differential: "Limited slip",
+  stiffness: "Spring rate",
+  damping: "Damping",
+  friction: "Friction",
+  pressure: "Pressure",
+};
+
+function display(key: BuggySetting, value: number): string {
+  if (key === "horsepower") return `${value} hp`;
+  if (key === "differential" || key === "damping") return `${Math.round(value * 100)}%`;
+  return `${value.toFixed(2)}×`;
+}
+
+export function bindBuggyControls(
+  controls: HTMLElement,
+  defaults: HTMLButtonElement,
+  tuning: BuggyTuning,
+  signal: AbortSignal,
+): void {
+  for (const [title, ...keys] of groups) {
+    const group = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = title;
+    group.append(legend);
+    for (const key of keys) {
+      const row = document.createElement("label");
+      const slider = document.createElement("input");
+      const value = document.createElement("span");
+      const { min, max, step, initial } = BUGGY_RANGES[key];
+      slider.type = "range";
+      slider.name = key;
+      slider.min = String(min);
+      slider.max = String(max);
+      slider.step = String(step);
+      slider.className = "brush-slider";
+      slider.value = String(tuning[key]);
+      value.setAttribute("aria-hidden", "true");
+      function update() {
+        tuning.set(key, slider.valueAsNumber);
+        const text = display(key, tuning[key]);
+        value.textContent = text;
+        slider.setAttribute("aria-valuetext", text);
+        slider.style.setProperty("--fill", `${((tuning[key] - min) / (max - min)) * 100}%`);
+      }
+      slider.addEventListener("input", update, { signal });
+      defaults.addEventListener(
+        "click",
+        () => {
+          slider.value = String(initial);
+          update();
+        },
+        { signal },
+      );
+      update();
+      row.append(labels[key], value, slider);
+      group.append(row);
+    }
+    controls.append(group);
+  }
+  signal.addEventListener("abort", () => controls.replaceChildren(), { once: true });
+}
