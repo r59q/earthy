@@ -44,6 +44,8 @@ export type RollingContactHandler = (
   buggy: Buggy,
   command: DrivingCommand,
   acceleration: number,
+  /** Time spent in this part of the swept footprint, in seconds. */
+  sampleDt: number,
 ) => boolean;
 
 const BASE_WHEEL_RADIUS = 0.6;
@@ -68,6 +70,8 @@ export const BUGGY_CONTACT_PATCH_HALF_WIDTH = BUGGY_WHEEL_WIDTH * 0.5;
 
 const CONTACT_HEIGHT_TOLERANCE = 0.25;
 const MAX_PATCH_CELLS = 256;
+// Covers even an outside tire at full lock and top speed in a 250 ms tick.
+const MAX_SWEEP_SAMPLES = 48;
 
 const MAX_STEER = Math.PI / 6;
 const BRAKE_DECELERATION = 205;
@@ -183,6 +187,10 @@ export class BuggyWheel {
   /** Signed shaft speed and excess tread spin magnitude, in radians/s. */
   spin = 0;
   slip = 0;
+  /** Signed hub speed along the steered tread, excluding excess spin (voxels/s). */
+  rollingSpeed = 0;
+  /** Magnitude of drive force after traction and differential limits, in acceleration units. */
+  driveForce = 0;
   /** Spring travel relative to ride height (+ compressed), in voxels. */
   compression = 0;
   /** Normal force relative to a quarter of the static vehicle weight. */
@@ -320,9 +328,11 @@ export class Buggy {
         const along = distance - wheel.right * turn;
         const across = (wheel.forward + BUGGY_WHEELBASE / 2) * turn;
         const travel = along * Math.cos(wheel.steering) + across * Math.sin(wheel.steering);
-        wheel.spin = travel / (dt * wheel.radius) + Math.sign(throttle) * wheel.slip;
+        wheel.rollingSpeed = travel / dt;
+        wheel.spin = wheel.rollingSpeed / wheel.radius + Math.sign(throttle) * wheel.slip;
         wheel.roll += wheel.spin * dt;
       } else {
+        wheel.rollingSpeed = 0;
         wheel.spin = 0;
       }
     }
@@ -331,20 +341,24 @@ export class Buggy {
     // At low tick rates even the outside front tire must sample overlapping
     // patches. Integrate drive forces just once and resolve real support along the way.
     const travel = Math.abs(distance) + Math.abs(turn) * (BUGGY_WHEELBASE + BUGGY_TRACK / 2);
-    const samples = onRoll ? Math.max(1, Math.ceil(travel / PATCH_FLAT_HALF_LENGTH)) : 1;
+    const samples = onRoll
+      ? clamp(Math.ceil(travel / PATCH_FLAT_HALF_LENGTH), 1, MAX_SWEEP_SAMPLES)
+      : 1;
+    const sampleDt = dt / samples;
+    const rolling = distance !== 0 || fl.slip + fr.slip + rl.slip + rr.slip > 0;
     for (let i = 0; i < samples; i++) {
       this.suspension.step(
         this,
         BUGGY_RIDE_HEIGHT,
         acceleration,
         (this.speed * turn) / dt,
-        dt / samples,
+        sampleDt,
       );
       body.x += dx / samples;
       body.z += dz / samples;
       body.heading += turn / samples;
       this.updateContacts();
-      if (distance !== 0 && body.y >= 0 && onRoll?.(this, command, acceleration)) {
+      if (rolling && body.y >= 0 && onRoll?.(this, command, acceleration, sampleDt)) {
         this.updateContacts();
       }
     }

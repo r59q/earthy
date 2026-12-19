@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Buggy } from "./buggy.ts";
+import { Buggy, type RollingContactHandler } from "./buggy.ts";
 import { MaterialId } from "./materials.ts";
 
 const drive = { throttle: 1, brake: 0, steer: 0 };
@@ -60,8 +60,34 @@ describe("buggy drivetrain", () => {
     open.step(drive);
     biased.step(drive);
     expect(biased.speed).toBeGreaterThan(open.speed);
+    expect(open.wheels[0].driveForce).toBe(open.wheels[1].driveForce);
     const [left, right] = biased.wheels;
+    expect(left.driveForce).toBeLessThan(right.driveForce);
     expect(left.spin).toBeGreaterThan(right.spin);
     expect(biased.drivetrain.front.spin).toBeCloseTo((left.spin + right.spin) / 2);
+  });
+
+  it("reports stationary wheelspin and divides a coarse tick among swept contacts", () => {
+    const buggy = onSurface(MaterialId.Grass);
+    buggy.tuning.set("horsepower", 240);
+    buggy.tuning.set("friction", 0.4);
+    const durations: number[] = [];
+    const sample: RollingContactHandler = (_, _command, _acceleration, dt) => {
+      durations.push(dt);
+      return false;
+    };
+    buggy.step({ ...drive, brake: 1 }, 1 / 60, sample);
+    expect(durations).toHaveLength(0);
+    buggy.step({ ...drive, brake: 0.7 }, 1 / 60, sample);
+    expect(buggy.wheels[0].rollingSpeed).toBe(0);
+    expect(buggy.wheels[0].slip).toBeGreaterThan(0);
+    expect(durations).toEqual([1 / 60]);
+
+    durations.length = 0;
+    buggy.speed = 90;
+    buggy.step({ ...drive, steer: 1 }, 0.25, sample);
+    expect(buggy.wheels[0].rollingSpeed).toBeGreaterThan(buggy.wheels[1].rollingSpeed);
+    expect(durations.length).toBeGreaterThan(1);
+    expect(durations.reduce((sum, dt) => sum + dt, 0)).toBeCloseTo(0.25);
   });
 });

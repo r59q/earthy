@@ -18,6 +18,7 @@ interface DrivenWheel {
   readonly grounded: boolean;
   spin: number;
   slip: number;
+  driveForce: number;
 }
 
 /** One differential carrier. The two half-shafts can turn at different speeds. */
@@ -39,7 +40,10 @@ export class DriveAxle {
     const right = this.transmit(this.right, demand, tuning.friction);
     // An open diff delivers equal torque, limited by the weaker patch.
     // Limited slip lets the better supported tire use more of its share.
-    return Math.min(left, right) + (tuning.differential * Math.abs(left - right)) / 2;
+    const shared = Math.min(left, right);
+    this.left.driveForce = shared + tuning.differential * (left - shared);
+    this.right.driveForce = shared + tuning.differential * (right - shared);
+    return (this.left.driveForce + this.right.driveForce) / 2;
   }
 
   private transmit(wheel: DrivenWheel, demand: number, friction: number): number {
