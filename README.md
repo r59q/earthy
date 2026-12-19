@@ -43,6 +43,25 @@ The gauge shows the automatic gear (1–4 or R), RPM, and current power and torq
 
 With a slider focused, use the arrow keys to adjust it and WASD to drive. Press **Esc** to close the panel. To inspect the springs, accelerate, press **B**, then pause and use **Step** to follow the rebound.
 
+### Repeating a deep rut in Drive
+
+Coasting leaves the turf intact. Under power, loaded tires can push soil aside or throw it behind them. Wheelspin digs even at low speed. Clay resists the tread more than Earth, and Stone stays intact.
+
+1. Select **Drive buggy**, restore defaults, set **Engine power** to **240 hp** and **Friction** to **0.40×**, then press **R** for fresh terrain.
+2. Hold **S** without steering until the buggy reverses off the edge and respawns. Release **S** and wait two seconds (120 ticks). Repeat without resetting.
+3. Pause after a pass and orbit to inspect the tracks. To test pulling out of a deep rut, resume and hold **W** after the last pass.
+
+On the default course (seed `0x517cc1b7`, 60 Hz), the 40 columns under the starting rear-left tread (`x = 37–41`, `z = 75–82`) gave these settled depths below the original surface at `y = 13`.
+
+| Reverse passes | Mean depth (voxels) | Depth range | Exposed material |
+| -------------: | ------------------: | ----------: | ---------------- |
+|              1 |               1.300 |         0–2 | Earth            |
+|              3 |               2.775 |         2–3 | Earth and Clay   |
+|              9 |               5.125 |         4–6 | Clay             |
+|             15 |               8.250 |         7–9 | Clay and Stone   |
+
+Run `npm run test -- src/game/earthyGame.test.ts -t "deepens the same tracks"` to replay the inputs headlessly and check the depth progression and reset.
+
 ### Sandbox and playback
 
 Brush and clear controls apply only in the sandbox. Playback and view controls work in both scenes.

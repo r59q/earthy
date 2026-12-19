@@ -692,22 +692,24 @@ describe("EarthyGame — 3D session controller", () => {
   });
 });
 
-function createDrivingSession() {
+function createDrivingSession(
+  driveWorld = { width: 300, height: 24, depth: 120, chunkSize: 16 },
+  seed = 777,
+  stepHz = 50,
+) {
   const { runFrame } = stubAnimationFrames();
   const browser = Object.assign(new EventTarget(), { document: new EventTarget() });
   vi.stubGlobal("window", browser);
   const surface = createMockCanvas();
   const mock = createMockRenderer();
   const snapshots: GameHudSnapshot[] = [];
-  const driveWorld = { width: 300, height: 24, depth: 120, chunkSize: 16 };
-  const seed = 777;
   const game = new EarthyGame({
     canvas: surface.canvas,
     width: 32,
     height: 24,
     depth: 32,
     driveWorld,
-    stepHz: 50,
+    stepHz,
     seed,
     renderer: mock.renderer,
     onHudUpdate: (snapshot) => snapshots.push(snapshot),
@@ -730,6 +732,83 @@ function createDrivingSession() {
 }
 
 describe("EarthyGame driving course", () => {
+  it("deepens the same tracks through the default course strata across respawns until reset", () => {
+    const { game, layout, key } = createDrivingSession(
+      {
+        width: DEFAULT_DRIVING_COURSE_WIDTH,
+        height: DEFAULT_DRIVING_COURSE_HEIGHT,
+        depth: DEFAULT_DRIVING_COURSE_DEPTH,
+        chunkSize: DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+      },
+      0x517cc1b7,
+      60,
+    );
+    try {
+      game.toggleDrive();
+      game.buggyTuning.set("horsepower", 240);
+      game.buggyTuning.set("friction", 0.4);
+      const { world } = game;
+      const total = world.gridParticles;
+      const { surfaceY } = layout.corridor;
+      const rear = game.buggy?.wheels[2];
+      if (!rear) throw new Error("Missing rear wheel");
+      const tread = [];
+      for (let x = Math.floor(rear.x) - 2; x <= Math.floor(rear.x) + 2; x++) {
+        for (let z = Math.floor(rear.z) - 4; z < Math.floor(rear.z) + 4; z++) {
+          let rock = surfaceY;
+          while (rock >= 0 && world.get(x, rock, z) !== MaterialId.Stone) rock--;
+          expect(rock).toBeGreaterThanOrEqual(0);
+          tread.push({ x, z, rock });
+        }
+      }
+
+      for (let pass = 1; pass <= 15; pass++) {
+        const buggy: Buggy | null = game.buggy;
+        key("s");
+        for (let i = 0; i < 600 && game.buggy === buggy; i++) game.stepOnce();
+        key("s", "keyup");
+        expect(game.buggy).not.toBe(buggy);
+        for (let i = 0; i < 120; i++) game.stepOnce();
+        expect(game.buggy?.chassis.x).toBe(layout.start.x);
+        expect(world.isSettling).toBe(false);
+        expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+
+        let depth = 0;
+        const exposed = new Set<MaterialId>();
+        for (const { x, z, rock } of tread) {
+          const top = world.getSurfaceY(x, z);
+          depth += surfaceY - top;
+          exposed.add(world.get(x, top, z));
+          expect(world.get(x, rock, z)).toBe(MaterialId.Stone);
+        }
+        const mean = depth / tread.length;
+        if (pass === 1) {
+          expect(mean).toBeGreaterThan(0);
+          expect(mean).toBeLessThan(2);
+          expect(exposed.has(MaterialId.Earth)).toBe(true);
+        } else if (pass === 3) {
+          expect(mean).toBeGreaterThan(2);
+          expect(mean).toBeLessThan(4);
+        } else if (pass === 9) {
+          expect(mean).toBeGreaterThan(4);
+          expect(exposed.has(MaterialId.Clay)).toBe(true);
+        } else if (pass === 15) {
+          expect(mean).toBeGreaterThan(6);
+          expect(exposed.has(MaterialId.Stone)).toBe(true);
+        }
+      }
+      game.resetDemo();
+      expect(world.gridParticles).toBe(total);
+      expect(world.exitedDebrisVoxelCount).toBe(0);
+      for (const { x, z } of tread) {
+        expect(world.getSurfaceY(x, z)).toBe(surfaceY);
+        expect(world.get(x, surfaceY, z)).toBe(MaterialId.Grass);
+      }
+    } finally {
+      game.dispose();
+    }
+  });
+
   it("reports live engine output and preserves the setup across fresh drives", () => {
     const { game, snapshots, key } = createDrivingSession();
     try {
@@ -777,14 +856,11 @@ describe("EarthyGame driving course", () => {
       expect(game.world.tick).toBeGreaterThan(50);
       expect(mock.overlays.size).toBe(1);
       expect(snapshots.at(-1)?.drive?.speed).toBe(0);
-      expect(snapshots.at(-1)?.drive?.contacts).toEqual([
-        MaterialId.Grass,
-        MaterialId.Grass,
-        MaterialId.Earth,
-        MaterialId.Earth,
-      ]);
+      const live = new Buggy(game.world, layout.start, original.tuning);
+      expect(snapshots.at(-1)?.drive?.contacts).toEqual(live.wheels.map((wheel) => wheel.material));
+      expect(game.buggy?.wheels).toEqual(live.wheels);
       expect(game.world.getSurfaceY(x, z)).toBeLessThan(height);
-      expect(game.buggy?.wheels[2].contact.contactY).toBeLessThan(layout.start.y);
+      expect(live.wheels.some((wheel) => wheel.contact.contactY < layout.start.y)).toBe(true);
       game.stepOnce();
       expect(game.buggy?.chassis.x).toBe(layout.start.x);
       expect(game.buggy?.speed).toBe(0);
@@ -914,15 +990,19 @@ describe("EarthyGame driving course", () => {
           time += 20;
           runFrame(time);
         }
-        // The rear axle runs through the turf already cut by the front tires.
-        const rear =
-          boundary.fromMaterial === MaterialId.Grass ? MaterialId.Earth : boundary.fromMaterial;
-        expect(buggy.wheels.map((w) => w.material)).toEqual([
-          boundary.toMaterial,
-          boundary.toMaterial,
-          rear,
-          rear,
-        ]);
+        for (const wheel of buggy.wheels.slice(0, 2)) {
+          expect(wheel.material).toBe(boundary.toMaterial);
+        }
+        // The front tires may have exposed subsoil in the rear axle's path.
+        for (const wheel of buggy.wheels.slice(2)) {
+          expect(wheel.contact.maxX).toBeLessThan(boundary.x);
+          const surfaces: MaterialId[] = [boundary.fromMaterial];
+          if (boundary.fromMaterial === MaterialId.Grass) surfaces.push(MaterialId.Earth);
+          expect(surfaces).toContain(wheel.material);
+          expect(wheel.contact.cellMaterial.subarray(0, wheel.contact.count)).toContain(
+            wheel.material,
+          );
+        }
         const { x, y, z } = buggy.chassis;
         expect(mock.orbitCalls.at(-1)?.target).toEqual({ x, y, z });
       }
@@ -1006,9 +1086,10 @@ describe("EarthyGame driving course", () => {
       const wheel = game.buggy?.wheels[2];
       if (!wheel) throw new Error("Missing rear wheel");
       const x = Math.floor(wheel.x) + 10;
-      const z = Math.floor(wheel.z);
-      const surface = drive.getSurfaceY(x, z);
-      const shade = drive.getShade(x, surface, z);
+      const tread = Array.from({ length: 8 }, (_, i) => Math.floor(wheel.z) - 4 + i);
+      const surface = drive.getSurfaceY(x, Math.floor(wheel.z));
+      const shades = tread.map((z) => drive.getShade(x, surface, z));
+      const hasRut = () => tread.some((z) => drive.getSurfaceY(x, z) < surface);
       const total = drive.gridParticles;
       expect(drive.dustCount).toBe(0);
       key("w");
@@ -1016,14 +1097,16 @@ describe("EarthyGame driving course", () => {
         runFrame(time);
       }
       expect(game.world.dustCount).toBeGreaterThan(0);
-      expect(drive.getSurfaceY(x, z)).toBeLessThan(surface);
+      expect(hasRut()).toBe(true);
       expect(drive.airborneVoxelCount).toBeGreaterThan(0);
       expect(drive.activeParticles + drive.exitedDebrisVoxelCount).toBe(total);
 
       game.resetDemo();
-      expect(drive.getSurfaceY(x, z)).toBe(surface);
-      expect(drive.get(x, surface, z)).toBe(MaterialId.Grass);
-      expect(drive.getShade(x, surface, z)).toBe(shade);
+      for (const z of tread) {
+        expect(drive.getSurfaceY(x, z)).toBe(surface);
+        expect(drive.get(x, surface, z)).toBe(MaterialId.Grass);
+      }
+      expect(tread.map((z) => drive.getShade(x, surface, z))).toEqual(shades);
       expect(drive.gridParticles).toBe(total);
       expect(drive.airborneVoxelCount).toBe(0);
       expect(game.world.dustCount).toBe(0);
@@ -1033,7 +1116,7 @@ describe("EarthyGame driving course", () => {
         runFrame(time);
       }
       expect(game.world.dustCount).toBeGreaterThan(0);
-      expect(drive.getSurfaceY(x, z)).toBeLessThan(surface);
+      expect(hasRut()).toBe(true);
       expect(drive.airborneVoxelCount).toBeGreaterThan(0);
 
       game.toggleDrive();
