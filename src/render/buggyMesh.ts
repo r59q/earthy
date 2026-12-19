@@ -1,10 +1,13 @@
 import * as THREE from "three";
-import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import {
+  antennaGeometry,
+  armGeometry,
+  axleGeometry,
+  chassisGeometry,
+  shockGeometry,
+  wheelGeometry,
+} from "./buggyParts.ts";
 import type { VoxelSceneContext, VoxelSceneOverlay } from "./voxelRenderer.ts";
-
-const FRAME = 0x273342;
-const PAINT = 0xff8126;
-const METAL = 0xc3cbd0;
 
 const BASE_WHEEL_RADIUS = 0.6;
 const BASE_WHEELBASE = 3;
@@ -33,10 +36,15 @@ export interface BuggyWheelPose {
   readonly right: number;
   readonly steering: number;
   readonly roll: number;
+  readonly flatLength?: number;
 }
 
 export interface BuggyPoseSource {
   readonly chassis: BuggyChassisPose;
+  readonly suspension?: {
+    readonly antennaForward: { readonly angle: number };
+    readonly antennaRight: { readonly angle: number };
+  };
   readonly wheels: readonly BuggyWheelPose[];
 }
 
@@ -128,95 +136,38 @@ export function measureBuggyDimensions(buggy: BuggyPoseSource): BuggyDimensions 
   };
 }
 
-// Bake the colored parts once so each independently moving part takes one draw.
-function colored(geometry: THREE.BufferGeometry, hex: number): THREE.BufferGeometry {
-  const color = new THREE.Color(hex);
-  const colors = new THREE.Float32BufferAttribute(
-    new Float32Array(geometry.getAttribute("position").count * 3),
-    3,
-  );
-  for (let i = 0; i < colors.count; i++) {
-    colors.setXYZ(i, color.r, color.g, color.b);
+type Part = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+
+/** Rotate the ground normal back into wheel space so the tread rolls through
+ * the flattened contact patch, while the rim and hub remain perfectly round. */
+function deformTire(mesh: Part, rest: THREE.BufferGeometry, roll: number, flat: number): void {
+  const original = rest.getAttribute("position");
+  const live = mesh.geometry.getAttribute("position");
+  if (flat === 0) {
+    live.array.set(original.array);
+    live.needsUpdate = true;
+    return;
   }
-  return geometry.setAttribute("color", colors);
+  const sin = Math.sin(roll);
+  const cos = Math.cos(roll);
+  const sag = 1 - Math.sqrt(1 - flat * flat);
+  for (let i = 0; i < live.count; i++) {
+    const x = original.getX(i);
+    const y = original.getY(i);
+    const z = original.getZ(i);
+    const down = x * sin - y * cos;
+    const bulge = sag * THREE.MathUtils.clamp((down - 0.62) / 0.25, 0, 1);
+    const shift = Math.min(1 - down, bulge);
+    live.setXYZ(i, x + shift * sin, y - shift * cos, z * (1 + bulge * 3.8));
+  }
+  live.needsUpdate = true;
 }
 
-function box(x: number, y: number, z: number, color: number): THREE.BufferGeometry {
-  return colored(new THREE.BoxGeometry(x, y, z), color);
-}
-
-/** Voxel units about the chassis center, nose along +X and driver's right along +Z. */
-function chassisGeometry(dims: BuggyDimensions): THREE.BufferGeometry {
-  const parts = [
-    box(3.9, 0.22, 1.15, FRAME).translate(0, -0.34, 0),
-    box(3.8, 0.36, 1.25, PAINT).translate(0, -0.08, 0),
-    box(1.2, 0.22, 1.22, PAINT).rotateZ(-0.15).translate(1.3, 0.12, 0),
-    box(0.82, 0.24, 1.2, FRAME).translate(-1.41, 0.18, 0),
-    box(1.45, 0.1, 1.48, PAINT).translate(-0.15, 1.22, 0),
-    box(0.12, 0.12, 1.44, FRAME).translate(-0.82, 1.13, 0),
-    box(0.12, 0.12, 1.44, FRAME).translate(0.5, 1.13, 0),
-  ];
-  for (const side of [-1, 1]) {
-    parts.push(
-      box(0.16, 0.16, 1.44, METAL).translate(side * 1.98, -0.26, 0),
-      box(0.08, 0.2, 0.29, 0xfff2ae).translate(1.92, 0, side * 0.43),
-      box(0.08, 0.17, 0.3, 0xe22528).translate(-1.92, -0.06, side * 0.43),
-      // Bucket seats, side rails and raked roll cage.
-      box(0.2, 0.72, 0.48, FRAME)
-        .rotateZ(0.16)
-        .translate(-0.42, 0.43, side * 0.32),
-      box(0.2, 0.2, 0.34, FRAME).translate(-0.49, 0.84, side * 0.32),
-      box(1.53, 0.22, 0.14, PAINT).translate(-0.05, 0.17, side * 0.65),
-      box(0.1, 1.16, 0.1, FRAME)
-        .rotateZ(-0.15)
-        .translate(-0.9, 0.6, side * 0.65),
-      box(0.1, 1.1, 0.1, FRAME)
-        .rotateZ(0.35)
-        .translate(0.68, 0.65, side * 0.65),
-      box(0.08, 1.02, 0.08, METAL)
-        .rotateZ(-0.7)
-        .translate(-1.18, 0.7, side * 0.55),
-    );
-  }
-  const merged = mergeGeometries(parts);
-  merged.scale(dims.scaleX, dims.scaleY, dims.bodyScaleZ);
-  merged.translate(dims.midX, dims.bodyOffsetY, dims.midZ);
-  return merged;
-}
-
-/** Unit-length axle beam along local Z; scaled and oriented per-frame between live left/right hubs. */
-function axleGeometry(thickness: number): THREE.BufferGeometry {
-  return box(thickness, thickness, 1, FRAME);
-}
-
-/** Unit radius, axle along Z. Both faces have a bright index mark for reading roll. */
-function wheelGeometry(): THREE.BufferGeometry {
-  function disc(radius: number, width: number, color: number) {
-    return colored(new THREE.CylinderGeometry(radius, radius, width, 20), color).rotateX(
-      Math.PI / 2,
-    );
-  }
-  const parts = [
-    disc(0.93, 0.76, 0x20232b),
-    disc(0.58, 0.8, METAL),
-    disc(0.46, 0.82, FRAME),
-    disc(0.18, 0.9, PAINT),
-  ];
-  for (let i = 0; i < 20; i++) {
-    parts.push(
-      box(0.21, 0.1, 0.8, 0x303641)
-        .translate(0, 0.945, 0)
-        .rotateZ((i * Math.PI) / 10),
-    );
-  }
-  for (let i = 0; i < 5; i++) {
-    parts.push(
-      box(0.12, 0.36, 0.84, i === 0 ? PAINT : METAL)
-        .translate(0, 0.32, 0)
-        .rotateZ((i * 2 * Math.PI) / 5),
-    );
-  }
-  return mergeGeometries(parts);
+interface WheelLinks {
+  readonly shock: Part;
+  readonly upper: THREE.Vector3;
+  readonly arm: Part;
+  readonly pivot: THREE.Vector3;
 }
 
 export class BuggyMeshOverlay implements VoxelSceneOverlay {
@@ -226,67 +177,122 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     roughness: 0.8,
   });
   private readonly tire = wheelGeometry();
-  private readonly axle: THREE.BufferGeometry;
+  private readonly resources = new Set<THREE.BufferGeometry>();
   readonly dimensions: BuggyDimensions;
-  readonly chassis: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
-  readonly axles: readonly [
-    THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>,
-    THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>,
-  ];
-  readonly wheels: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[];
+  readonly chassis: Part;
+  readonly axles: readonly [Part, Part];
+  readonly wheels: Part[];
+  readonly links: WheelLinks[];
+  readonly antenna: Part[];
   private readonly invChassisQuat = new THREE.Quaternion();
   private readonly localLeft = new THREE.Vector3();
   private readonly localRight = new THREE.Vector3();
   private readonly localDir = new THREE.Vector3();
+  private readonly knuckle = new THREE.Vector3();
   private disposed = false;
 
   constructor(buggy: BuggyPoseSource) {
     this.buggy = buggy;
-    this.dimensions = measureBuggyDimensions(buggy);
-    this.chassis = new THREE.Mesh(chassisGeometry(this.dimensions), this.material);
-    this.axle = axleGeometry(this.dimensions.axleThickness);
-    this.axles = [
-      new THREE.Mesh(this.axle, this.material),
-      new THREE.Mesh(this.axle, this.material),
-    ];
+    const dims = measureBuggyDimensions(buggy);
+    this.dimensions = dims;
+    this.chassis = this.part(chassisGeometry(dims));
+    const axle = axleGeometry(dims.axleThickness);
+    this.axles = [this.part(axle), this.part(axle)];
     this.chassis.add(...this.axles);
-    this.wheels = buggy.wheels.map((wheel) => {
-      const mesh = new THREE.Mesh(this.tire, this.material);
-      mesh.scale.setScalar(wheel.radius);
-      return mesh;
+
+    const arm = armGeometry(dims.scaleY);
+    const shock = shockGeometry(dims.scaleY);
+    this.links = buggy.wheels.map((wheel) => {
+      const end = Math.sign(wheel.forward - dims.midX);
+      const z = dims.midZ + Math.sign(wheel.right - dims.midZ) * 0.65 * dims.bodyScaleZ;
+      const link = {
+        arm: this.part(arm),
+        shock: this.part(shock),
+        upper: new THREE.Vector3(
+          dims.midX + end * 1.12 * dims.scaleX,
+          dims.bodyOffsetY + 0.64 * dims.scaleY,
+          z,
+        ),
+        pivot: new THREE.Vector3(
+          dims.midX + end * 0.72 * dims.scaleX,
+          dims.bodyOffsetY - 0.26 * dims.scaleY,
+          z,
+        ),
+      };
+      this.chassis.add(link.arm, link.shock);
+      return link;
     });
-    for (const mesh of [this.chassis, ...this.axles, ...this.wheels]) {
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
+
+    const rod = antennaGeometry(false);
+    this.antenna = [
+      this.part(rod),
+      this.part(rod),
+      this.part(rod),
+      this.part(antennaGeometry(true)),
+    ];
+    let parent = this.chassis;
+    for (const segment of this.antenna) {
+      if (parent === this.chassis) {
+        segment.position.set(
+          dims.midX - 1.72 * dims.scaleX,
+          dims.bodyOffsetY + 0.3 * dims.scaleY,
+          dims.midZ - 0.36 * dims.bodyScaleZ,
+        );
+        segment.scale.setScalar(dims.scaleY);
+      } else {
+        segment.position.y = 0.4;
+      }
+      parent.add(segment);
+      parent = segment;
     }
+
+    this.wheels = buggy.wheels.map(() => {
+      const tire = this.tire.clone();
+      const positions = tire.getAttribute("position");
+      if (positions instanceof THREE.BufferAttribute) positions.setUsage(THREE.DynamicDrawUsage);
+      return this.part(tire);
+    });
     this.update();
   }
 
+  private part(geometry: THREE.BufferGeometry): Part {
+    this.resources.add(geometry);
+    const mesh = new THREE.Mesh(geometry, this.material);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return mesh;
+  }
+
   attach({ overlayRoot }: VoxelSceneContext): void {
-    if (!this.disposed) {
-      overlayRoot.add(this.chassis, ...this.wheels);
-    }
+    if (!this.disposed) overlayRoot.add(this.chassis, ...this.wheels);
   }
 
   update(): void {
-    const body = this.buggy.chassis;
+    const { chassis: body, suspension } = this.buggy;
     this.chassis.position.copy(body);
     this.chassis.rotation.set(-body.bank, -body.heading, body.pitch, "YZX");
     this.invChassisQuat.copy(this.chassis.quaternion).invert();
+    this.alignAxle(this.axles[0], 0);
+    this.alignAxle(this.axles[1], 2);
 
-    // Align front and rear axles directly between live world-space left/right hubs.
-    this.alignAxle(this.axles[0], this.buggy.wheels[0], this.buggy.wheels[1], body);
-    this.alignAxle(this.axles[1], this.buggy.wheels[2], this.buggy.wheels[3], body);
+    for (const segment of this.antenna) {
+      segment.rotation.x = (suspension?.antennaRight.angle ?? 0) / this.antenna.length;
+      segment.rotation.z = (0.12 - (suspension?.antennaForward.angle ?? 0)) / this.antenna.length;
+    }
 
     // Hubs are already in world space. Keep tires upright independent of body pitch and bank.
     for (let i = 0; i < this.wheels.length; i++) {
       const wheel = this.buggy.wheels[i];
       const mesh = this.wheels[i];
-      if (wheel && mesh) {
-        mesh.position.copy(wheel);
-        mesh.scale.setScalar(wheel.radius);
-        mesh.rotation.set(0, -body.heading - wheel.steering, -wheel.roll, "YZX");
+      if (!wheel || !mesh) continue;
+      const flat = (wheel.flatLength ?? 0) / wheel.radius;
+      if (mesh.rotation.z !== -wheel.roll || mesh.userData.flat !== flat) {
+        deformTire(mesh, this.tire, wheel.roll, flat);
+        mesh.userData.flat = flat;
       }
+      mesh.position.copy(wheel);
+      mesh.scale.setScalar(wheel.radius);
+      mesh.rotation.set(0, -body.heading - wheel.steering, -wheel.roll, "YZX");
     }
   }
 
@@ -294,40 +300,39 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     if (this.disposed) return;
     this.disposed = true;
     this.chassis.removeFromParent();
-    for (const axle of this.axles) axle.removeFromParent();
+    this.chassis.clear();
     for (const wheel of this.wheels) wheel.removeFromParent();
-    this.chassis.geometry.dispose();
-    this.axle.dispose();
+    for (const geometry of this.resources) geometry.dispose();
+    this.resources.clear();
     this.tire.dispose();
     this.material.dispose();
   }
 
-  private alignAxle(
-    axle: THREE.Mesh,
-    left: BuggyWheelPose | undefined,
-    right: BuggyWheelPose | undefined,
-    body: BuggyChassisPose,
-  ): void {
+  private alignAxle(axle: Part, index: number): void {
+    const { chassis, wheels } = this.buggy;
+    const left = wheels[index];
+    const right = wheels[index + 1];
     if (!left || !right) {
-      axle.scale.set(1, 1, 0);
+      axle.visible = false;
       return;
     }
-    this.localLeft
-      .set(left.x - body.x, left.y - body.y, left.z - body.z)
-      .applyQuaternion(this.invChassisQuat);
-    this.localRight
-      .set(right.x - body.x, right.y - body.y, right.z - body.z)
-      .applyQuaternion(this.invChassisQuat);
-    axle.position.addVectors(this.localLeft, this.localRight).multiplyScalar(0.5);
-    this.localDir.subVectors(this.localRight, this.localLeft);
-    const span = this.localDir.length();
-    if (span > 1e-6) {
-      this.localDir.divideScalar(span);
-      axle.quaternion.setFromUnitVectors(UNIT_Z, this.localDir);
-      axle.scale.set(1, 1, span);
-    } else {
-      axle.quaternion.identity();
-      axle.scale.set(1, 1, 0);
+    this.localLeft.copy(left).sub(chassis).applyQuaternion(this.invChassisQuat);
+    this.localRight.copy(right).sub(chassis).applyQuaternion(this.invChassisQuat);
+    this.align(axle, this.localLeft, this.localRight);
+    for (let side = 0; side < 2; side++) {
+      const link = this.links[index + side];
+      if (!link) continue;
+      this.knuckle.lerpVectors(this.localLeft, this.localRight, side === 0 ? 0.17 : 0.83);
+      this.align(link.shock, link.upper, this.knuckle);
+      this.align(link.arm, link.pivot, this.knuckle);
     }
+  }
+
+  private align(mesh: Part, from: THREE.Vector3, to: THREE.Vector3): void {
+    mesh.position.addVectors(from, to).multiplyScalar(0.5);
+    this.localDir.subVectors(to, from);
+    const span = this.localDir.length();
+    mesh.scale.z = span;
+    if (span > 1e-6) mesh.quaternion.setFromUnitVectors(UNIT_Z, this.localDir.divideScalar(span));
   }
 }
