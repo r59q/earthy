@@ -62,6 +62,26 @@ On the default course (seed `0x517cc1b7`, 60 Hz), the 40 columns under the start
 
 Run `npm run test -- src/game/earthyGame.test.ts -t "deepens the same tracks"` to replay the inputs headlessly and check the depth progression and reset.
 
+#### Getting stuck in self-dug ruts and recovering
+
+Deep pockets resist the leading tire arc and, once both axles sink past the underbody clearance, high-center the chassis on the undisturbed crown between the tracks. The unloaded tires lose traction and spin while forward progress stalls in bounds.
+
+1. Select **Drive buggy**, open **Tune buggy**, restore defaults, set **Engine power** to **240 hp** and **Friction** to **0.40×**, then press **R** for fresh terrain.
+2. Without steering, alternate short bursts of **W** and **S** over the same patch (~0.25 s / 15 ticks each, 20 cycles), then tap **B** (~0.5 s / 30 ticks) to settle.
+3. Hold **W** continuously for 3 seconds (180 ticks). The engine revs near redline and all four tires spin in place inside the ~6–7 voxel ruts with negligible forward travel.
+4. Press **R** to reset the course with fresh turf and the same tuning, then hold **W** for 3 seconds to confirm full forward travel returns.
+
+On the default course (seed `0x517cc1b7`, 60 Hz, 240 hp, 0.40× friction), holding **W** for 3.0 s (180 ticks) produced:
+
+| Surface state                      | Pre-hold mean rut depth (voxels) | 3.0 s forward travel (voxels) | Min tire roll (rad) |
+| ---------------------------------- | -------------------------------: | ----------------------------: | ------------------: |
+| Fresh turf (control)               |                             0.00 |                         90.01 |               16.97 |
+| Shallow tracks (2 W/S cycles)      |                             2.22 |                         70.63 |               15.96 |
+| Deep self-dug ruts (20 W/S cycles) |                             5.65 |                          0.02 |               11.54 |
+| After Drive reset (`R`)            |                             0.00 |                         90.01 |               16.97 |
+
+Run `npm run test -- src/game/earthyGame.test.ts -t "bogs the buggy in bounds"` to replay this sequence and reset check headlessly.
+
 ### Sandbox and playback
 
 Brush and clear controls apply only in the sandbox. Playback and view controls work in both scenes.

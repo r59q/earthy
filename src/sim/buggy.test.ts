@@ -972,3 +972,193 @@ describe("Buggy tire spray", () => {
     );
   });
 });
+
+describe("Buggy deep self-dug rut trapping", () => {
+  function resetCourseRun(world: VoxelWorld, hp = 240, friction = 0.4) {
+    const layout = world.seedDrivingCourse();
+    const buggy = new Buggy(world, layout.start);
+    buggy.tuning.set("horsepower", hp);
+    buggy.tuning.set("friction", friction);
+    const tracks = new WheelTracks(world);
+    return { world, layout, buggy, tracks };
+  }
+
+  function stepCoupled(
+    run: ReturnType<typeof resetCourseRun>,
+    command: DrivingCommand,
+    ticks: number,
+  ): void {
+    for (let i = 0; i < ticks; i += 1) {
+      run.world.step(1 / 60);
+      run.buggy.step(command, 1 / 60, run.tracks.onRoll);
+    }
+  }
+
+  function rockInPlace(run: ReturnType<typeof resetCourseRun>, cycles: number): void {
+    for (let c = 0; c < cycles; c += 1) {
+      stepCoupled(run, FORWARD, 15);
+      stepCoupled(run, REVERSE, 15);
+    }
+    stepCoupled(run, BRAKE, 30);
+  }
+
+  it("traps the buggy in deep self-dug ruts while keeping shallow tracks drivable and freeing it once trapping terrain is removed", () => {
+    const world = new VoxelWorld(
+      DEFAULT_DRIVING_COURSE_WIDTH,
+      DEFAULT_DRIVING_COURSE_HEIGHT,
+      DEFAULT_DRIVING_COURSE_DEPTH,
+      0x517cc1b7,
+      DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+    );
+
+    // Fresh-ground control over 3 seconds (180 fixed ticks at 60 Hz).
+    const fresh = resetCourseRun(world);
+    stepCoupled(fresh, FORWARD, 180);
+    const freshTravel = fresh.buggy.chassis.x - fresh.layout.start.x;
+    expect(freshTravel).toBeGreaterThan(80);
+
+    // Shallow tracks (2 rocking cycles) remain practical and drivable with the same controls.
+    const shallow = resetCourseRun(world);
+    rockInPlace(shallow, 2);
+    const shallowStartX = shallow.buggy.chassis.x;
+    stepCoupled(shallow, FORWARD, 180);
+    const shallowTravel = shallow.buggy.chassis.x - shallowStartX;
+    expect(shallowTravel).toBeGreaterThan(50);
+
+    // Progressive digging across 20 rocking cycles deepens ruts until the buggy bogs in bounds.
+    const trapped = resetCourseRun(world);
+    const nominalTopY = trapped.layout.corridor.surfaceY + 1;
+    const meanWheelDepth = () =>
+      trapped.buggy.wheels.reduce((sum, w) => sum + (nominalTopY - w.contact.contactY), 0) / 4;
+
+    rockInPlace(trapped, 2);
+    const depthAfter2 = meanWheelDepth();
+    rockInPlace(trapped, 3);
+    const depthAfter5 = meanWheelDepth();
+    rockInPlace(trapped, 15);
+    const depthAfter20 = meanWheelDepth();
+
+    expect(depthAfter2).toBeGreaterThan(0.5);
+    expect(depthAfter5).toBeGreaterThan(depthAfter2 + 1.5);
+    expect(depthAfter20).toBeGreaterThan(depthAfter5 + 0.5);
+    expect(depthAfter20).toBeGreaterThan(5.5);
+
+    // Sustained forward power over 3 seconds (180 ticks) yields negligible progress with strong wheel effort.
+    const trappedStartX = trapped.buggy.chassis.x;
+    const rollBefore = trapped.buggy.wheels.map((w) => w.roll);
+    let maxRpm = 0;
+    let maxTorque = 0;
+    let maxPower = 0;
+    let maxBellyLoad = 0;
+    let minSlipSeen = Number.POSITIVE_INFINITY;
+
+    for (let tick = 0; tick < 180; tick += 1) {
+      trapped.world.step(1 / 60);
+      trapped.buggy.step(FORWARD, 1 / 60, trapped.tracks.onRoll);
+      expectValidPose(trapped.buggy);
+      expect(trapped.buggy.chassis.y).toBeGreaterThan(20);
+      expect(Number.isFinite(trapped.buggy.drivetrain.rpm)).toBe(true);
+      expect(Number.isFinite(trapped.buggy.drivetrain.torque)).toBe(true);
+      expect(Number.isFinite(trapped.buggy.suspension.bellyLoad)).toBe(true);
+      maxRpm = Math.max(maxRpm, trapped.buggy.drivetrain.rpm);
+      maxTorque = Math.max(maxTorque, trapped.buggy.drivetrain.torque);
+      maxPower = Math.max(maxPower, trapped.buggy.drivetrain.power);
+      maxBellyLoad = Math.max(maxBellyLoad, trapped.buggy.suspension.bellyLoad);
+      if (tick >= 30) {
+        for (const wheel of trapped.buggy.wheels) {
+          minSlipSeen = Math.min(minSlipSeen, wheel.slip);
+        }
+      }
+    }
+
+    const trappedTravel = trapped.buggy.chassis.x - trappedStartX;
+    const minRollDelta = Math.min(
+      ...trapped.buggy.wheels.map((w, i) => w.roll - (rollBefore[i] ?? 0)),
+    );
+    expect(Math.abs(trappedTravel)).toBeLessThan(1);
+    expect(freshTravel).toBeGreaterThan(Math.abs(trappedTravel) * 50);
+    expect(minRollDelta).toBeGreaterThan(8);
+    expect(minSlipSeen).toBeGreaterThan(1);
+    expect(maxRpm).toBeGreaterThan(5000);
+    expect(maxTorque).toBeGreaterThan(0);
+    expect(maxPower).toBeGreaterThan(0);
+    expect(maxBellyLoad).toBeGreaterThan(0.2);
+
+    // Continued sustained demand (reverse) stays trapped and finite.
+    const reverseStartX = trapped.buggy.chassis.x;
+    stepCoupled(trapped, REVERSE, 90);
+    expect(Math.abs(trapped.buggy.chassis.x - reverseStartX)).toBeLessThan(1);
+    expectValidPose(trapped.buggy);
+
+    // Removing the trapping terrain (rut walls and center ridge) frees the exact same buggy immediately.
+    const rutFloorY =
+      Math.floor(Math.min(...trapped.buggy.wheels.map((w) => w.contact.contactY))) - 1;
+    for (let z = 60; z <= 132; z += 1) {
+      for (let x = 20; x <= 260; x += 1) {
+        for (let y = rutFloorY + 1; y < trapped.world.height; y += 1) {
+          if (trapped.world.get(x, y, z) !== MaterialId.Empty) {
+            trapped.world.set(x, y, z, MaterialId.Empty);
+          }
+        }
+      }
+    }
+    const clearedStartX = trapped.buggy.chassis.x;
+    stepCoupled(trapped, FORWARD, 180);
+    expect(trapped.buggy.chassis.x - clearedStartX).toBeGreaterThan(80);
+    expectValidPose(trapped.buggy);
+
+    // Determinism: replaying the full excavation-to-stuck sequence reproduces identical state.
+    const replayA = resetCourseRun(world);
+    rockInPlace(replayA, 15);
+    stepCoupled(replayA, FORWARD, 60);
+    const snapshotA = {
+      speed: replayA.buggy.speed,
+      chassis: { ...replayA.buggy.chassis },
+      rolls: replayA.buggy.wheels.map((w) => w.roll),
+      contactYs: replayA.buggy.wheels.map((w) => w.contact.contactY),
+    };
+    const replayB = resetCourseRun(world);
+    rockInPlace(replayB, 15);
+    stepCoupled(replayB, FORWARD, 60);
+    expect(replayB.buggy.speed).toBe(snapshotA.speed);
+    expect(replayB.buggy.chassis).toStrictEqual(snapshotA.chassis);
+    expect(replayB.buggy.wheels.map((w) => w.roll)).toStrictEqual(snapshotA.rolls);
+    expect(replayB.buggy.wheels.map((w) => w.contact.contactY)).toStrictEqual(snapshotA.contactYs);
+  }, 15_000);
+
+  it("unloads tires when high-centered on a center ridge, recovers immediately on flat ground, and stays finite under extreme tuning", () => {
+    const world = flatWorld(MaterialId.Stone, 220, 24, 160);
+    fillBox(world, 0, world.width - 1, 1, 11, 0, world.depth - 1, MaterialId.Earth);
+    // Cut two 7-voxel deep wheel channels leaving an intact center crown under the belly.
+    const probe = new Buggy(world, { x: 80.5, y: 12, z: 80, heading: 0 });
+    const leftZ = Math.floor(probe.wheels[0].z);
+    const rightZ = Math.floor(probe.wheels[1].z);
+    fillBox(world, 40, 120, 5, 11, leftZ - 4, leftZ + 4, MaterialId.Empty);
+    fillBox(world, 40, 120, 5, 11, rightZ - 4, rightZ + 4, MaterialId.Empty);
+
+    const buggy = new Buggy(world, { x: 80.5, y: 12, z: 80, heading: 0 });
+    drive(buggy, IDLE, 30);
+    expect(buggy.underbodyContact).toBe(1);
+    expect(buggy.suspension.bellyLoad).toBeGreaterThan(0.5);
+    expect(buggy.wheels.every((w) => w.load < 0.6)).toBe(true);
+
+    // Under extreme stiffness/damping and coarse ticks while bellied out, state remains finite.
+    buggy.tuning.set("stiffness", 2);
+    buggy.tuning.set("damping", 0.2);
+    for (let i = 0; i < 40; i += 1) {
+      buggy.step(FORWARD, 0.25);
+      expectValidPose(buggy);
+      expect(Number.isFinite(buggy.suspension.bellyLoad)).toBe(true);
+    }
+
+    // Lowering the center ridge down to the channel floor immediately removes belly support.
+    fillBox(world, 0, world.width - 1, 5, 11, 0, world.depth - 1, MaterialId.Empty);
+    drive(buggy, IDLE, 60);
+    expect(buggy.underbodyContact).toBe(0);
+    expect(buggy.suspension.bellyLoad).toBe(0);
+    expect(buggy.wheels.every((w) => w.load > 0.85)).toBe(true);
+    const beforeX = buggy.chassis.x;
+    drive(buggy, FORWARD, 60);
+    expect(buggy.chassis.x - beforeX).toBeGreaterThan(20);
+  });
+});

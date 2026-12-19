@@ -35,9 +35,9 @@ export class DriveAxle {
     return (this.left.spin + this.right.spin) / 2;
   }
 
-  drive(demand: number, tuning: BuggyTuning): number {
-    const left = this.transmit(this.left, demand, tuning.friction);
-    const right = this.transmit(this.right, demand, tuning.friction);
+  drive(demand: number, tuning: BuggyTuning, minLoad = 0.85): number {
+    const left = this.transmit(this.left, demand, tuning.friction, minLoad);
+    const right = this.transmit(this.right, demand, tuning.friction, minLoad);
     // An open diff delivers equal torque, limited by the weaker patch.
     // Limited slip lets the better supported tire use more of its share.
     const shared = Math.min(left, right);
@@ -46,10 +46,10 @@ export class DriveAxle {
     return (this.left.driveForce + this.right.driveForce) / 2;
   }
 
-  private transmit(wheel: DrivenWheel, demand: number, friction: number): number {
+  private transmit(wheel: DrivenWheel, demand: number, friction: number, minLoad: number): number {
     const grip = wheel.grip * friction;
-    // Limit the impact of sharp load changes from individual voxel steps.
-    const capacity = TRACTION_LIMIT * grip * clamp(wheel.load, 0.85, 1.4);
+    // Limit sharp load dips from single voxel steps while letting high-centered wheels unload.
+    const capacity = TRACTION_LIMIT * grip * clamp(wheel.load, minLoad, 1.4);
     // Excess demand spins the tread faster than the hub travels.
     wheel.slip = wheel.grounded ? Math.max(0, demand - capacity) * 0.035 : 0;
     return Math.min(capacity, demand * Math.sqrt(grip));
@@ -75,7 +75,7 @@ export class BuggyDrivetrain {
     return this.gear < 0 ? REVERSE_RATIO : (RATIOS[this.gear - 1] ?? 1);
   }
 
-  step(throttle: number, roadSpin: number, tuning: BuggyTuning, dt: number): number {
+  step(throttle: number, roadSpin: number, tuning: BuggyTuning, dt: number, bellyLoad = 0): number {
     const shaft = Math.abs(this.front.spin + this.rear.spin) * 0.5 * RPM_PER_RADIAN_PER_SECOND;
     // Gate shifts on road speed so wheelspin cannot repeatedly up- and downshift.
     const coupledRpm = Math.abs(roadSpin) * RPM_PER_RADIAN_PER_SECOND * this.ratio;
@@ -104,7 +104,9 @@ export class BuggyDrivetrain {
     this.torque = load * Math.min((peak / 5600) * curve, peak / this.rpm);
     this.power = (this.torque * this.rpm) / NM_RPM_PER_HP;
     const demand = this.torque * this.ratio * ACCELERATION_PER_NM;
-    const thrust = (this.front.drive(demand, tuning) + this.rear.drive(demand, tuning)) / 2;
+    const minLoad = 0.85 * (1 - clamp(bellyLoad, 0, 1));
+    const thrust =
+      (this.front.drive(demand, tuning, minLoad) + this.rear.drive(demand, tuning, minLoad)) / 2;
     return Math.sign(throttle) * thrust;
   }
 }
