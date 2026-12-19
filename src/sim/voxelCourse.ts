@@ -1,4 +1,4 @@
-import { MaterialId } from "./materials.ts";
+import { isMobileMaterial, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import { fbm2D } from "./prng.ts";
 import {
@@ -26,26 +26,27 @@ export const DEFAULT_COURSE_SECTION_ORDER: DrivingCourseOrder = [
 ];
 
 /**
- * Default dimensions and chunk size for the expanded Drive buggy scene (`480 × 32 × 192`).
+ * Default dimensions and chunk size for the expanded Drive buggy course (`1200 × 32 × 192`).
  *
  * Sized around the full-size buggy planning envelope (`70` voxels long × `42` voxels wide,
- * scaled from the baseline buggy to ~20-voxel-diameter tires):
- * - `width = 480`: three 160-voxel sections (Grass, Sand, Stone), each >2.2× the 70-voxel
- *   envelope length, with `start.x = 56.5` (21.5 voxels rear margin, 68.5 voxels forward
- *   run-up on Grass before Sand).
- * - `height = 32`: avoids a blanket 3D memory increase while keeping 14 voxels of geological
- *   strata (`surfaceY = 13`, 4-voxel Sand bed over Earth/Clay/Stone), 6-voxel banks, and
- *   18 voxels of in-bounds air headroom above the level corridor.
- * - `depth = 192`: produces a 152-voxel level corridor flanked by 20-voxel gentle banks,
- *   giving >3.6× the 42-voxel envelope width so the full footprint can turn away from the
- *   straight line without immediately leaving the map.
- * - `chunkSize = 16`: keeps the expanded course at 30 × 2 × 12 = 720 chunks (fewer than
- *   the 80 × 64 × 80 sandbox's 800 chunks) for responsive loading and WebGL2 rendering.
+ * ~20-voxel-diameter tires) with a playable jump, uneven rough terrain, and full runout:
+ * - `width = 1200`: three 400-voxel sections (Grass, Sand, Stone), giving ~1,135 voxels of
+ *   usable forward route from `start.x = 64.5` (2.68× the previous 480-wide course):
+ *   approach runway + jump ramp + landing basin on Grass, smooth entry + 260-voxel uneven
+ *   moguls on Sand, and a 400-voxel smooth Stone runout to regain control before the edge.
+ * - `height = 32`: keeps dense array volume lean (~7.37M cells across 2 vertical chunk layers)
+ *   while supporting `surfaceY = 13`, a 15-voxel jump ramp crest (`y = 28`) with headroom,
+ *   a 6-voxel landing basin (`y = 7`) over full strata, and ±3–4 voxel rough bumps.
+ * - `depth = 192`: produces a 152-voxel driving corridor flanked by 20-voxel gentle banks,
+ *   giving >3.6× the 42-voxel envelope width for steering and turns.
+ * - `chunkSize = 24`: divides the expanded course into 50 × 2 × 8 = 800 chunks (matching
+ *   the 80 × 64 × 80 sandbox chunk count) with ~424 active GPU chunk meshes for smooth
+ *   WebGL2 loading and frame pacing.
  */
-export const DEFAULT_DRIVING_COURSE_WIDTH = 480;
+export const DEFAULT_DRIVING_COURSE_WIDTH = 1200;
 export const DEFAULT_DRIVING_COURSE_HEIGHT = 32;
 export const DEFAULT_DRIVING_COURSE_DEPTH = 192;
-export const DEFAULT_DRIVING_COURSE_CHUNK_SIZE = 16;
+export const DEFAULT_DRIVING_COURSE_CHUNK_SIZE = 24;
 
 /**
  * Geometric planning envelope (in voxels) for a full-size buggy with ~20-voxel-diameter tires,
@@ -62,6 +63,12 @@ export const BUGGY_PLANNING_ENVELOPE = {
 /** Flanking banks crest (`maxRise = 6` at `0.3` slope) within ~20 voxels, so wider maps expand the flat corridor. */
 const MAX_DEFAULT_BANK_WIDTH = 20;
 
+/** Minimum world dimensions required to fit full-size buggy approach, jump, rough stretch, and runout. */
+const MIN_OBSTACLE_COURSE_WIDTH = 900;
+const MIN_OBSTACLE_COURSE_HEIGHT = 28;
+const MIN_OBSTACLE_CORRIDOR_WIDTH = 60;
+const EXPANDED_COURSE_START_CELL_X = 64;
+
 export interface DrivingCourseOptions {
   /** Target driving-surface height as a fraction of world height (default `0.44`). */
   baseHeightRatio?: number;
@@ -71,6 +78,12 @@ export interface DrivingCourseOptions {
   sandDepth?: number;
   /** Custom ordering of the three surface regions along +X (default `[Grass, Sand, Stone]`). */
   sectionOrder?: DrivingCourseOrder;
+  /**
+   * Enable or disable the playable jump and rough-terrain obstacles.
+   * Defaults to `true` when dimensions can comfortably fit full-size buggy obstacles, and `false`
+   * on compact custom worlds.
+   */
+  obstacles?: boolean;
 }
 
 export interface CoursePose {
@@ -96,13 +109,13 @@ export interface DrivingCourseCorridor {
   readonly minX: number;
   /** Exclusive ending X voxel index of the course. */
   readonly maxX: number;
-  /** Inclusive starting Z voxel index of the level driving corridor. */
+  /** Inclusive starting Z voxel index of the driving corridor. */
   readonly minZ: number;
-  /** Exclusive ending Z voxel index of the level driving corridor. */
+  /** Exclusive ending Z voxel index of the driving corridor. */
   readonly maxZ: number;
   /** Center Z coordinate of the driving corridor in world units. */
   readonly centerZ: number;
-  /** Integer Y index of the top exposed voxel along the level driving corridor. */
+  /** Integer Y index of the nominal level driving surface along the corridor. */
   readonly surfaceY: number;
 }
 
@@ -112,11 +125,11 @@ export interface DrivingCourseSection {
   readonly minX: number;
   /** Exclusive ending X voxel index of this surface section. */
   readonly maxX: number;
-  /** Inclusive starting Z voxel index of the level driving corridor. */
+  /** Inclusive starting Z voxel index of the driving corridor. */
   readonly minZ: number;
-  /** Exclusive ending Z voxel index of the level driving corridor. */
+  /** Exclusive ending Z voxel index of the driving corridor. */
   readonly maxZ: number;
-  /** Integer Y index of the top exposed voxel in this section's corridor. */
+  /** Integer Y index of the nominal level driving surface in this section. */
   readonly surfaceY: number;
 }
 
@@ -127,12 +140,63 @@ export interface DrivingCourseBoundary {
   readonly toMaterial: DrivingCourseMaterial;
 }
 
+export interface DrivingCourseJump {
+  /** Inclusive X index where the approach ramp begins climbing from `corridor.surfaceY`. */
+  readonly rampStartX: number;
+  /** Exclusive X index of the ramp lip (crest voxel is at `rampEndX - 1`). */
+  readonly rampEndX: number;
+  /** Peak exposed voxel Y index at the ramp lip (`rampEndX - 1`). */
+  readonly crestSurfaceY: number;
+  /** Inclusive X index where the landing basin begins (`rampEndX`). */
+  readonly landingStartX: number;
+  /** Exclusive X index where the landing floor finishes before the exit ramp rises back to level. */
+  readonly landingFlatEndX: number;
+  /** Exclusive X index where the landing exit slope returns to `corridor.surfaceY`. */
+  readonly landingEndX: number;
+  /** Lowest exposed voxel Y index in the landing basin. */
+  readonly troughSurfaceY: number;
+  /** Back-slope drop per column behind the lip (`0` = sheer lip on solid rock/turf, `1` = 45° for powder). */
+  readonly lipDropSlope: number;
+  /** Inclusive Z start of the jump span. */
+  readonly minZ: number;
+  /** Exclusive Z end of the jump span. */
+  readonly maxZ: number;
+}
+
+export interface DrivingCourseRoughSection {
+  /** Inclusive X index where the uneven bump field begins. */
+  readonly minX: number;
+  /** Exclusive X index where the uneven bump field ends. */
+  readonly maxX: number;
+  /** Inclusive Z start of the uneven bump field. */
+  readonly minZ: number;
+  /** Exclusive Z end of the uneven bump field. */
+  readonly maxZ: number;
+  /** Minimum exposed voxel Y index reached across the rough section. */
+  readonly minSurfaceY: number;
+  /** Maximum exposed voxel Y index reached across the rough section. */
+  readonly maxSurfaceY: number;
+  /** Maximum upward bump amplitude above `corridor.surfaceY` in voxels. */
+  readonly maxRise: number;
+  /** Maximum downward dip amplitude below `corridor.surfaceY` in voxels. */
+  readonly maxDip: number;
+}
+
 export interface DrivingCourseLayout {
   readonly seed: number;
   readonly start: CoursePose;
   readonly corridor: DrivingCourseCorridor;
   readonly sections: readonly [DrivingCourseSection, DrivingCourseSection, DrivingCourseSection];
   readonly boundaries: readonly [DrivingCourseBoundary, DrivingCourseBoundary];
+  /** Playable jump ramp and landing basin metadata, or `null` on compact/flat courses. */
+  readonly jump: DrivingCourseJump | null;
+  /** Separate uneven rough-terrain stretch metadata, or `null` on compact/flat courses. */
+  readonly rough: DrivingCourseRoughSection | null;
+}
+
+function smoothstep(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
 }
 
 function validateSectionOrder(order: DrivingCourseOrder): void {
@@ -152,8 +216,179 @@ function validateSectionOrder(order: DrivingCourseOrder): void {
   }
 }
 
+function canFitCourseObstacles(width: number, height: number, corridorWidth: number): boolean {
+  return (
+    width >= MIN_OBSTACLE_COURSE_WIDTH &&
+    height >= MIN_OBSTACLE_COURSE_HEIGHT &&
+    corridorWidth >= MIN_OBSTACLE_CORRIDOR_WIDTH
+  );
+}
+
+function sampleRoughOffset(
+  x: number,
+  z: number,
+  rough: Pick<DrivingCourseRoughSection, "minX" | "maxX" | "minZ" | "maxZ" | "maxRise" | "maxDip">,
+  centerZ: number,
+): number {
+  if (x < rough.minX || x >= rough.maxX || z < rough.minZ || z >= rough.maxZ) {
+    return 0;
+  }
+
+  const spanX = rough.maxX - rough.minX;
+  const spanZ = rough.maxZ - rough.minZ;
+  const xFade = Math.min(28, Math.max(8, Math.floor(spanX * 0.14)));
+  const zFade = Math.min(14, Math.max(4, Math.floor(spanZ * 0.14)));
+
+  const envX = Math.min(
+    smoothstep((x - rough.minX) / xFade),
+    smoothstep((rough.maxX - 1 - x) / xFade),
+  );
+  const envZ = Math.min(
+    smoothstep((z - rough.minZ) / zFade),
+    smoothstep((rough.maxZ - 1 - z) / zFade),
+  );
+  const env = envX * envZ;
+  if (env <= 0) {
+    return 0;
+  }
+
+  const lx = x - rough.minX;
+  const lz = z - centerZ;
+  // Multi-wavelength asymmetric moguls: low slope (|Δy| <= 1 across all 8 neighbors so mobile
+  // Sand stays stable) while exciting pitch, bank, and independent left/right wheel compression.
+  const longWave = Math.sin(lx * ((2 * Math.PI) / 64)) * 1.6;
+  const staggeredMoguls =
+    Math.sin(lx * ((2 * Math.PI) / 44) + 1.1) * Math.sin(lz * ((2 * Math.PI) / 72)) * 2.4;
+  const diagonalRidge = Math.cos(lx * ((2 * Math.PI) / 92) - lz * ((2 * Math.PI) / 84)) * 1.2;
+  const raw = env * (longWave + staggeredMoguls + diagonalRidge);
+  return clamp(Math.round(raw), -rough.maxDip, rough.maxRise);
+}
+
+function sampleCorridorSurfaceY(
+  x: number,
+  z: number,
+  corridor: DrivingCourseCorridor,
+  jump: DrivingCourseJump | null,
+  rough: DrivingCourseRoughSection | null,
+): number {
+  if (jump && z >= jump.minZ && z < jump.maxZ) {
+    if (x >= jump.rampStartX && x < jump.rampEndX) {
+      const denom = Math.max(1, jump.rampEndX - 1 - jump.rampStartX);
+      const t = (x - jump.rampStartX) / denom;
+      return corridor.surfaceY + Math.round((jump.crestSurfaceY - corridor.surfaceY) * t);
+    }
+    if (x >= jump.landingStartX && x < jump.landingFlatEndX) {
+      if (jump.lipDropSlope > 0) {
+        const dropOffset = x - jump.landingStartX + 1;
+        return Math.max(jump.troughSurfaceY, jump.crestSurfaceY - dropOffset * jump.lipDropSlope);
+      }
+      return jump.troughSurfaceY;
+    }
+    if (x >= jump.landingFlatEndX && x < jump.landingEndX) {
+      const denom = Math.max(1, jump.landingEndX - 1 - jump.landingFlatEndX);
+      const t = (x - jump.landingFlatEndX) / denom;
+      return Math.round(
+        jump.troughSurfaceY + (corridor.surfaceY - jump.troughSurfaceY) * smoothstep(t),
+      );
+    }
+  }
+
+  if (rough) {
+    const offset = sampleRoughOffset(x, z, rough, corridor.centerZ);
+    if (offset !== 0) {
+      return corridor.surfaceY + offset;
+    }
+  }
+
+  return corridor.surfaceY;
+}
+
+function computeJumpLayout(
+  section0: DrivingCourseSection,
+  corridor: DrivingCourseCorridor,
+  startCellX: number,
+  worldHeight: number,
+): DrivingCourseJump {
+  const span0 = section0.maxX - section0.minX;
+  const exitBuffer = Math.min(12, Math.max(8, Math.floor(span0 * 0.03)));
+  const rampStartX = clamp(
+    Math.max(startCellX + 64, section0.minX + Math.floor(span0 * 0.45)),
+    startCellX + 48,
+    section0.maxX - 140,
+  );
+  const availForJump = section0.maxX - exitBuffer - rampStartX;
+  const rampLength = clamp(Math.round(availForJump * 0.56), 72, 116);
+  const rampEndX = rampStartX + rampLength;
+
+  const remaining = availForJump - rampLength;
+  const exitLength = clamp(Math.round(remaining * 0.43), 24, 40);
+  const landingStartX = rampEndX;
+  const landingFlatEndX = rampEndX + Math.max(24, remaining - exitLength);
+  const landingEndX = Math.min(section0.maxX - exitBuffer, landingFlatEndX + exitLength);
+
+  // Leave >= 3 empty voxels above crest so even Grass tire ridges fit strictly in bounds.
+  const crestSurfaceY = Math.min(corridor.surfaceY + 15, worldHeight - 4);
+  const troughSurfaceY = Math.max(6, corridor.surfaceY - 6);
+  const lipDropSlope = isMobileMaterial(section0.material) ? 1 : 0;
+
+  return {
+    rampStartX,
+    rampEndX,
+    crestSurfaceY,
+    landingStartX,
+    landingFlatEndX,
+    landingEndX,
+    troughSurfaceY,
+    lipDropSlope,
+    minZ: corridor.minZ,
+    maxZ: corridor.maxZ,
+  };
+}
+
+function computeRoughLayout(
+  section1: DrivingCourseSection,
+  corridor: DrivingCourseCorridor,
+  worldHeight: number,
+): DrivingCourseRoughSection {
+  const span1 = section1.maxX - section1.minX;
+  const entryMargin = Math.min(100, Math.floor(span1 * 0.25));
+  const exitMargin = Math.min(40, Math.floor(span1 * 0.1));
+  const minX = section1.minX + entryMargin;
+  const maxX = section1.maxX - exitMargin;
+
+  const corridorWidth = corridor.maxZ - corridor.minZ;
+  const zInset = clamp(Math.floor((corridorWidth - 44) * 0.25), 2, 10);
+  const minZ = corridor.minZ + zInset;
+  const maxZ = corridor.maxZ - zInset;
+
+  const maxRise = clamp(worldHeight - 4 - corridor.surfaceY, 2, 4);
+  const maxDip = clamp(corridor.surfaceY - 7, 2, 3);
+
+  const spec = { minX, maxX, minZ, maxZ, maxRise, maxDip };
+  let minOffset = 0;
+  let maxOffset = 0;
+  for (let z = minZ; z < maxZ; z += 1) {
+    for (let x = minX; x < maxX; x += 1) {
+      const offset = sampleRoughOffset(x, z, spec, corridor.centerZ);
+      if (offset < minOffset) minOffset = offset;
+      if (offset > maxOffset) maxOffset = offset;
+    }
+  }
+
+  return {
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    minSurfaceY: corridor.surfaceY + minOffset,
+    maxSurfaceY: corridor.surfaceY + maxOffset,
+    maxRise,
+    maxDip,
+  };
+}
+
 /**
- * Compute deterministic layout metadata (sections, boundaries, corridor, and start pose)
+ * Compute deterministic layout metadata (sections, boundaries, corridor, obstacles, and start pose)
  * for a three-surface voxel driving course without mutating any world state.
  */
 export function computeDrivingCourseLayout(
@@ -200,6 +435,15 @@ export function computeDrivingCourseLayout(
   const boundary1 = Math.floor(width / 3);
   const boundary2 = Math.floor((width * 2) / 3);
 
+  const corridor: DrivingCourseCorridor = {
+    minX: 0,
+    maxX: width,
+    minZ,
+    maxZ,
+    centerZ,
+    surfaceY,
+  };
+
   const sections: readonly [DrivingCourseSection, DrivingCourseSection, DrivingCourseSection] = [
     {
       material: sectionOrder[0],
@@ -240,9 +484,22 @@ export function computeDrivingCourseLayout(
     },
   ];
 
+  const includeObstacles =
+    (options.obstacles ?? true) && canFitCourseObstacles(width, height, corridorWidth);
+
   const firstSectionSpan = boundary1;
-  const startCellX = clamp(Math.floor(firstSectionSpan * 0.35), 0, Math.max(0, boundary1 - 1));
+  const rawStartCellX = Math.floor(firstSectionSpan * 0.35);
+  const startCellX = clamp(
+    includeObstacles ? Math.min(rawStartCellX, EXPANDED_COURSE_START_CELL_X) : rawStartCellX,
+    0,
+    Math.max(0, boundary1 - 1),
+  );
   const heading = 0;
+
+  const jump = includeObstacles
+    ? computeJumpLayout(sections[0], corridor, startCellX, height)
+    : null;
+  const rough = includeObstacles ? computeRoughLayout(sections[1], corridor, height) : null;
 
   return {
     seed,
@@ -254,50 +511,55 @@ export function computeDrivingCourseLayout(
       forwardX: Math.cos(heading),
       forwardZ: Math.sin(heading),
     },
-    corridor: {
-      minX: 0,
-      maxX: width,
-      minZ,
-      maxZ,
-      centerZ,
-      surfaceY,
-    },
+    corridor,
     sections,
     boundaries,
+    jump,
+    rough,
   };
 }
 
 /**
- * Compute the height of flanking terrain outside the level driving corridor.
- * The slope and noise frequency are Lipschitz-bounded so adjacent 8-connected columns
- * never differ by more than 1 voxel, preventing mobile Sand on banks from avalanching.
+ * Compute the deterministic exposed surface Y index for any `(x, z)` column in a driving course.
+ *
+ * Inside the corridor, returns the nominal level surface plus any jump or rough-terrain relief.
+ * Outside the corridor, flanking terrain rises gently with Lipschitz-bounded slope and noise so
+ * mobile Sand on banks never avalanches.
  */
-function sampleColumnSurfaceY(
+export function sampleDrivingCourseSurfaceY(
   x: number,
   z: number,
-  corridor: DrivingCourseCorridor,
+  layout: DrivingCourseLayout,
   worldHeight: number,
-  seed: number,
 ): number {
+  const { corridor, jump, rough, seed } = layout;
   if (z >= corridor.minZ && z < corridor.maxZ) {
-    return corridor.surfaceY;
+    return sampleCorridorSurfaceY(x, z, corridor, jump, rough);
   }
+
+  const clampedZ = z < corridor.minZ ? corridor.minZ : corridor.maxZ - 1;
+  const edgeSurfaceY = sampleCorridorSurfaceY(x, clampedZ, corridor, jump, rough);
 
   const dist = z < corridor.minZ ? corridor.minZ - z : z - (corridor.maxZ - 1);
   if (dist <= 1) {
-    return corridor.surfaceY;
+    return edgeSurfaceY;
   }
 
   const maxRise = clamp(worldHeight - 2 - corridor.surfaceY, 0, 6);
-  if (maxRise <= 0) {
-    return corridor.surfaceY;
-  }
-
   const baseSlope = (dist - 1) * 0.3;
   const bankNoise = (fbm2D(x * 0.05, z * 0.05, seed ^ 0x45d9f3b, 2, 2.0, 0.5) + 1) * 0.5;
   const noiseScale = Math.min(2.0, (dist - 1) * 0.25);
-  const rise = clamp(Math.round(baseSlope + bankNoise * noiseScale), 0, maxRise);
-  return corridor.surfaceY + rise;
+  const bankTargetY =
+    corridor.surfaceY +
+    (maxRise > 0 ? clamp(Math.round(baseSlope + bankNoise * noiseScale), 0, maxRise) : 0);
+
+  if (edgeSurfaceY === corridor.surfaceY) {
+    return bankTargetY;
+  }
+
+  // Smoothly taper jump embankments or landing basins into the flanking studio banks.
+  const taper = smoothstep((dist - 1) / 14);
+  return clamp(Math.round(edgeSurfaceY + (bankTargetY - edgeSurfaceY) * taper), 1, worldHeight - 2);
 }
 
 function sectionMaterialAtX(
@@ -333,7 +595,8 @@ const COURSE_GRASS_LAYER_CONFIG: StratifiedLayerConfig = {
 
 /**
  * Populate a 3D voxel world with a deterministic connected driving course featuring
- * adjacent exposed Grass, Sand, and Stone sections over realistic geological strata.
+ * adjacent exposed Grass, Sand, and Stone sections over realistic geological strata,
+ * plus a playable jump and rough-terrain stretch on expanded courses.
  *
  * Clears any previous world state, boulder, or debris and resets the world PRNG to
  * `world.initialSeed` so reseeding reproduces identical cells, shades, and start pose.
@@ -361,12 +624,12 @@ export function seedDrivingCourse(
     earth: COURSE_SAND_EARTH_LAYER,
     clay: COURSE_SAND_CLAY_LAYER,
   };
-  const { corridor, sections } = layout;
+  const { sections } = layout;
 
   for (let z = 0; z < world.depth; z += 1) {
     for (let x = 0; x < world.width; x += 1) {
       const surfaceMaterial = sectionMaterialAtX(x, sections);
-      const colSurfaceY = sampleColumnSurfaceY(x, z, corridor, world.height, seed);
+      const colSurfaceY = sampleDrivingCourseSurfaceY(x, z, layout, world.height);
       const colHeight = colSurfaceY + 1;
 
       if (surfaceMaterial === MaterialId.Stone) {

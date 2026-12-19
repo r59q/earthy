@@ -20,6 +20,7 @@ import {
   DEFAULT_DRIVING_COURSE_DEPTH,
   DEFAULT_DRIVING_COURSE_HEIGHT,
   DEFAULT_DRIVING_COURSE_WIDTH,
+  sampleDrivingCourseSurfaceY,
 } from "../sim/voxelCourse.ts";
 import {
   DEFAULT_CHUNK_SIZE,
@@ -1121,11 +1122,20 @@ describe("EarthyGame driving course", () => {
         },
       });
 
-      // Verify Grass, Sand, Stone sections exist on the expanded world.
+      // Verify Grass, Sand, Stone sections and obstacle surface heights exist on the expanded world.
+      expect(expectedDriveLayout.jump).not.toBeNull();
+      expect(expectedDriveLayout.rough).not.toBeNull();
       for (const section of expectedDriveLayout.sections) {
         const sampleX = Math.floor((section.minX + section.maxX) * 0.5);
         const sampleZ = Math.floor(expectedDriveLayout.corridor.centerZ);
-        expect(firstDriveWorld.get(sampleX, section.surfaceY, sampleZ)).toBe(section.material);
+        const expectedSurfaceY = sampleDrivingCourseSurfaceY(
+          sampleX,
+          sampleZ,
+          expectedDriveLayout,
+          firstDriveWorld.height,
+        );
+        expect(firstDriveWorld.getSurfaceY(sampleX, sampleZ)).toBe(expectedSurfaceY);
+        expect(firstDriveWorld.get(sampleX, expectedSurfaceY, sampleZ)).toBe(section.material);
       }
 
       const initialDriveParticles = firstDriveWorld.activeParticles;
@@ -1483,6 +1493,132 @@ describe("EarthyGame driving course", () => {
       expect(mock.overlays.size).toBe(0);
       expect(game.camera.current).toEqual(sandboxView);
       expect(game.camera.bounds).toEqual(sandboxBounds);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("traverses the default Drive jump and rough terrain from spawn with normal controls without respawn, follows with camera, and resets deterministically", () => {
+    const { runFrame } = stubAnimationFrames();
+    const browser = Object.assign(new EventTarget(), { document: new EventTarget() });
+    vi.stubGlobal("window", browser);
+    const surface = createMockCanvas(960, 600);
+    const mock = createMockRenderer();
+
+    const game = new EarthyGame({
+      canvas: surface.canvas,
+      seed: 0x517cc1b7,
+      stepHz: 60,
+      renderer: mock.renderer,
+    });
+
+    function key(keyName: string, type = "keydown"): void {
+      const event = Object.assign(new Event(type, { cancelable: true }), {
+        key: keyName,
+        repeat: false,
+      });
+      browser.dispatchEvent(event);
+    }
+
+    game.start();
+    try {
+      game.toggleDrive();
+      const spawnedBuggy = game.buggy;
+      if (!spawnedBuggy) throw new Error("Missing drive buggy");
+
+      const layout = computeDrivingCourseLayout(
+        game.world.width,
+        game.world.height,
+        game.world.depth,
+        game.world.initialSeed,
+      );
+      expect(layout.jump).not.toBeNull();
+      expect(layout.rough).not.toBeNull();
+      if (!layout.jump || !layout.rough) throw new Error("Expected default course obstacles");
+
+      const initialParticles = game.world.activeParticles;
+      const crestX = layout.jump.rampEndX - 1;
+      const midZ = Math.floor(layout.corridor.centerZ);
+      const initialCrestY = game.world.getSurfaceY(crestX, midZ);
+      expect(initialCrestY).toBe(layout.jump.crestSurfaceY);
+
+      key("w");
+      let timeMs = 0;
+      runFrame(timeMs);
+
+      let allAirborneSteps = 0;
+      let landedAndContinued = false;
+      let maxRoughBank = 0;
+      let maxRoughCompSpan = 0;
+      let roughMinComp = Number.POSITIVE_INFINITY;
+      let roughMaxComp = Number.NEGATIVE_INFINITY;
+      const seenMaterials = new Set<MaterialId>();
+
+      // Advance at 60Hz (~16.67ms/frame) across the jump, rough Sand section, and into Stone.
+      for (let step = 1; step <= 1100; step += 1) {
+        timeMs = (step * 1000) / 60;
+        runFrame(timeMs);
+        expect(game.buggy).toBe(spawnedBuggy);
+
+        for (const wheel of spawnedBuggy.wheels) {
+          if (wheel.grounded) seenMaterials.add(wheel.material);
+        }
+
+        const cx = spawnedBuggy.chassis.x;
+        if (cx >= layout.jump.rampStartX && cx <= layout.jump.landingEndX + 40) {
+          if (spawnedBuggy.wheels.every((w) => !w.grounded)) {
+            allAirborneSteps += 1;
+          }
+        }
+        if (
+          allAirborneSteps >= 5 &&
+          cx > layout.jump.landingEndX + 20 &&
+          spawnedBuggy.wheels.every((w) => w.grounded)
+        ) {
+          landedAndContinued = true;
+        }
+        if (cx >= layout.rough.minX + 10 && cx <= layout.rough.maxX - 10) {
+          maxRoughBank = Math.max(maxRoughBank, Math.abs(spawnedBuggy.chassis.bank));
+          for (const wheel of spawnedBuggy.wheels) {
+            roughMinComp = Math.min(roughMinComp, wheel.compression);
+            roughMaxComp = Math.max(roughMaxComp, wheel.compression);
+          }
+          maxRoughCompSpan = roughMaxComp - roughMinComp;
+        }
+        if (
+          spawnedBuggy.wheels[2].grounded &&
+          spawnedBuggy.wheels[2].material === MaterialId.Stone &&
+          cx > layout.sections[2].minX + 60
+        ) {
+          break;
+        }
+      }
+
+      expect(allAirborneSteps).toBeGreaterThanOrEqual(10);
+      expect(landedAndContinued).toBe(true);
+      expect(maxRoughBank).toBeGreaterThan(0.06);
+      expect(maxRoughCompSpan).toBeGreaterThan(4);
+      expect(seenMaterials.has(MaterialId.Grass)).toBe(true);
+      expect(seenMaterials.has(MaterialId.Sand)).toBe(true);
+      expect(seenMaterials.has(MaterialId.Stone)).toBe(true);
+      expect(mock.orbitCalls.at(-1)?.target).toEqual({
+        x: spawnedBuggy.chassis.x,
+        y: spawnedBuggy.chassis.y,
+        z: spawnedBuggy.chassis.z,
+      });
+
+      // Reset deterministically restores the obstacle course, particles, and spawn pose.
+      game.resetDemo();
+      expect(game.world.tick).toBe(0);
+      expect(game.world.activeParticles).toBe(initialParticles);
+      expect(game.world.getSurfaceY(crestX, midZ)).toBe(initialCrestY);
+      expect(game.buggy).not.toBe(spawnedBuggy);
+      expect(game.buggy?.chassis.x).toBe(layout.start.x);
+      expect(game.buggy?.chassis.z).toBe(layout.start.z);
+      expect(game.buggy?.speed).toBe(0);
+      expect(game.buggy?.wheels.every((w) => w.grounded && w.material === MaterialId.Grass)).toBe(
+        true,
+      );
     } finally {
       game.dispose();
     }

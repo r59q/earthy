@@ -9,6 +9,7 @@ import {
   DEFAULT_DRIVING_COURSE_WIDTH,
   type DrivingCourseLayout,
   type DrivingCourseMaterial,
+  sampleDrivingCourseSurfaceY,
 } from "./voxelCourse.ts";
 import {
   DEFAULT_VOXEL_WORLD_DEPTH,
@@ -56,7 +57,7 @@ function sampleExposedColumn(world: VoxelWorld, x: number, z: number): RouteSamp
 }
 
 function assertRouteAndBoundariesUsable(world: VoxelWorld, layout: DrivingCourseLayout): void {
-  const { start, corridor, sections, boundaries } = layout;
+  const { start, corridor, sections, boundaries, jump } = layout;
   const startCellX = Math.floor(start.x);
   const startCellZ = Math.floor(start.z);
 
@@ -94,9 +95,17 @@ function assertRouteAndBoundariesUsable(world: VoxelWorld, layout: DrivingCourse
       }
 
       const sample = sampleExposedColumn(world, cx, cz);
+      const expectedY = sampleDrivingCourseSurfaceY(cx, cz, layout, world.height);
+      expect(sample.surfaceY).toBe(expectedY);
       expect(sample.surfaceY).toBeGreaterThanOrEqual(0);
       expect(sample.above).toBe(MaterialId.Empty);
-      if (prevSurfaceY !== null) {
+      const isJumpLipDrop =
+        jump !== null &&
+        jump.lipDropSlope === 0 &&
+        cx === jump.landingStartX &&
+        cz >= jump.minZ &&
+        cz < jump.maxZ;
+      if (prevSurfaceY !== null && !isJumpLipDrop) {
         expect(Math.abs(sample.surfaceY - prevSurfaceY)).toBeLessThanOrEqual(1);
       }
       prevSurfaceY = sample.surfaceY;
@@ -122,14 +131,17 @@ function assertRouteAndBoundariesUsable(world: VoxelWorld, layout: DrivingCourse
       expect(after.material).toBe(boundary.toMaterial);
       expect(before.above).toBe(MaterialId.Empty);
       expect(after.above).toBe(MaterialId.Empty);
+      expect(before.surfaceY).toBe(corridor.surfaceY);
+      expect(after.surfaceY).toBe(corridor.surfaceY);
       expect(Math.abs(after.surfaceY - before.surfaceY)).toBeLessThanOrEqual(1);
     }
   }
 }
 
 describe("VoxelWorld driving course seeder", () => {
-  it("expands the default driving course beyond 80x80 so the 70x42 buggy footprint starts on Grass, fits every section, and has room to turn", () => {
+  it("expands the default driving course with a playable jump, uneven rough terrain, full turning clearance, and stable strata", () => {
     expect(DEFAULT_DRIVING_COURSE_WIDTH).toBeGreaterThan(DEFAULT_VOXEL_WORLD_WIDTH);
+    expect(DEFAULT_DRIVING_COURSE_WIDTH).toBeGreaterThanOrEqual(960);
     expect(DEFAULT_DRIVING_COURSE_DEPTH).toBeGreaterThan(DEFAULT_VOXEL_WORLD_DEPTH);
     expect(DEFAULT_DRIVING_COURSE_HEIGHT).toBeLessThanOrEqual(DEFAULT_VOXEL_WORLD_HEIGHT);
 
@@ -141,7 +153,13 @@ describe("VoxelWorld driving course seeder", () => {
       DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
     );
     const layout = world.seedDrivingCourse();
-    const { start, corridor, sections } = layout;
+    const { start, corridor, sections, jump, rough } = layout;
+
+    // Substantially longer usable route than the original 480x32x192 flat course.
+    const originalCourseLayout = computeDrivingCourseLayout(480, 32, 192, 0x517cc1b7);
+    expect(originalCourseLayout.jump).toBeNull();
+    expect(originalCourseLayout.rough).toBeNull();
+    expect(world.width - start.x).toBeGreaterThan((480 - originalCourseLayout.start.x) * 2);
 
     // Expanded corridor offers much wider steering clearance than the 80x80 baseline (40 voxels).
     const baselineLayout = computeDrivingCourseLayout(
@@ -159,11 +177,26 @@ describe("VoxelWorld driving course seeder", () => {
       MaterialId.Stone,
     ]);
 
-    // Start pose places the entire 70x42 planning footprint fully inside Section 0 (Grass) and the level corridor.
+    // Both obstacle features are present and separated along the route.
+    expect(jump).not.toBeNull();
+    expect(rough).not.toBeNull();
+    if (!jump || !rough) throw new Error("Expected jump and rough section on default course");
+
+    expect(jump.rampStartX).toBeGreaterThan(start.x + BUGGY_PLANNING_ENVELOPE.length * 0.5 + 40);
+    expect(jump.crestSurfaceY).toBeGreaterThanOrEqual(corridor.surfaceY + 12);
+    expect(jump.troughSurfaceY).toBeLessThan(corridor.surfaceY);
+    expect(jump.landingEndX).toBeLessThan(sections[0].maxX);
+    expect(rough.minX).toBeGreaterThan(sections[1].minX + BUGGY_PLANNING_ENVELOPE.length);
+    expect(rough.maxX).toBeLessThan(sections[1].maxX);
+    expect(rough.minSurfaceY).toBeLessThan(corridor.surfaceY);
+    expect(rough.maxSurfaceY).toBeGreaterThan(corridor.surfaceY);
+    expect(sections[2].maxX - sections[2].minX).toBeGreaterThanOrEqual(300);
+
+    // Start pose places the entire 70x42 planning footprint fully inside flat Section 0 (Grass) before the jump.
     const startCorners = footprintCorners(start.x, start.z, start.heading);
     for (const corner of startCorners) {
       expect(corner.x).toBeGreaterThanOrEqual(sections[0].minX);
-      expect(corner.x).toBeLessThan(sections[0].maxX);
+      expect(corner.x).toBeLessThan(jump.rampStartX);
       expect(corner.z).toBeGreaterThanOrEqual(corridor.minZ);
       expect(corner.z).toBeLessThan(corridor.maxZ);
     }
@@ -180,7 +213,7 @@ describe("VoxelWorld driving course seeder", () => {
       }
     }
 
-    // The full 70x42 footprint fits inside each of the three sections with unobstructed terrain underneath.
+    // The full 70x42 footprint fits inside each of the three sections with actual exposed surface matching layout.
     for (const section of sections) {
       const lengthX = section.maxX - section.minX;
       const widthZ = section.maxZ - section.minZ;
@@ -194,15 +227,59 @@ describe("VoxelWorld driving course seeder", () => {
         expect(corner.x).toBeLessThan(section.maxX);
         expect(corner.z).toBeGreaterThanOrEqual(section.minZ);
         expect(corner.z).toBeLessThan(section.maxZ);
-        const sample = sampleExposedColumn(world, Math.floor(corner.x), Math.floor(corner.z));
-        expect(sample.surfaceY).toBe(section.surfaceY);
+        const cx = Math.floor(corner.x);
+        const cz = Math.floor(corner.z);
+        const sample = sampleExposedColumn(world, cx, cz);
+        expect(sample.surfaceY).toBe(sampleDrivingCourseSurfaceY(cx, cz, layout, world.height));
         expect(sample.material).toBe(section.material);
         expect(sample.above).toBe(MaterialId.Empty);
       }
     }
 
+    // Verify actual voxel surface heights across jump crest, landing trough, and multiple rough rises/dips.
+    const midZ = Math.floor(corridor.centerZ);
+    const crestSample = sampleExposedColumn(world, jump.rampEndX - 1, midZ);
+    const troughSample = sampleExposedColumn(world, jump.landingStartX + 4, midZ);
+    expect(crestSample.surfaceY).toBe(jump.crestSurfaceY);
+    expect(crestSample.material).toBe(MaterialId.Grass);
+    expect(crestSample.above).toBe(MaterialId.Empty);
+    expect(troughSample.surfaceY).toBe(jump.troughSurfaceY);
+    expect(troughSample.material).toBe(MaterialId.Grass);
+    expect(troughSample.above).toBe(MaterialId.Empty);
+
+    // Count distinct rough-section rises above and dips below nominal surface along wheel tracks.
+    let risesCount = 0;
+    let dipsCount = 0;
+    let roughMinActual = Number.POSITIVE_INFINITY;
+    let roughMaxActual = Number.NEGATIVE_INFINITY;
+    for (const trackZ of [midZ - 17, midZ + 17]) {
+      let inRise = false;
+      let inDip = false;
+      for (let x = rough.minX; x < rough.maxX; x += 1) {
+        const y = world.getSurfaceY(x, trackZ);
+        roughMinActual = Math.min(roughMinActual, y);
+        roughMaxActual = Math.max(roughMaxActual, y);
+        if (y >= corridor.surfaceY + 2) {
+          if (!inRise) risesCount += 1;
+          inRise = true;
+          inDip = false;
+        } else if (y <= corridor.surfaceY - 2) {
+          if (!inDip) dipsCount += 1;
+          inDip = true;
+          inRise = false;
+        } else {
+          inRise = false;
+          inDip = false;
+        }
+      }
+    }
+    expect(risesCount).toBeGreaterThanOrEqual(4);
+    expect(dipsCount).toBeGreaterThanOrEqual(4);
+    expect(roughMinActual).toBeLessThanOrEqual(corridor.surfaceY - 2);
+    expect(roughMaxActual).toBeGreaterThanOrEqual(corridor.surfaceY + 2);
+
     // Turning away from the straight line (kinematic full-lock arc at 30 deg steer, R = wheelbase / tan(30 deg))
-    // keeps the full 70x42 footprint inside the level corridor through a 45 deg turn and inside the map through 60 deg.
+    // keeps the full 70x42 footprint inside the corridor through a 45 deg turn and inside the map through 60 deg.
     const turnRadius = BUGGY_PLANNING_ENVELOPE.wheelbase / Math.tan(Math.PI / 6);
     for (const sign of [-1, 1]) {
       for (const angleDeg of [30, 45]) {
@@ -234,36 +311,41 @@ describe("VoxelWorld driving course seeder", () => {
       expect(corner.z).toBeLessThan(corridor.maxZ);
     }
 
-    // Settle mobile sand and confirm the straight route crosses Grass -> Sand -> Stone with intact boundaries.
+    // Settle mobile sand and confirm zero avalanche displacement and intact route/obstacles/boundaries.
+    const cellsBeforeSettle = world.cells.slice();
     expect(world.activeChunkCount).toBeGreaterThan(0);
     for (let i = 0; i < 60 && world.activeChunkCount > 0; i += 1) {
       world.step();
     }
     expect(world.activeChunkCount).toBe(0);
     expect(world.isSettling).toBe(false);
+    expect(world.cells.every((cell, idx) => cell === cellsBeforeSettle[idx])).toBe(true);
     assertRouteAndBoundariesUsable(world, layout);
 
-    // Grass section has Earth/Clay/Stone strata beneath Grass; Sand has a multi-voxel Sand bed over solid strata.
-    const grassMidX = Math.floor((sections[0].minX + sections[0].maxX) * 0.5);
-    const midZ = Math.floor(corridor.centerZ);
-    const grassColumn = Array.from({ length: corridor.surfaceY + 1 }, (_, y) =>
-      world.get(grassMidX, y, midZ),
-    );
-    expect(grassColumn.at(-1)).toBe(MaterialId.Grass);
-    expect(grassColumn).toContain(MaterialId.Earth);
-    expect(grassColumn[0]).toBe(MaterialId.Stone);
-
-    const sandMidX = Math.floor((sections[1].minX + sections[1].maxX) * 0.5);
-    let sandDepth = 0;
-    for (let y = corridor.surfaceY; y >= 0; y -= 1) {
-      if (world.get(sandMidX, y, midZ) === MaterialId.Sand) {
-        sandDepth += 1;
-      } else {
-        break;
-      }
+    // Grass section (including jump ramp & landing basin) preserves Stone/Clay/Earth/Grass strata.
+    for (const sampleX of [Math.floor(start.x), jump.rampEndX - 1, jump.landingStartX + 4]) {
+      const topY = world.getSurfaceY(sampleX, midZ);
+      const grassColumn = Array.from({ length: topY + 1 }, (_, y) => world.get(sampleX, y, midZ));
+      expect(grassColumn.at(-1)).toBe(MaterialId.Grass);
+      expect(grassColumn).toContain(MaterialId.Earth);
+      expect(grassColumn).toContain(MaterialId.Clay);
+      expect(grassColumn[0]).toBe(MaterialId.Stone);
     }
-    expect(sandDepth).toBeGreaterThanOrEqual(3);
-    expect(world.get(sandMidX, 0, midZ)).toBe(MaterialId.Stone);
+
+    // Sand section (both smooth entry and rough dips/crests) preserves a multi-voxel Sand bed over solid strata.
+    for (const sampleX of [sections[1].minX + 40, Math.floor((rough.minX + rough.maxX) * 0.5)]) {
+      const topY = world.getSurfaceY(sampleX, midZ);
+      let sandDepth = 0;
+      for (let y = topY; y >= 0; y -= 1) {
+        if (world.get(sampleX, y, midZ) === MaterialId.Sand) {
+          sandDepth += 1;
+        } else {
+          break;
+        }
+      }
+      expect(sandDepth).toBeGreaterThanOrEqual(3);
+      expect(world.get(sampleX, 0, midZ)).toBe(MaterialId.Stone);
+    }
   });
 
   it("seeds a connected 80x64x80 course with broad Sand, Grass, and Stone interiors and an unobstructed start", () => {
@@ -425,5 +507,61 @@ describe("VoxelWorld driving course seeder", () => {
         sectionOrder: [MaterialId.Sand, MaterialId.Sand, MaterialId.Stone],
       }),
     ).toThrow(RangeError);
+  });
+
+  it("handles valid custom sizes from minimum 3x2x1 through large obstacle and flat courses cleanly", () => {
+    // Minimum valid dimensions still seed all three materials deterministically without obstacles.
+    const tiny = new VoxelWorld(3, 2, 1, 7, 4);
+    const tinyLayout = tiny.seedDrivingCourse();
+    expect(tinyLayout.jump).toBeNull();
+    expect(tinyLayout.rough).toBeNull();
+    expect(tiny.get(0, tinyLayout.corridor.surfaceY, 0)).toBe(MaterialId.Grass);
+    expect(tiny.get(1, tinyLayout.corridor.surfaceY, 0)).toBe(MaterialId.Sand);
+    expect(tiny.get(2, tinyLayout.corridor.surfaceY, 0)).toBe(MaterialId.Stone);
+
+    // Compact 480x32x192 custom world remains flat (preserving legacy custom courses).
+    const compact = computeDrivingCourseLayout(480, 32, 192, 0x517cc1b7);
+    expect(compact.jump).toBeNull();
+    expect(compact.rough).toBeNull();
+
+    // Large custom world (900x32x112) enables both obstacles, settles stably, and reproduces identically on reset.
+    const large = new VoxelWorld(900, 32, 112, 0x2468ace0, 24);
+    const largeLayout = large.seedDrivingCourse();
+    expect(largeLayout.jump).not.toBeNull();
+    expect(largeLayout.rough).not.toBeNull();
+    const expectedCells = large.cells.slice();
+    const expectedShades = large.shades.slice();
+    for (let i = 0; i < 60 && large.activeChunkCount > 0; i += 1) {
+      large.step();
+    }
+    expect(large.activeChunkCount).toBe(0);
+    assertRouteAndBoundariesUsable(large, largeLayout);
+
+    // Explicit obstacles: false produces a flat large course.
+    const flatLargeLayout = large.seedDrivingCourse({ obstacles: false });
+    expect(flatLargeLayout.jump).toBeNull();
+    expect(flatLargeLayout.rough).toBeNull();
+    expect(large.getSurfaceY(Math.floor(large.width * 0.25), Math.floor(large.depth * 0.5))).toBe(
+      flatLargeLayout.corridor.surfaceY,
+    );
+
+    // Reseeding with default options reproduces the exact obstacle course cells, shades, and layout.
+    const reseeded = large.seedDrivingCourse();
+    expect(reseeded).toEqual(largeLayout);
+    expect(large.tick).toBe(0);
+    expect(large.cells).toEqual(expectedCells);
+    expect(large.shades).toEqual(expectedShades);
+
+    // Custom Sand-first sectionOrder on an obstacle course uses a 45-degree jump back-slope and settles cleanly.
+    const sandFirst = new VoxelWorld(900, 32, 112, 0x10203040, 24);
+    const sandFirstLayout = sandFirst.seedDrivingCourse({
+      sectionOrder: [MaterialId.Sand, MaterialId.Grass, MaterialId.Stone],
+    });
+    expect(sandFirstLayout.jump?.lipDropSlope).toBe(1);
+    for (let i = 0; i < 120 && sandFirst.activeChunkCount > 0; i += 1) {
+      sandFirst.step();
+    }
+    expect(sandFirst.activeChunkCount).toBe(0);
+    expect(sandFirst.isSettling).toBe(false);
   });
 });
