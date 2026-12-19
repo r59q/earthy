@@ -809,6 +809,120 @@ describe("EarthyGame driving course", () => {
     }
   });
 
+  it("bogs the buggy in bounds through self-dug Drive ruts without respawning and recovers cleanly on Drive reset with retained tuning", () => {
+    const { game, layout, key } = createDrivingSession(
+      {
+        width: DEFAULT_DRIVING_COURSE_WIDTH,
+        height: DEFAULT_DRIVING_COURSE_HEIGHT,
+        depth: DEFAULT_DRIVING_COURSE_DEPTH,
+        chunkSize: DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
+      },
+      0x517cc1b7,
+      60,
+    );
+    try {
+      game.toggleDrive();
+      game.buggyTuning.set("horsepower", 240);
+      game.buggyTuning.set("friction", 0.4);
+      const { world } = game;
+      const initialParticles = world.gridParticles;
+      const { surfaceY } = layout.corridor;
+
+      // Fresh-ground control: 3 seconds (180 ticks at 60 Hz) of W from spawn.
+      const controlBuggy = game.buggy;
+      if (!controlBuggy) throw new Error("Missing drive buggy");
+      key("w");
+      for (let i = 0; i < 180; i++) game.stepOnce();
+      key("w", "keyup");
+      const freshTravel = controlBuggy.chassis.x - layout.start.x;
+      expect(freshTravel).toBeGreaterThan(80);
+      expect(game.buggy).toBe(controlBuggy);
+
+      // Reset to fresh terrain with retained tuning before running the excavation sequence.
+      game.resetDemo();
+      const diggingBuggy = game.buggy;
+      if (!diggingBuggy) throw new Error("Missing reset buggy");
+      expect(diggingBuggy).not.toBe(controlBuggy);
+      expect(diggingBuggy.tuning.horsepower).toBe(240);
+      expect(diggingBuggy.tuning.friction).toBe(0.4);
+      expect(world.gridParticles).toBe(initialParticles);
+
+      // Repeated in-bounds W/S rocking (20 cycles × 15 ticks each) digs deep self-dug ruts.
+      for (let cycle = 0; cycle < 20; cycle++) {
+        key("w");
+        for (let i = 0; i < 15; i++) game.stepOnce();
+        key("w", "keyup");
+        key("s");
+        for (let i = 0; i < 15; i++) game.stepOnce();
+        key("s", "keyup");
+        expect(game.buggy).toBe(diggingBuggy);
+      }
+      key("b");
+      for (let i = 0; i < 30; i++) game.stepOnce();
+      key("b", "keyup");
+
+      const meanRutDepth =
+        diggingBuggy.wheels.reduce((sum, w) => sum + (surfaceY + 1 - w.contact.contactY), 0) / 4;
+      expect(meanRutDepth).toBeGreaterThan(5.5);
+
+      // Sustained W demand (180 ticks = 3 s) stays trapped in bounds with active wheelspin and no respawn.
+      const stuckStartX = diggingBuggy.chassis.x;
+      const startRolls = diggingBuggy.wheels.map((w) => w.roll);
+      let peakRpm = 0;
+      let peakPower = 0;
+      let peakSlip = 0;
+
+      key("w");
+      for (let i = 0; i < 180; i++) {
+        game.stepOnce();
+        expect(game.buggy).toBe(diggingBuggy);
+        expect(diggingBuggy.chassis.y).toBeGreaterThan(20);
+        expect(Object.values(diggingBuggy.chassis).every(Number.isFinite)).toBe(true);
+        expect(Number.isFinite(diggingBuggy.speed)).toBe(true);
+        peakRpm = Math.max(peakRpm, diggingBuggy.drivetrain.rpm);
+        peakPower = Math.max(peakPower, diggingBuggy.drivetrain.power);
+        for (const wheel of diggingBuggy.wheels) {
+          peakSlip = Math.max(peakSlip, wheel.slip);
+        }
+      }
+      key("w", "keyup");
+
+      const stuckTravel = diggingBuggy.chassis.x - stuckStartX;
+      const minRollDelta = Math.min(
+        ...diggingBuggy.wheels.map((w, i) => w.roll - (startRolls[i] ?? 0)),
+      );
+      expect(Math.abs(stuckTravel)).toBeLessThan(1);
+      expect(minRollDelta).toBeGreaterThan(8);
+      expect(peakRpm).toBeGreaterThan(5000);
+      expect(peakPower).toBeGreaterThan(0);
+      expect(peakSlip).toBeGreaterThan(1);
+
+      // Drive reset restores fresh terrain and mobility while retaining the active tuning.
+      expect(game.handleShortcut("r")).toBe(true);
+      const recoveredBuggy = game.buggy;
+      if (!recoveredBuggy) throw new Error("Missing recovered buggy");
+      expect(recoveredBuggy).not.toBe(diggingBuggy);
+      expect(recoveredBuggy.tuning).toBe(game.buggyTuning);
+      expect(recoveredBuggy.tuning.horsepower).toBe(240);
+      expect(recoveredBuggy.tuning.friction).toBe(0.4);
+      expect(world.gridParticles).toBe(initialParticles);
+      expect(world.exitedDebrisVoxelCount).toBe(0);
+      expect(
+        recoveredBuggy.wheels.every(
+          (w) =>
+            w.grounded && w.material === MaterialId.Grass && w.contact.contactY === surfaceY + 1,
+        ),
+      ).toBe(true);
+
+      key("w");
+      for (let i = 0; i < 180; i++) game.stepOnce();
+      key("w", "keyup");
+      expect(recoveredBuggy.chassis.x - layout.start.x).toBeCloseTo(freshTravel, 4);
+    } finally {
+      game.dispose();
+    }
+  });
+
   it("reports live engine output and preserves the setup across fresh drives", () => {
     const { game, snapshots, key } = createDrivingSession();
     try {
