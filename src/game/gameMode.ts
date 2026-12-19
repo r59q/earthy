@@ -4,6 +4,7 @@ import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
 import type { MaterialId } from "../sim/materials.ts";
 import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
+import { WheelTracks } from "../sim/wheelTracks.ts";
 import {
   createVehicleCameraPreset,
   createWorldCameraPreset,
@@ -120,6 +121,7 @@ export class SandboxGameMode implements GameMode {
 interface DriveSession {
   readonly start: BuggyStart;
   readonly buggy: Buggy;
+  readonly tracks: WheelTracks;
   readonly input: DrivingInput;
   readonly overlay: BuggyMeshOverlay;
 }
@@ -157,7 +159,7 @@ export class DriveGameMode implements GameMode {
     if (switchedWorld) {
       ctx.renderer.frameWorld(world);
     }
-    this.spawnBuggy(ctx, layout.start);
+    this.spawnBuggy(ctx, layout.start, new WheelTracks(world));
   }
 
   reset(ctx: GameModeContext): void {
@@ -167,19 +169,19 @@ export class DriveGameMode implements GameMode {
     }
     this.disposeSession(ctx);
     const layout = this.world.seedDrivingCourse();
-    this.spawnBuggy(ctx, layout.start);
+    this.spawnBuggy(ctx, layout.start, new WheelTracks(this.world));
   }
 
   step(ctx: GameModeContext, dtSeconds: number): void {
     if (!this.session || !this.world) {
       return;
     }
-    const { buggy, input, start } = this.session;
-    buggy.step(input, dtSeconds);
+    const { buggy, input, start, tracks } = this.session;
+    buggy.step(input, dtSeconds, tracks.onRoll);
     if (buggy.chassis.y < 0) {
       // Off the finite course. Recover the vehicle without rewinding the world.
       ctx.clearInteraction();
-      this.spawnBuggy(ctx, start);
+      this.spawnBuggy(ctx, start, tracks);
       ctx.notifyHud();
     } else {
       emitBuggyTireSpray(this.world, buggy, input, dtSeconds);
@@ -192,6 +194,7 @@ export class DriveGameMode implements GameMode {
 
   exit(ctx: GameModeContext): void {
     this.disposeSession(ctx);
+    this.world?.resetImpact();
     this.world = null;
   }
 
@@ -226,14 +229,14 @@ export class DriveGameMode implements GameMode {
     return this.world;
   }
 
-  private spawnBuggy(ctx: GameModeContext, start: BuggyStart): void {
+  private spawnBuggy(ctx: GameModeContext, start: BuggyStart, tracks: WheelTracks): void {
     this.disposeSession(ctx);
     if (!this.world) {
       return;
     }
     const buggy = this.createBuggy(this.world, start);
     const overlay = new BuggyMeshOverlay(buggy);
-    this.session = { start, buggy, input: new DrivingInput(), overlay };
+    this.session = { start, buggy, tracks, input: new DrivingInput(), overlay };
     ctx.renderer.addOverlay(overlay);
     ctx.camera.applyPreset(createVehicleCameraPreset(buggy), true);
   }
