@@ -1,5 +1,7 @@
 import "./style.css";
+import { bindBuggyControls } from "./game/buggyControls.ts";
 import { EarthyGame, type GameHudSnapshot, type GameModeId } from "./game/earthyGame.ts";
+import { REDLINE } from "./sim/buggyDrivetrain.ts";
 import { BRUSH_MATERIALS, MATERIALS, MaterialId } from "./sim/materials.ts";
 
 function queryRequired<T extends Element>(selector: string): T {
@@ -14,6 +16,14 @@ const canvas = queryRequired<HTMLCanvasElement>("#sim-canvas");
 const sceneButton = queryRequired<HTMLButtonElement>("#btn-scene");
 const sandboxTools = queryRequired<HTMLDivElement>("#sandbox-tools");
 const driveControls = queryRequired<HTMLDivElement>("#drive-controls");
+const buggyHud = queryRequired<HTMLElement>("#buggy-hud");
+const gear = queryRequired<HTMLElement>("#drive-gear");
+const rpm = queryRequired<HTMLElement>("#drive-rpm");
+const rpmBar = queryRequired<HTMLElement>("#rpm-bar");
+const engineOutput = queryRequired<HTMLElement>("#drive-output");
+const tuneButton = queryRequired<HTMLButtonElement>("#btn-tune");
+const soundButton = queryRequired<HTMLButtonElement>("#btn-sound");
+const tuningPanel = queryRequired<HTMLElement>("#tuning-panel");
 const stageHint = queryRequired<HTMLDivElement>("#stage-hint");
 const materialGroup = queryRequired<HTMLFieldSetElement>("#material-group");
 const brushSlider = queryRequired<HTMLInputElement>("#brush-size");
@@ -109,9 +119,18 @@ function updateHud(snapshot: GameHudSnapshot): void {
     sandboxTools.hidden = !snapshot.capabilities.brush;
     clearButton.hidden = !snapshot.capabilities.clear;
     driveControls.hidden = !hud.showDriveControls;
+    buggyHud.hidden = !hud.showDriveControls;
+    updateSoundButton();
     sceneButton.textContent = hud.switchButtonLabel;
     canvas.classList.toggle("driving", snapshot.capabilities.primaryDragOrbits);
     stageHint.textContent = hud.stageHint;
+  }
+  if (snapshot.drive) {
+    const drive = snapshot.drive;
+    gear.textContent = drive.gear < 0 ? "R" : String(drive.gear);
+    rpm.textContent = `${Math.round(drive.rpm)} RPM`;
+    rpmBar.style.width = `${(drive.rpm / REDLINE) * 100}%`;
+    engineOutput.textContent = `${Math.round(drive.power)} hp · ${Math.round(drive.torque)} N·m`;
   }
   for (const [id, button] of materialButtons) {
     const active = id === snapshot.material;
@@ -147,6 +166,42 @@ const game = new EarthyGame({
 });
 
 sceneButton.addEventListener("click", () => game.toggleDrive(), { signal });
+
+function updateSoundButton(): void {
+  const enabled = game.engineSoundEnabled;
+  soundButton.setAttribute("aria-pressed", String(enabled));
+  soundButton.textContent = enabled ? "Sound on" : "Sound off";
+}
+
+soundButton.hidden = typeof AudioContext === "undefined";
+soundButton.addEventListener(
+  "click",
+  async () => {
+    try {
+      await game.toggleEngineSound();
+      updateSoundButton();
+    } catch {
+      soundButton.textContent = "Audio blocked";
+      soundButton.title = "Check your browser’s audio settings and try again";
+    }
+  },
+  { signal },
+);
+
+bindBuggyControls(
+  queryRequired("#buggy-sliders"),
+  queryRequired("#btn-defaults"),
+  game.buggyTuning,
+  signal,
+);
+tuneButton.addEventListener(
+  "click",
+  () => {
+    tuningPanel.hidden = !tuningPanel.hidden;
+    tuneButton.setAttribute("aria-expanded", String(!tuningPanel.hidden));
+  },
+  { signal },
+);
 
 for (const [id, button] of materialButtons) {
   button.addEventListener("click", () => game.setMaterial(id), { signal });
@@ -206,7 +261,16 @@ window.addEventListener(
     if (event.metaKey || event.ctrlKey || event.altKey) {
       return;
     }
-    if (event.target instanceof HTMLInputElement && event.key === " ") {
+    if (event.key === "Escape" && !buggyHud.hidden && !tuningPanel.hidden) {
+      tuneButton.click();
+      tuneButton.focus();
+      return;
+    }
+    if (
+      event.key === " " &&
+      event.target instanceof Element &&
+      event.target.closest("input, #buggy-hud")
+    ) {
       return;
     }
     if (game.handleShortcut(event.key, event.repeat) && event.key === " ") {

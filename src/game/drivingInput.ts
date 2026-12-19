@@ -54,6 +54,10 @@ export class DrivingInput implements DrivingCommand {
     if (event.metaKey || event.ctrlKey || event.altKey || !DRIVE_KEYS.has(key)) {
       return;
     }
+    // Keep arrow keys available to adjust focused range controls.
+    if (key.startsWith("arrow") && (event.target as HTMLElement | null)?.tagName === "INPUT") {
+      return;
+    }
     event.preventDefault();
     // A repeat after blur or a restart must not revive an old command.
     if (!event.repeat) {

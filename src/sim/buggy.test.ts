@@ -430,6 +430,7 @@ describe("Buggy multi-voxel tire contact", () => {
     const initialY = buggy.chassis.y;
     let sawPartialClimb = false;
     let straddled = false;
+    let frontCompression = 0;
 
     for (let tick = 0; tick < 180; tick += 1) {
       buggy.step(FORWARD);
@@ -443,6 +444,7 @@ describe("Buggy multi-voxel tire contact", () => {
           sawPartialClimb = true;
         }
       }
+      frontCompression = Math.max(frontCompression, fl.compression);
       if (fl.x >= stepX + 3 && rl.x < stepX - 6) {
         straddled = true;
         expect(fl.material).toBe(MaterialId.Stone);
@@ -451,7 +453,8 @@ describe("Buggy multi-voxel tire contact", () => {
         expect(rr.material).toBe(MaterialId.Grass);
         expect(buggy.chassis.pitch).toBeGreaterThan(0);
         expect(buggy.chassis.bank).toBeCloseTo(0, 6);
-        expect(buggy.chassis.y).toBeCloseTo(initialY + 0.5, 5);
+        expect(buggy.chassis.y).toBeGreaterThan(initialY);
+        expect(buggy.chassis.y).toBeLessThan(initialY + 1);
       }
       if (rl.x >= stepX + 6) {
         break;
@@ -460,6 +463,8 @@ describe("Buggy multi-voxel tire contact", () => {
 
     expect(sawPartialClimb).toBe(true);
     expect(straddled).toBe(true);
+    expect(frontCompression).toBeGreaterThan(0);
+    drive(buggy, BRAKE, 150);
     expect(buggy.chassis.y).toBeCloseTo(initialY + 1, 5);
     expect(buggy.chassis.pitch).toBeCloseTo(0, 6);
     expect(buggy.wheels.every((wheel) => wheel.material === MaterialId.Stone)).toBe(true);
@@ -560,7 +565,7 @@ describe("Buggy multi-voxel tire contact", () => {
     let landed = false;
     for (let tick = 0; tick < 120; tick += 1) {
       dropBuggy.step(IDLE);
-      if (dropBuggy.chassis.y - BUGGY_RIDE_HEIGHT > 1.5) {
+      if (dropBuggy.chassis.y - BUGGY_RIDE_HEIGHT > 1 + BUGGY_SUSPENSION_TRAVEL / 2) {
         expect(dropBuggy.wheels.every((w) => !w.grounded)).toBe(true);
         stayedAirborneWhileHigh = true;
       }
@@ -571,6 +576,11 @@ describe("Buggy multi-voxel tire contact", () => {
     }
     expect(stayedAirborneWhileHigh).toBe(true);
     expect(landed).toBe(true);
+    expect(dropBuggy.wheels[0].compression).toBeLessThan(0);
+    drive(dropBuggy, IDLE, 10);
+    expect(dropBuggy.wheels[0].compression).toBeGreaterThan(1);
+    expect(dropBuggy.wheels[0].load).toBeGreaterThan(1);
+    drive(dropBuggy, IDLE, 120);
     expect(dropBuggy.chassis.y).toBeCloseTo(1 + BUGGY_RIDE_HEIGHT, 5);
     expectValidPose(dropBuggy);
   });

@@ -26,6 +26,25 @@ Select **Drive buggy** to load the course. Hold **W** to drive straight from gra
 | `S` / `↓`               | Reverse                   |
 | `A` / `←` and `D` / `→` | Steer left and right      |
 
+### Buggy tuning
+
+Open **Tune buggy** to adjust the car while driving. Changes take effect on the next simulation tick. **Reset** restarts the course with the same setup. **Restore defaults** resets the sliders. Your settings last until you reload the page.
+
+| Control      | What to try                                                                                                                               |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Engine power | Raise the horsepower ceiling and watch for wheelspin on sand.                                                                             |
+| Limited slip | Set it to 0% for an open differential. Raise it to let the tire with better grip pull harder when the two sides touch different surfaces. |
+| Spring rate  | Soften the springs for more squat on launch and more dive under braking.                                                                  |
+| Damping      | Lower it for a bouncier ride. At 100% the suspension uses critical damping.                                                               |
+| Friction     | Reduce tire grip to lengthen braking distances and make wheelspin easier.                                                                 |
+| Pressure     | Lower it to flatten more tread against the terrain under load.                                                                            |
+
+The gauge shows the automatic gear (1–4 or R), RPM, and current power and torque. Select **Sound off** to turn on synthesized engine audio. Listen for the revs to drop during shifts. Pausing silences the engine, and leaving Drive switches sound off.
+
+With a slider focused, use the arrow keys to adjust it and WASD to drive. Press **Esc** to close the panel. To inspect the springs, accelerate, press **B**, then pause and use **Step** to follow the rebound.
+
+### Sandbox and playback
+
 Brush and clear controls apply only in the sandbox. Playback and view controls work in both scenes.
 
 | Input                                       | Action                                      |

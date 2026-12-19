@@ -1,6 +1,7 @@
 import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
 import type { VoxelWorldRenderer } from "../render/voxelRenderer.ts";
 import { Buggy, type BuggyStart, emitBuggyTireSpray } from "../sim/buggy.ts";
+import { BuggyTuning } from "../sim/buggyTuning.ts";
 import type { MaterialId } from "../sim/materials.ts";
 import type { WorldDimensions } from "../sim/voxelTypes.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
@@ -26,6 +27,10 @@ export interface GameModeCapabilities {
 
 export interface DriveTelemetry {
   readonly speed: number;
+  readonly rpm: number;
+  readonly gear: number;
+  readonly power: number;
+  readonly torque: number;
   readonly contacts: MaterialId[];
 }
 
@@ -65,7 +70,7 @@ const SANDBOX_CAPABILITIES: GameModeCapabilities = {
   primaryDragOrbits: false,
 };
 
-export type BuggyFactory = (world: VoxelWorld, start: BuggyStart) => Buggy;
+export type BuggyFactory = (world: VoxelWorld, start: BuggyStart, tuning: BuggyTuning) => Buggy;
 
 const DRIVE_CAPABILITIES: GameModeCapabilities = {
   brush: false,
@@ -126,10 +131,11 @@ interface DriveSession {
   readonly overlay: BuggyMeshOverlay;
 }
 
-/** Kinematic buggy driving course mode with vehicle chase-orbit camera and tire spray. */
+/** Keep the setup across restarts, respawns and trips to the sandbox. */
 export class DriveGameMode implements GameMode {
   readonly id = "drive" as const;
   readonly capabilities = DRIVE_CAPABILITIES;
+  readonly tuning = new BuggyTuning();
 
   private readonly sandboxWorld: VoxelWorld;
   private readonly worldConfig: ResolvedWorldSizeConfig;
@@ -140,7 +146,7 @@ export class DriveGameMode implements GameMode {
   constructor(
     sandboxWorld: VoxelWorld,
     worldConfig: ResolvedWorldSizeConfig,
-    createBuggy: BuggyFactory = (world, start) => new Buggy(world, start),
+    createBuggy: BuggyFactory = (world, start, tuning) => new Buggy(world, start, tuning),
   ) {
     this.sandboxWorld = sandboxWorld;
     this.worldConfig = worldConfig;
@@ -202,9 +208,14 @@ export class DriveGameMode implements GameMode {
     if (!this.session) {
       return null;
     }
+    const { speed, drivetrain, wheels } = this.session.buggy;
     return {
-      speed: this.session.buggy.speed,
-      contacts: this.session.buggy.wheels.map((wheel) => wheel.material),
+      speed,
+      rpm: drivetrain.rpm,
+      gear: drivetrain.gear,
+      power: drivetrain.power,
+      torque: drivetrain.torque,
+      contacts: wheels.map((wheel) => wheel.material),
     };
   }
 
@@ -234,7 +245,7 @@ export class DriveGameMode implements GameMode {
     if (!this.world) {
       return;
     }
-    const buggy = this.createBuggy(this.world, start);
+    const buggy = this.createBuggy(this.world, start, this.tuning);
     const overlay = new BuggyMeshOverlay(buggy);
     this.session = { start, buggy, tracks, input: new DrivingInput(), overlay };
     ctx.renderer.addOverlay(overlay);

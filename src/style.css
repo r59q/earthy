@@ -374,3 +374,196 @@ body {
     padding: 5px 10px;
   }
 }
+
+#sim-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.drive-gauge,
+.drive-setup {
+  position: absolute;
+  top: 14px;
+  background: rgba(15, 20, 27, 0.94);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+}
+
+.drive-gauge {
+  left: 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  pointer-events: none;
+  font: 600 0.8rem var(--font-mono);
+}
+
+#drive-gear {
+  color: var(--accent);
+  font-size: 2rem;
+}
+
+#drive-output {
+  color: #b6c3d1;
+  font-size: 0.7rem;
+  font-weight: 400;
+}
+
+.tachometer {
+  width: 124px;
+  height: 6px;
+  margin: 5px 0;
+  background: #39434f;
+  mask-image: repeating-linear-gradient(to right, black 0 6px, transparent 6px 8px);
+}
+
+#rpm-bar {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #ff9538 78%, #ff5851 90%);
+  background-size: 124px;
+  transition: width 110ms linear;
+}
+
+.drive-setup {
+  right: 14px;
+  max-height: calc(100% - 28px);
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+}
+
+.setup-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.setup-actions button {
+  color: var(--text-primary);
+}
+
+#btn-tune[aria-expanded="true"],
+#btn-tune svg {
+  color: var(--accent);
+}
+
+#btn-sound {
+  color: #b6c3d1;
+  font-size: 0.75rem;
+}
+
+#btn-sound[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#tuning-panel {
+  width: min(228px, 72vw);
+  padding: 0 10px 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+#buggy-sliders fieldset {
+  margin: 8px 0;
+  padding: 0;
+  border: 0;
+}
+
+#buggy-sliders legend {
+  border-top: 1px solid var(--border-subtle);
+  width: 100%;
+  padding: 12px 0 2px;
+  color: var(--accent);
+  font: 600 0.66rem var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+
+#buggy-sliders label {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  margin: 8px 0 2px;
+  align-items: center;
+  font-size: 0.8rem;
+}
+
+#buggy-sliders label span {
+  color: #c4cfda;
+  font: 0.74rem var(--font-mono);
+}
+
+#buggy-sliders input {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 22px;
+  margin: 1px 0 0;
+  appearance: none;
+  background:
+    linear-gradient(to right, var(--accent) var(--fill), #3b4654 var(--fill)) center / 100% 4px
+    no-repeat;
+}
+
+#btn-defaults {
+  width: 100%;
+  justify-content: center;
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 0.75rem;
+}
+
+@media (max-width: 720px) {
+  .drive-gauge,
+  .drive-setup {
+    top: 8px;
+  }
+
+  .drive-setup {
+    right: 8px;
+    max-height: calc(100% - 16px);
+  }
+
+  #tuning-panel {
+    width: clamp(180px, 100vw - 178px, 228px);
+  }
+
+  .setup-actions button {
+    padding: 0 7px;
+  }
+
+  .drive-gauge {
+    left: 8px;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  #drive-output {
+    display: none;
+  }
+
+  #drive-gear {
+    font-size: 1.5rem;
+  }
+
+  .tachometer {
+    width: 76px;
+    margin-bottom: 0;
+  }
+
+  #rpm-bar {
+    background-size: 76px;
+  }
+}
+
+@media (max-width: 360px) {
+  .drive-gauge {
+    top: 58px;
+  }
+
+  #buggy-hud:has(#btn-tune[aria-expanded="true"]) .drive-gauge {
+    display: none;
+  }
+}

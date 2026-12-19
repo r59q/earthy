@@ -729,6 +729,34 @@ function createDrivingSession() {
 }
 
 describe("EarthyGame driving course", () => {
+  it("reports live engine output and preserves the setup across fresh drives", () => {
+    const { game, snapshots, key } = createDrivingSession();
+    try {
+      game.toggleDrive();
+      game.buggyTuning.set("horsepower", 175);
+      game.buggyTuning.set("stiffness", 0.6);
+      key("s");
+      game.stepOnce();
+      const { drivetrain } = game.buggy ?? {};
+      expect(snapshots.at(-1)?.drive).toMatchObject({
+        gear: -1,
+        rpm: drivetrain?.rpm,
+        torque: drivetrain?.torque,
+        power: drivetrain?.power,
+      });
+      expect(drivetrain?.power).toBeGreaterThan(0);
+      game.resetDemo();
+      expect(game.buggy?.tuning.horsepower).toBe(175);
+      expect(snapshots.at(-1)?.drive).toMatchObject({ gear: 1, power: 0 });
+      game.toggleDrive();
+      game.toggleDrive();
+      expect(game.buggy?.tuning.stiffness).toBe(0.6);
+      expect(game.buggy?.tuning).toBe(game.buggyTuning);
+    } finally {
+      game.dispose();
+    }
+  });
+
   it("recovers at rest after driving off the edge without rewinding the world", () => {
     const { game, mock, snapshots, layout, runFrame, key } = createDrivingSession();
     try {
@@ -744,6 +772,7 @@ describe("EarthyGame driving course", () => {
         runFrame(time);
       }
       expect(game.buggy).not.toBe(original);
+      expect(game.buggy?.tuning).toBe(original.tuning);
       expect(game.world.tick).toBeGreaterThan(50);
       expect(mock.overlays.size).toBe(1);
       expect(snapshots.at(-1)?.drive?.speed).toBe(0);
@@ -879,7 +908,8 @@ describe("EarthyGame driving course", () => {
       let time = 0;
       runFrame(time);
       for (const boundary of layout.boundaries) {
-        while (buggy.wheels[0].x < boundary.x && time < 8000) {
+        // Sample once the full front contact patch has crossed the seam.
+        while (buggy.wheels[0].contact.minX < boundary.x && time < 8000) {
           time += 20;
           runFrame(time);
         }

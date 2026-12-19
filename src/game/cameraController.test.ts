@@ -246,15 +246,23 @@ describe("OrbitCameraController", () => {
     };
 
     const preset = createVehicleCameraPreset(vehicle);
-    for (const aspect of [4 / 3, 16 / 10, 16 / 9]) {
+    const controller = new OrbitCameraController({ width: 480, height: 32, depth: 192 });
+    controller.applyPreset(preset, true);
+    for (const aspect of [9 / 16, 4 / 3, 16 / 10, 16 / 9]) {
       const camera = new THREE.PerspectiveCamera(38, aspect, 1, 480 * 14);
-      const cosE = Math.cos(preset.homeElevation);
-      camera.position.set(
-        preset.homeTarget.x + Math.sin(preset.homeAzimuth) * cosE * preset.homeDistance,
-        preset.homeTarget.y + Math.sin(preset.homeElevation) * preset.homeDistance,
-        preset.homeTarget.z + Math.cos(preset.homeAzimuth) * cosE * preset.homeDistance,
-      );
-      camera.lookAt(preset.homeTarget.x, preset.homeTarget.y, preset.homeTarget.z);
+      controller.setViewportAspect(aspect);
+      controller.applyTo({
+        setCameraOrbit(azimuth, elevation, distance, target) {
+          if (!target) throw new Error("Missing vehicle target");
+          const cosE = Math.cos(elevation);
+          camera.position.set(
+            target.x + Math.sin(azimuth) * cosE * distance,
+            target.y + Math.sin(elevation) * distance,
+            target.z + Math.cos(azimuth) * cosE * distance,
+          );
+          camera.lookAt(target.x, target.y, target.z);
+        },
+      });
       camera.updateMatrixWorld();
       camera.updateProjectionMatrix();
 

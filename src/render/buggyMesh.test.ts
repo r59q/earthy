@@ -91,7 +91,7 @@ function createRepresentativePose(params: RepresentativePoseParams): {
   };
 }
 
-function getAxleWorldEndpoints(axle: THREE.Mesh): [THREE.Vector3, THREE.Vector3] {
+function getLinkEndpoints(axle: THREE.Mesh): [THREE.Vector3, THREE.Vector3] {
   axle.updateWorldMatrix(true, false);
   const left = new THREE.Vector3(0, 0, -0.5).applyMatrix4(axle.matrixWorld);
   const right = new THREE.Vector3(0, 0, 0.5).applyMatrix4(axle.matrixWorld);
@@ -117,6 +117,58 @@ function expectVec3Close(actual: THREE.Vector3, expected: { x: number; y: number
 }
 
 describe("BuggyMeshOverlay", () => {
+  it("keeps shocks and control arms pinned to each axle as the frame squats", () => {
+    const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
+    const buggy = new Buggy(world, world.seedDrivingCourse().start);
+    const overlay = new BuggyMeshOverlay(buggy);
+    const lengths = overlay.links.map((link) => link.shock.scale.z);
+    const angle = overlay.antenna[0]?.rotation.z ?? 0;
+    for (let i = 0; i < 12; i++) buggy.step({ throttle: 1, brake: 0, steer: 0.6 });
+    overlay.update();
+    expect(overlay.antenna[0]?.rotation.z).toBeGreaterThan(angle);
+    for (const [i, link] of overlay.links.entries()) {
+      const [mount, foot] = getLinkEndpoints(link.shock);
+      const [pivot, joint] = getLinkEndpoints(link.arm);
+      expectVec3Close(mount, overlay.chassis.localToWorld(link.upper.clone()));
+      expectVec3Close(pivot, overlay.chassis.localToWorld(link.pivot.clone()));
+      expectVec3Close(foot, joint);
+      const [left, right] = getLinkEndpoints(overlay.axles[i < 2 ? 0 : 1]);
+      expect(
+        new THREE.Line3(left, right)
+          .closestPointToPoint(foot, true, new THREE.Vector3())
+          .distanceTo(foot),
+      ).toBeCloseTo(0);
+      const change = link.shock.scale.z - (lengths[i] ?? 0);
+      expect(i < 2 ? change : -change).toBeGreaterThan(0);
+    }
+    overlay.dispose();
+  });
+
+  it("rolls the tread through a fixed flat spot and restores unloaded tires", () => {
+    const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
+    const buggy = new Buggy(world, world.seedDrivingCourse().start);
+    const overlay = new BuggyMeshOverlay(buggy);
+    const [wheel] = buggy.wheels;
+    const [tire, other] = overlay.wheels;
+    if (!tire || !other) throw new Error("Missing wheel");
+    const position = tire.geometry.getAttribute("position");
+    expect(position).not.toBe(other.geometry.getAttribute("position"));
+    wheel.flatLength = 0;
+    overlay.update();
+    const round = position.array.slice();
+    wheel.flatLength = 4;
+    for (const roll of [0, Math.PI / 2, 2.4, -1.7]) {
+      wheel.roll = roll;
+      overlay.update();
+      expect(getMeshWorldMinY(tire)).toBeCloseTo(wheel.contact.contactY, 4);
+      expect(position.array.some((value, i) => value !== round[i])).toBe(true);
+    }
+    wheel.flatLength = 0;
+    overlay.update();
+    expect(position.array).toEqual(round);
+    overlay.dispose();
+  });
+
   it("applies chassis angles in local order and poses upright wheels at their live hubs", () => {
     const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
     const buggy = new Buggy(world, world.seedDrivingCourse().start);
@@ -144,7 +196,7 @@ describe("BuggyMeshOverlay", () => {
     overlay.dispose();
   });
 
-  it("unmounts all parts and frees the shared wheel, axle, and chassis resources once", () => {
+  it("unmounts all parts and frees individual and shared resources once", () => {
     const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
     const overlay = new BuggyMeshOverlay(new Buggy(world, world.seedDrivingCourse().start));
     const overlayRoot = new THREE.Group();
@@ -162,6 +214,9 @@ describe("BuggyMeshOverlay", () => {
     const disposeAxle = vi.spyOn(axleGeo, "dispose");
     const disposeBody = vi.spyOn(overlay.chassis.geometry, "dispose");
     const disposeMaterial = vi.spyOn(overlay.chassis.material, "dispose");
+    const sharedShock = overlay.links[0]?.shock.geometry;
+    if (!sharedShock) throw new Error("Missing shock");
+    const disposeShock = vi.spyOn(sharedShock, "dispose");
     overlay.dispose();
     overlay.dispose();
     expect(overlayRoot.children).toHaveLength(0);
@@ -170,6 +225,7 @@ describe("BuggyMeshOverlay", () => {
     expect(disposeAxle).toHaveBeenCalledTimes(1);
     expect(disposeBody).toHaveBeenCalledTimes(1);
     expect(disposeMaterial).toHaveBeenCalledTimes(1);
+    expect(disposeShock).toHaveBeenCalledTimes(1);
   });
 
   it("scales chassis and axles proportionally from baseline 1.2-voxel tires to 20-voxel target tires", () => {
@@ -227,8 +283,8 @@ describe("BuggyMeshOverlay", () => {
           BuggyWheelPose,
           BuggyWheelPose,
         ];
-        const [frontLeft, frontRight] = getAxleWorldEndpoints(overlay.axles[0]);
-        const [rearLeft, rearRight] = getAxleWorldEndpoints(overlay.axles[1]);
+        const [frontLeft, frontRight] = getLinkEndpoints(overlay.axles[0]);
+        const [rearLeft, rearRight] = getLinkEndpoints(overlay.axles[1]);
         expectVec3Close(frontLeft, fl);
         expectVec3Close(frontRight, fr);
         expectVec3Close(rearLeft, rl);
@@ -320,8 +376,8 @@ describe("BuggyMeshOverlay", () => {
             BuggyWheelPose,
             BuggyWheelPose,
           ];
-          const [frontLeft, frontRight] = getAxleWorldEndpoints(overlay.axles[0]);
-          const [rearLeft, rearRight] = getAxleWorldEndpoints(overlay.axles[1]);
+          const [frontLeft, frontRight] = getLinkEndpoints(overlay.axles[0]);
+          const [rearLeft, rearRight] = getLinkEndpoints(overlay.axles[1]);
           expectVec3Close(frontLeft, fl);
           expectVec3Close(frontRight, fr);
           expectVec3Close(rearLeft, rl);
@@ -365,7 +421,7 @@ describe("BuggyMeshOverlay", () => {
       expect(box.min.y).toBeGreaterThan(overlay.dimensions.hubOffsetY);
 
       // Axles still span the full 28-voxel hub track exactly.
-      const [frontLeft, frontRight] = getAxleWorldEndpoints(overlay.axles[0]);
+      const [frontLeft, frontRight] = getLinkEndpoints(overlay.axles[0]);
       expect(frontLeft.distanceTo(frontRight)).toBeCloseTo(28, 4);
     } finally {
       overlay.dispose();
