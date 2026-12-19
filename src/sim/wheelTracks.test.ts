@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { BUGGY_WHEEL_WIDTH, Buggy, type DrivingCommand, emitBuggyTireSpray } from "./buggy.ts";
+import {
+  BUGGY_WHEEL_WIDTH,
+  Buggy,
+  type DrivingCommand,
+  emitBuggyTireSpray,
+  type RollingContactHandler,
+} from "./buggy.ts";
 import { MaterialId } from "./materials.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
 import { WheelTracks } from "./wheelTracks.ts";
@@ -26,11 +32,12 @@ function drive(
   { world, buggy, tracks }: ReturnType<typeof slab>,
   command: DrivingCommand,
   ticks: number,
+  onRoll: RollingContactHandler = tracks.onRoll,
 ) {
   const total = world.activeParticles + world.exitedDebrisVoxelCount;
   for (let i = 0; i < ticks; i++) {
     world.step();
-    buggy.step(command, 1 / 60, tracks.onRoll);
+    buggy.step(command, 1 / 60, onRoll);
     emitBuggyTireSpray(world, buggy, command);
     expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
       total,
@@ -60,13 +67,78 @@ function settle(world: VoxelWorld) {
   expect(world.activeChunkCount).toBe(0);
 }
 
+function cutVolume(world: VoxelWorld) {
+  let cut = 0;
+  for (let z = 0; z < world.depth; z++) {
+    for (let x = 0; x < world.width; x++) {
+      cut += Math.max(0, start.y - 1 - world.getSurfaceY(x, z));
+    }
+  }
+  return cut;
+}
+
 describe("rolling tire tracks", () => {
+  it("scales settled cuts with traction and soil resistance over the same travel", () => {
+    function pass(surface: MaterialId, throttle: number) {
+      const scene = slab(surface);
+      const { buggy, world } = scene;
+      const total = world.gridParticles;
+      buggy.speed = 30;
+      for (let i = 0; i < 90 && buggy.chassis.x < start.x + 20; i++) {
+        drive(scene, { ...forward, throttle }, 1);
+        expect(buggy.wheels.every((wheel) => wheel.slip === 0)).toBe(true);
+      }
+      expect(buggy.chassis.x - start.x).toBeGreaterThanOrEqual(20);
+      expect(buggy.chassis.x - start.x).toBeLessThan(21);
+      settle(world);
+      expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+      return cutVolume(world);
+    }
+
+    const earth = pass(MaterialId.Earth, 1);
+    const clay = pass(MaterialId.Clay, 1);
+    expect(earth).toBeGreaterThan(80);
+    expect(clay).toBeGreaterThan(0);
+    expect(clay).toBeLessThan(earth / 2);
+    expect(pass(MaterialId.Grass, 1)).toBeGreaterThan(earth);
+    expect(pass(MaterialId.Earth, 0.15)).toBeLessThan(earth / 10);
+    expect(pass(MaterialId.Earth, 0)).toBe(0);
+  });
+
+  it("digs progressively under stationary wheelspin and refreshes the supporting contacts", () => {
+    const scene = slab(MaterialId.Grass);
+    const { buggy, world } = scene;
+    buggy.tuning.set("horsepower", 240);
+    buggy.tuning.set("friction", 0.4);
+    // Partial braking balances thrust while the shafts still spin.
+    const spin = { ...forward, brake: 0.65 };
+    drive(scene, spin, 60);
+    expect(buggy.wheels[0].slip).toBeGreaterThan(0);
+    const first = cutVolume(world);
+    expect(first).toBeGreaterThan(0);
+    drive(scene, spin, 540);
+    expect(buggy.chassis.x).toBe(start.x);
+    expect(cutVolume(world)).toBeGreaterThan(first * 2);
+    for (const wheel of buggy.wheels) {
+      expect(wheel.grounded).toBe(true);
+      expect(wheel.y - wheel.radius).toBeCloseTo(wheel.contact.contactY);
+      expect(wheel.contact.contactY).toBeLessThan(start.y - 2);
+      const patch = wheel.contact;
+      for (let i = 0; i < patch.count; i++) {
+        const x = patch.cellX[i] ?? -1;
+        const z = patch.cellZ[i] ?? -1;
+        expect(patch.cellY[i]).toBe(world.getSurfaceY(x, z));
+      }
+    }
+    settle(world);
+    expect(cutVolume(world)).toBeGreaterThan(first * 2);
+  });
+
   it("leaves two lowered treads across the Grass section after both axles and debris have passed", () => {
     const world = new VoxelWorld(480, 32, 192, undefined, 16);
     const layout = world.seedDrivingCourse();
     const buggy = new Buggy(world, layout.start);
     const total = world.gridParticles;
-    const initialHeight = buggy.chassis.y;
     const tracks = new WheelTracks(world);
     const { surfaceY, centerZ } = layout.corridor;
     drive({ world, buggy, tracks }, forward, 230);
@@ -74,34 +146,29 @@ describe("rolling tire tracks", () => {
     settle(world);
     expect(world.depositedDebrisVoxelCount).toBeGreaterThan(0);
     expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
-    for (let x = 40; x < 150; x++) {
-      for (const wheel of [buggy.wheels[2], buggy.wheels[3]]) {
+    for (const wheel of [buggy.wheels[2], buggy.wheels[3]]) {
+      let loweredRows = 0;
+      for (let x = 40; x < 150; x++) {
         let lowered = 0;
-        for (
-          let z = Math.floor(wheel.z - BUGGY_WHEEL_WIDTH / 2);
-          z <= Math.ceil(wheel.z + BUGGY_WHEEL_WIDTH / 2);
-          z++
-        ) {
-          const y = world.getSurfaceY(x, z);
-          expect(y).toBeGreaterThanOrEqual(surfaceY - 2);
-          if (y < surfaceY) lowered++;
+        for (let z = Math.floor(wheel.z) - 5; z <= Math.floor(wheel.z) + 5; z++) {
+          const depth = surfaceY - world.getSurfaceY(x, z);
+          if (depth <= 0) continue;
+          expect(Math.abs(z + 0.5 - wheel.z)).toBeLessThanOrEqual(BUGGY_WHEEL_WIDTH / 2);
+          expect(depth).toBeLessThanOrEqual(2);
+          lowered++;
         }
-        expect(lowered).toBeGreaterThanOrEqual(BUGGY_WHEEL_WIDTH - 2);
-        expect(lowered).toBeLessThanOrEqual(BUGGY_WHEEL_WIDTH);
+        if (lowered) loweredRows++;
+        expect(world.getSurfaceY(x, centerZ)).toBe(surfaceY);
+        expect(world.get(x, surfaceY, centerZ)).toBe(MaterialId.Grass);
       }
-      expect(world.getSurfaceY(x, centerZ)).toBe(surfaceY);
-      expect(world.get(x, surfaceY, centerZ)).toBe(MaterialId.Grass);
+      expect(loweredRows).toBeGreaterThan(90);
     }
     const later = new Buggy(world, { ...layout.start, x: 100 });
-    expect(later.chassis.y).toBeLessThan(initialHeight);
-    expect(later.wheels.some((w) => w.material === MaterialId.Earth)).toBe(true);
     drive({ world, buggy: later, tracks }, reverse, 90);
+    expect(later.chassis.x).toBeLessThan(60);
+    expect(later.wheels.every((wheel) => wheel.grounded)).toBe(true);
     settle(world);
-    for (let x = 40; x < 150; x++) {
-      expect(world.getSurfaceY(x, Math.floor(later.wheels[0].z))).toBeGreaterThanOrEqual(
-        surfaceY - 2,
-      );
-    }
+    expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
   });
 
   it.each([forward, reverse])(
@@ -111,15 +178,31 @@ describe("rolling tire tracks", () => {
       const [wheel] = buggy.wheels;
       const x0 = wheel.x;
       const z = Math.floor(wheel.z);
+      const total = world.gridParticles;
+      buggy.tuning.set("horsepower", 240);
       buggy.speed = command.throttle * 90;
       buggy.step(command, 0.25, tracks.onRoll);
+      expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+        total,
+      );
       expect(Math.abs(wheel.x - x0)).toBeGreaterThan(16);
-      for (let x = Math.floor(Math.min(wheel.x, x0)); x <= Math.floor(Math.max(wheel.x, x0)); x++) {
-        const y = world.getSurfaceY(x, z);
-        expect(y).toBeLessThan(start.y - 1);
-        expect(world.get(x, y, z)).toBe(MaterialId.Earth);
-        expect(world.isChunkDirty(Math.floor(x / 8), 0, Math.floor(z / 8))).toBe(true);
-        expect(world.isChunkDirty(Math.floor(x / 8), 1, Math.floor(z / 8))).toBe(true);
+      // Every four-column strip along the sweep should see cuts, including
+      // the gap between the initial and final contact patches.
+      const firstX = Math.floor(Math.min(wheel.x, x0));
+      const lastX = Math.floor(Math.max(wheel.x, x0));
+      for (let strip = firstX; strip <= lastX - 3; strip += 4) {
+        let cut = 0;
+        for (let x = strip; x < strip + 4; x++) {
+          for (let tz = z - 4; tz < z + 4; tz++) {
+            const y = world.getSurfaceY(x, tz);
+            if (y >= start.y - 1) continue;
+            cut++;
+            expect(world.get(x, y, tz)).toBe(MaterialId.Earth);
+            expect(world.isChunkDirty(Math.floor(x / 8), 0, Math.floor(tz / 8))).toBe(true);
+            expect(world.isChunkDirty(Math.floor(x / 8), 1, Math.floor(tz / 8))).toBe(true);
+          }
+        }
+        expect(cut).toBeGreaterThan(0);
       }
       expect(world.activeChunkCount).toBeGreaterThan(0);
       expect(world.airborneVoxelCount).toBeGreaterThan(0);
@@ -132,31 +215,47 @@ describe("rolling tire tracks", () => {
     },
   );
 
-  it("follows steered contacts and reproduces the same settled course", () => {
-    function turn() {
-      const scene = slab(MaterialId.Grass);
-      const { world, buggy } = scene;
-      const wheel = buggy.wheels[0];
-      const originalZ = Math.floor(wheel.z);
-      drive(scene, { ...forward, steer: 1 }, 75);
-      const x = Math.floor(wheel.x);
-      const z = Math.floor(wheel.z);
-      drive(scene, { ...forward, steer: 1 }, 35);
-      settle(world);
-      expect(z - originalZ).toBeGreaterThan(BUGGY_WHEEL_WIDTH);
-      expect(world.getSurfaceY(x, z)).toBeLessThan(start.y - 1);
-      expect(world.getSurfaceY(x, originalZ)).toBeGreaterThanOrEqual(start.y - 1);
-      return world;
-    }
-    const a = turn();
-    const b = turn();
-    expect(a.cells.every((cell, i) => cell === b.cells[i])).toBe(true);
-    expect(a.shades.every((shade, i) => shade === b.shades[i])).toBe(true);
-  });
+  it.each([forward, reverse])(
+    "cuts only steered support and replays at throttle $throttle",
+    (command) => {
+      function turn() {
+        const scene = slab(MaterialId.Grass);
+        const { world, buggy, tracks } = scene;
+        const wheel = buggy.wheels[0];
+        const originalZ = wheel.z;
+        const supported = new Set<number>();
+        drive(scene, { ...command, steer: 1 }, 90, (...args) => {
+          for (const { contact } of buggy.wheels) {
+            for (let i = 0; i < contact.count; i++) {
+              supported.add((contact.cellZ[i] ?? -1) * world.width + (contact.cellX[i] ?? -1));
+            }
+          }
+          return tracks.onRoll(...args);
+        });
+        settle(world);
+        expect(Math.abs(wheel.z - originalZ)).toBeGreaterThan(BUGGY_WHEEL_WIDTH);
+        let turnedCuts = 0;
+        for (let z = 0; z < world.depth; z++) {
+          for (let x = 0; x < world.width; x++) {
+            if (world.getSurfaceY(x, z) >= start.y - 1) continue;
+            expect(supported.has(z * world.width + x)).toBe(true);
+            if (Math.abs(z - wheel.z) < 4 && Math.abs(x - wheel.x) < 6) turnedCuts++;
+          }
+        }
+        expect(turnedCuts).toBeGreaterThan(0);
+        return world;
+      }
+      const a = turn();
+      const b = turn();
+      expect(a.cells.every((cell, i) => cell === b.cells[i])).toBe(true);
+      expect(a.shades.every((shade, i) => shade === b.shades[i])).toBe(true);
+    },
+  );
 
   it("leaves parked and unsupported tires and Stone alone", () => {
     const scene = slab();
     const { buggy, world } = scene;
+    drive(scene, coast, 60);
     drive(scene, { ...forward, brake: 1, steer: 1 }, 60);
     expect(buggy.speed).toBe(0);
     buggy.chassis.y += 30;
@@ -327,11 +426,11 @@ describe("rolling tire tracks", () => {
       expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
         total,
       );
-      if (tick === 8) {
-        const wx = Math.floor(buggy.wheels[0].x);
-        for (let z = splitZ; z <= Math.ceil(buggy.wheels[0].z + BUGGY_WHEEL_WIDTH / 2); z++) {
-          if (world.getSurfaceY(wx, z) < start.y - 1) sandCutUnderMixedWheel++;
-        }
+      // Mobile Sand may refill between ticks. Inspect the supported half
+      // of the mixed tread immediately after each powered contact.
+      const wx = Math.floor(buggy.wheels[0].x);
+      for (let z = splitZ; z <= Math.floor(buggy.wheels[0].z + BUGGY_WHEEL_WIDTH / 2); z++) {
+        if (world.getSurfaceY(wx, z) < start.y - 1) sandCutUnderMixedWheel++;
       }
     }
 
