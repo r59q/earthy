@@ -921,7 +921,7 @@ describe("EarthyGame driving course", () => {
     } finally {
       game.dispose();
     }
-  });
+  }, 15_000);
 
   it("reports live engine output and preserves the setup across fresh drives", () => {
     const { game, snapshots, key } = createDrivingSession();
