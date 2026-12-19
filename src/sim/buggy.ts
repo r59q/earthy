@@ -1,3 +1,5 @@
+import { BuggyDrivetrain } from "./buggyDrivetrain.ts";
+import { BuggyTuning } from "./buggyTuning.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import type { CoursePose } from "./voxelCourse.ts";
@@ -71,10 +73,9 @@ const CONTACT_HEIGHT_TOLERANCE = 0.25;
 const MAX_PATCH_CELLS = 256;
 
 const MAX_STEER = Math.PI / 6;
-const DRIVE_ACCELERATION = 72;
-const BRAKE_DECELERATION = 140;
+const BRAKE_DECELERATION = 205;
 const ROLLING_RESISTANCE = 4.5;
-const DRAG = 0.85;
+const DRAG = 0.6;
 const GRAVITY = 180;
 
 /**
@@ -193,6 +194,9 @@ export class BuggyWheel {
   steering = 0;
   /** Accumulated spin, positive forward (about the steered wheel's local -Z). */
   roll = 0;
+  /** Signed shaft speed and excess tread spin magnitude, in radians/s. */
+  spin = 0;
+  slip = 0;
   /** Dominant supporting material across the contact patch, or Empty when off the ground. */
   material: MaterialId = MaterialId.Empty;
   /** Live oriented tire contact patch and supporting terrain columns. */
@@ -234,6 +238,9 @@ export class Buggy {
     new BuggyWheel(-BUGGY_WHEELBASE / 2, -BUGGY_TRACK / 2),
     new BuggyWheel(-BUGGY_WHEELBASE / 2, BUGGY_TRACK / 2),
   ] as const;
+
+  readonly tuning = new BuggyTuning();
+  readonly drivetrain = new BuggyDrivetrain(this.wheels);
 
   /** Signed longitudinal speed at the rear axle, in voxels per second. */
   speed = 0;
@@ -283,11 +290,22 @@ export class Buggy {
     this.updateContacts();
 
     const grip = (fl.grip + fr.grip + rl.grip + rr.grip) / 4;
+    if (dt === 0) return;
     const previousSpeed = this.speed;
-    const drivenSpeed = previousSpeed + throttle * grip * DRIVE_ACCELERATION * dt;
-    const resistance = grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION);
+    const thrust = this.drivetrain.step(
+      throttle * (1 - brake),
+      previousSpeed / BUGGY_WHEEL_RADIUS,
+      this.tuning,
+      dt,
+    );
+    const drivenSpeed = previousSpeed + thrust * dt;
+    const resistance =
+      grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION * this.tuning.friction);
     const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dt);
-    this.speed = magnitude === 0 ? 0 : (Math.sign(drivenSpeed) * magnitude) / (1 + DRAG * dt);
+    this.speed =
+      magnitude === 0
+        ? 0
+        : (Math.sign(drivenSpeed) * magnitude) / (1 + (DRAG + 0.0015 * magnitude) * dt);
 
     // Bicycle model. Move the rear axle along its tangent at the midpoint
     // of the turn, then recover the chassis center from the new heading.
@@ -306,8 +324,11 @@ export class Buggy {
       if (wheel.grounded) {
         const along = distance - wheel.right * turn;
         const across = (wheel.forward + BUGGY_WHEELBASE / 2) * turn;
-        wheel.roll +=
-          (along * Math.cos(wheel.steering) + across * Math.sin(wheel.steering)) / wheel.radius;
+        const travel = along * Math.cos(wheel.steering) + across * Math.sin(wheel.steering);
+        wheel.spin = travel / (dt * wheel.radius) + Math.sign(throttle) * wheel.slip;
+        wheel.roll += wheel.spin * dt;
+      } else {
+        wheel.spin = 0;
       }
     }
 
@@ -661,7 +682,7 @@ export function emitBuggyTireSpray(
       continue;
     }
 
-    const tractionSlip = Math.abs(throttle) * clamp(1 - wheel.grip, 0, 1);
+    const tractionSlip = Math.max(wheel.slip / 5, Math.abs(throttle) * clamp(1 - wheel.grip, 0, 1));
     const slipFactor = Math.min(1.5, brakeSlip + turnSlip + tractionSlip);
     const expected = (profile.rollRate * speedFactor + profile.slipRate * slipFactor) * dtScale;
     if (expected <= 0) {

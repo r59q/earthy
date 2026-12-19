@@ -879,7 +879,8 @@ describe("EarthyGame driving course", () => {
       let time = 0;
       runFrame(time);
       for (const boundary of layout.boundaries) {
-        while (buggy.wheels[0].x < boundary.x && time < 8000) {
+        // Sample once the full front contact patch has crossed the seam.
+        while (buggy.wheels[0].contact.minX < boundary.x && time < 8000) {
           time += 20;
           runFrame(time);
         }
