@@ -24,6 +24,7 @@ import {
   VoxelWorld,
 } from "../sim/voxelWorld.ts";
 import { OrbitCameraController } from "./cameraController.ts";
+import { EngineSound } from "./engineSound.ts";
 import {
   type BuggyFactory,
   DriveGameMode,
@@ -145,6 +146,7 @@ export class EarthyGame {
   private fallbackNotified = false;
   private resizeObserver: ResizeObserver | null = null;
   private disposed = false;
+  private engineSound: EngineSound | null = null;
 
   constructor(options: EarthyGameOptions) {
     const hasCustomSandboxSize =
@@ -276,6 +278,7 @@ export class EarthyGame {
     this.disposed = true;
 
     this.loop.stop();
+    this.stopEngineSound();
     this.unbindInputEvents();
     this.unbindResizeObserver();
     this.modeContext.clearInteraction();
@@ -342,11 +345,37 @@ export class EarthyGame {
     return this.modes.drive.tuning;
   }
 
+  get engineSoundEnabled(): boolean {
+    return this.engineSound !== null;
+  }
+
+  async toggleEngineSound(): Promise<void> {
+    if (this.engineSound) {
+      this.stopEngineSound();
+    } else if (this.buggy && !this.disposed) {
+      const sound = new EngineSound();
+      this.engineSound = sound;
+      try {
+        await sound.start();
+      } catch (error) {
+        if (this.engineSound !== sound) return;
+        this.stopEngineSound();
+        throw error;
+      }
+    }
+  }
+
+  private stopEngineSound(): void {
+    this.engineSound?.dispose();
+    this.engineSound = null;
+  }
+
   setMode(modeId: GameModeId): void {
     if (this.disposed || this.activeMode.id === modeId) {
       return;
     }
     this.loop.setPaused(false);
+    this.stopEngineSound();
     this.modeContext.clearInteraction();
     this.activeMode.exit(this.modeContext);
     this.activeMode = this.modes[modeId];
@@ -468,6 +497,10 @@ export class EarthyGame {
   }
 
   private onRender(alpha: number, stats: LoopStats): void {
+    if (this.engineSound && this.buggy) {
+      const { rpm, torque } = this.buggy.drivetrain;
+      this.engineSound.update(rpm, torque, stats.paused);
+    }
     const frameDt = stats.frameDeltaSeconds > 0 ? stats.frameDeltaSeconds : 1 / this.stepHz;
     this.camera.update(frameDt, this.renderer);
     this.renderer.render(this.world, alpha);

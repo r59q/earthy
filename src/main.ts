@@ -22,6 +22,7 @@ const rpm = queryRequired<HTMLElement>("#drive-rpm");
 const rpmBar = queryRequired<HTMLElement>("#rpm-bar");
 const engineOutput = queryRequired<HTMLElement>("#drive-output");
 const tuneButton = queryRequired<HTMLButtonElement>("#btn-tune");
+const soundButton = queryRequired<HTMLButtonElement>("#btn-sound");
 const tuningPanel = queryRequired<HTMLElement>("#tuning-panel");
 const stageHint = queryRequired<HTMLDivElement>("#stage-hint");
 const materialGroup = queryRequired<HTMLFieldSetElement>("#material-group");
@@ -119,6 +120,7 @@ function updateHud(snapshot: GameHudSnapshot): void {
     clearButton.hidden = !snapshot.capabilities.clear;
     driveControls.hidden = !hud.showDriveControls;
     buggyHud.hidden = !hud.showDriveControls;
+    updateSoundButton();
     sceneButton.textContent = hud.switchButtonLabel;
     canvas.classList.toggle("driving", snapshot.capabilities.primaryDragOrbits);
     stageHint.textContent = hud.stageHint;
@@ -164,6 +166,27 @@ const game = new EarthyGame({
 });
 
 sceneButton.addEventListener("click", () => game.toggleDrive(), { signal });
+
+function updateSoundButton(): void {
+  const enabled = game.engineSoundEnabled;
+  soundButton.setAttribute("aria-pressed", String(enabled));
+  soundButton.textContent = enabled ? "Sound on" : "Sound off";
+}
+
+soundButton.hidden = typeof AudioContext === "undefined";
+soundButton.addEventListener(
+  "click",
+  async () => {
+    try {
+      await game.toggleEngineSound();
+      updateSoundButton();
+    } catch {
+      soundButton.textContent = "Audio blocked";
+      soundButton.title = "Check your browser’s audio settings and try again";
+    }
+  },
+  { signal },
+);
 
 bindBuggyControls(
   queryRequired("#buggy-sliders"),
