@@ -5,6 +5,42 @@ import type { VoxelGridReadonly } from "./voxelTypes.ts";
 
 export const WATER_DISPERSION = 4;
 
+const EMPTY = MaterialId.Empty;
+const PHASE_NONE = 0;
+const PHASE_POWDER = 1;
+const PHASE_LIQUID = 2;
+
+const BUILTIN_PHASE = new Uint8Array(8);
+const BUILTIN_DENSITY = new Float32Array(8);
+for (const id of Object.values(MaterialId)) {
+  const spec = MATERIALS[id];
+  BUILTIN_PHASE[id] =
+    spec.phase === "powder" ? PHASE_POWDER : spec.phase === "liquid" ? PHASE_LIQUID : PHASE_NONE;
+  BUILTIN_DENSITY[id] = spec.density;
+}
+
+function getPhaseCode(material: number): number {
+  if (material < BUILTIN_PHASE.length) {
+    return BUILTIN_PHASE[material] ?? PHASE_NONE;
+  }
+  const spec = MATERIALS[material as MaterialId];
+  if (spec === undefined) {
+    return PHASE_NONE;
+  }
+  return spec.phase === "powder"
+    ? PHASE_POWDER
+    : spec.phase === "liquid"
+      ? PHASE_LIQUID
+      : PHASE_NONE;
+}
+
+function getDensity(material: number): number {
+  if (material < BUILTIN_DENSITY.length) {
+    return BUILTIN_DENSITY[material] ?? 0;
+  }
+  return MATERIALS[material as MaterialId]?.density ?? 0;
+}
+
 /** Minimal grid contract required by the 3D cellular automata stepper (DOM-free). */
 export interface VoxelCellularHost extends VoxelGridReadonly {
   readonly updatedAt: Uint32Array;
@@ -83,21 +119,27 @@ export function stepVoxelCellular(
           const xEnd = xForward ? xMax : xMin - 1;
           const xStep = xForward ? 1 : -1;
 
+          const cells = host.cells;
+          const updatedAt = host.updatedAt;
           for (let z = zStart; z !== zEnd; z += zStep) {
             const rowOffset = yOffset + z * host.strideZ;
             for (let x = xStart; x !== xEnd; x += xStep) {
               const idx = rowOffset + x;
-              if (host.updatedAt[idx] === stamp) {
+              const material = cells[idx] as MaterialId;
+              if (material === EMPTY) {
                 continue;
               }
-              const material = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
-              if (material === MaterialId.Empty) {
+              const phase =
+                material < 8 ? (BUILTIN_PHASE[material] as number) : getPhaseCode(material);
+              if (phase === PHASE_NONE) {
                 continue;
               }
-              const phase = MATERIALS[material].phase;
-              if (phase === "powder") {
+              if (updatedAt[idx] === stamp) {
+                continue;
+              }
+              if (phase === PHASE_POWDER) {
                 stepPowder(host, x, y, z, idx, material, stamp);
-              } else if (phase === "liquid") {
+              } else {
                 stepLiquid(host, x, y, z, idx, material, stamp);
               }
             }
@@ -108,6 +150,15 @@ export function stepVoxelCellular(
   }
 
   chunks.finishCellularStep();
+}
+
+function canDisplaceCell(targetMaterial: number, sourceDensity: number): boolean {
+  if (targetMaterial === EMPTY) {
+    return true;
+  }
+  const phase =
+    targetMaterial < 8 ? (BUILTIN_PHASE[targetMaterial] as number) : getPhaseCode(targetMaterial);
+  return phase === PHASE_LIQUID && sourceDensity > getDensity(targetMaterial);
 }
 
 function stepPowder(
@@ -123,9 +174,64 @@ function stepPowder(
     return;
   }
   const belowY = y - 1;
+  const cells = host.cells;
+  const strideZ = host.strideZ;
+  const belowIdx = idx - host.strideY;
+  const sourceDensity = getDensity(material);
 
   // 1. Fall straight down into air or sink through lighter liquids.
-  if (tryDisplace(host, x, y, z, idx, x, belowY, z, material, stamp)) {
+  if (canDisplaceCell(cells[belowIdx] as number, sourceDensity)) {
+    host.swapVoxels(x, y, z, idx, x, belowY, z, belowIdx, stamp);
+    return;
+  }
+
+  // Interior fast path: skip PRNG and permutation loops when all 8 slope neighbors are blocked.
+  if (x > 0 && x < host.width - 1 && z > 0 && z < host.depth - 1) {
+    const canCardinal =
+      canDisplaceCell(cells[belowIdx - 1] as number, sourceDensity) ||
+      canDisplaceCell(cells[belowIdx + 1] as number, sourceDensity) ||
+      canDisplaceCell(cells[belowIdx - strideZ] as number, sourceDensity) ||
+      canDisplaceCell(cells[belowIdx + strideZ] as number, sourceDensity);
+
+    if (canCardinal) {
+      const cardinalBase = host.nextInt(PERM_INDICES.length) * 8;
+      for (let k = 0; k < 8; k += 2) {
+        const dx = CARDINAL_PERMS[cardinalBase + k] ?? 0;
+        const dz = CARDINAL_PERMS[cardinalBase + k + 1] ?? 0;
+        const targetIdx = belowIdx + dz * strideZ + dx;
+        if (canDisplaceCell(cells[targetIdx] as number, sourceDensity)) {
+          host.swapVoxels(x, y, z, idx, x + dx, belowY, z + dz, targetIdx, stamp);
+          return;
+        }
+      }
+    }
+
+    const canDiag =
+      canDisplaceCell(cells[belowIdx - 1 - strideZ] as number, sourceDensity) ||
+      canDisplaceCell(cells[belowIdx + 1 - strideZ] as number, sourceDensity) ||
+      canDisplaceCell(cells[belowIdx - 1 + strideZ] as number, sourceDensity) ||
+      canDisplaceCell(cells[belowIdx + 1 + strideZ] as number, sourceDensity);
+
+    if (!canDiag) {
+      return;
+    }
+
+    const diagBase = host.nextInt(PERM_INDICES.length) * 8;
+    for (let k = 0; k < 8; k += 2) {
+      const dx = DIAGONAL_PERMS[diagBase + k] ?? 0;
+      const dz = DIAGONAL_PERMS[diagBase + k + 1] ?? 0;
+      if (
+        !canDisplaceCell(cells[idx + dx] as number, sourceDensity) &&
+        !canDisplaceCell(cells[idx + dz * strideZ] as number, sourceDensity)
+      ) {
+        continue;
+      }
+      const targetIdx = belowIdx + dz * strideZ + dx;
+      if (canDisplaceCell(cells[targetIdx] as number, sourceDensity)) {
+        host.swapVoxels(x, y, z, idx, x + dx, belowY, z + dz, targetIdx, stamp);
+        return;
+      }
+    }
     return;
   }
 
