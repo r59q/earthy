@@ -50,6 +50,18 @@ export const DEFAULT_VOXEL_WORLD_HEIGHT = 64;
 export const DEFAULT_VOXEL_WORLD_DEPTH = 80;
 export const DEFAULT_CHUNK_SIZE = 8;
 
+const BUILTIN_PALETTE_SIZES = new Uint8Array(8);
+for (const id of Object.values(MaterialId)) {
+  BUILTIN_PALETTE_SIZES[id] = MATERIALS[id].palette.length;
+}
+
+function getPaletteSize(material: MaterialId): number {
+  if (material < BUILTIN_PALETTE_SIZES.length) {
+    return BUILTIN_PALETTE_SIZES[material] ?? 0;
+  }
+  return MATERIALS[material].palette.length;
+}
+
 /**
  * DOM-free, deterministic 3D voxel simulation world backed by flat typed arrays.
  *
@@ -334,12 +346,90 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     }
 
     this.cells[idx] = material;
-    const paletteSize = MATERIALS[material].palette.length;
+    const paletteSize = getPaletteSize(material);
     this.shades[idx] = paletteSize > 1 ? this.rng.nextInt(paletteSize) : 0;
 
+    const prevMobile = isMobileMaterial(previous);
+    const nextMobile = isMobileMaterial(material);
+    if (prevMobile !== nextMobile) {
+      this.chunks.adjustMobileCellCountForVoxel(x, y, z, nextMobile ? 1 : -1);
+    }
+
     this.chunks.markDirtyForVoxel(x, y, z);
-    if (isMobileMaterial(material) || material === MaterialId.Empty || isMobileMaterial(previous)) {
+    if (nextMobile || material === MaterialId.Empty || prevMobile) {
       this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
+    }
+  }
+
+  /**
+   * Fill a vertical voxel range `[yStart, yEnd)` at column `(x, z)` with `material`,
+   * preserving exact per-voxel PRNG shade order while batching dirty/active chunk updates.
+   */
+  fillColumnRange(x: number, z: number, yStart: number, yEnd: number, material: MaterialId): void {
+    if (x < 0 || x >= this.width || z < 0 || z >= this.depth) {
+      return;
+    }
+    const minY = Math.max(0, yStart);
+    const maxY = Math.min(this.height, yEnd);
+    if (minY >= maxY) {
+      return;
+    }
+    if (material === MaterialId.Empty) {
+      for (let y = minY; y < maxY; y += 1) {
+        this.set(x, y, z, MaterialId.Empty);
+      }
+      return;
+    }
+
+    const paletteSize = getPaletteSize(material);
+    const mobile = isMobileMaterial(material);
+    const cells = this.cells;
+    const shades = this.shades;
+    const strideY = this.strideY;
+    const colOffset = z * this.strideZ + x;
+    const cs = this.chunkSize;
+    const cx = Math.floor(x / cs);
+    const cz = Math.floor(z / cs);
+    const rng = this.rng;
+
+    let idx = minY * strideY + colOffset;
+    let firstChangedY = -1;
+    let lastChangedY = -1;
+
+    for (let y = minY; y < maxY; y += 1, idx += strideY) {
+      const previous = (cells[idx] ?? MaterialId.Empty) as MaterialId;
+      if (previous === material) {
+        continue;
+      }
+      if (firstChangedY < 0) {
+        firstChangedY = y;
+      }
+      lastChangedY = y;
+
+      if (previous === MaterialId.Empty) {
+        this.particleCount += 1;
+      }
+      cells[idx] = material;
+      shades[idx] = paletteSize > 1 ? rng.nextInt(paletteSize) : 0;
+
+      const prevMobile = isMobileMaterial(previous);
+      if (prevMobile !== mobile) {
+        const cy = Math.floor(y / cs);
+        this.chunks.adjustMobileCellCountByIndex(
+          this.chunks.chunkIndexOf(cx, cy, cz),
+          mobile ? 1 : -1,
+        );
+      }
+      if (prevMobile && !mobile) {
+        this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
+      }
+    }
+
+    if (firstChangedY >= 0) {
+      this.chunks.markDirtyForColumnSpan(x, firstChangedY, lastChangedY, z);
+      if (mobile) {
+        this.chunks.wakeCurrentForColumnSpan(x, firstChangedY, lastChangedY, z, WATER_DISPERSION);
+      }
     }
   }
 
@@ -424,6 +514,7 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     this.shades.fill(0);
     this.updatedAt.fill(0);
     this.chunks.resetActivity();
+    this.chunks.resetMobileCells();
     this.currentTick = 0;
     this.particleCount = 0;
 
@@ -556,6 +647,7 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     this.particleCount += 1;
     this.chunks.markDirtyForVoxel(x, y, z);
     if (isMobileMaterial(material)) {
+      this.chunks.adjustMobileCellCountForVoxel(x, y, z, 1);
       this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
     }
     return true;
@@ -612,6 +704,27 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     this.updatedAt[aIdx] = stamp;
     this.updatedAt[bIdx] = stamp;
 
+    const aMobile = isMobileMaterial(matA as MaterialId);
+    const bMobile = isMobileMaterial(matB as MaterialId);
+    if (aMobile !== bMobile) {
+      const cs = this.chunkSize;
+      const aChunk = this.chunks.chunkIndexOf(
+        Math.floor(ax / cs),
+        Math.floor(ay / cs),
+        Math.floor(az / cs),
+      );
+      const bChunk = this.chunks.chunkIndexOf(
+        Math.floor(bx / cs),
+        Math.floor(by / cs),
+        Math.floor(bz / cs),
+      );
+      if (aChunk !== bChunk) {
+        const deltaA = bMobile ? 1 : -1;
+        this.chunks.adjustMobileCellCountByIndex(aChunk, deltaA);
+        this.chunks.adjustMobileCellCountByIndex(bChunk, -deltaA);
+      }
+    }
+
     this.chunks.markDirtyForVoxel(ax, ay, az);
     this.chunks.markDirtyForVoxel(bx, by, bz);
     this.chunks.wakeNextForVoxel(ax, ay, az, WATER_DISPERSION);
@@ -627,6 +740,9 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     this.cells[idx] = MaterialId.Empty;
     this.shades[idx] = 0;
     this.particleCount -= 1;
+    if (isMobileMaterial(previous)) {
+      this.chunks.adjustMobileCellCountForVoxel(x, y, z, -1);
+    }
     this.chunks.markDirtyForVoxel(x, y, z);
     this.chunks.wakeCurrentForVoxel(x, y, z, WATER_DISPERSION);
   }

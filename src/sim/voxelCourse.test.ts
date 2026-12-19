@@ -138,6 +138,18 @@ function assertRouteAndBoundariesUsable(world: VoxelWorld, layout: DrivingCourse
   }
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 describe("VoxelWorld driving course seeder", () => {
   it("expands the default driving course with a playable jump, uneven rough terrain, full turning clearance, and stable strata", () => {
     expect(DEFAULT_DRIVING_COURSE_WIDTH).toBeGreaterThan(DEFAULT_VOXEL_WORLD_WIDTH);
@@ -549,8 +561,8 @@ describe("VoxelWorld driving course seeder", () => {
     const reseeded = large.seedDrivingCourse();
     expect(reseeded).toEqual(largeLayout);
     expect(large.tick).toBe(0);
-    expect(large.cells).toEqual(expectedCells);
-    expect(large.shades).toEqual(expectedShades);
+    expect(bytesEqual(large.cells, expectedCells)).toBe(true);
+    expect(bytesEqual(large.shades, expectedShades)).toBe(true);
 
     // Custom Sand-first sectionOrder on an obstacle course uses a 45-degree jump back-slope and settles cleanly.
     const sandFirst = new VoxelWorld(900, 32, 112, 0x10203040, 24);

@@ -43,4 +43,6 @@ export interface TerrainWriteTarget extends WorldDimensions {
   clear(): void;
   resetRng(seed?: number): void;
   set(x: number, y: number, z: number, material: MaterialId): void;
+  /** Optional contiguous vertical column fill `[yStart, yEnd)` preserving exact per-voxel PRNG shade order. */
+  fillColumnRange?(x: number, z: number, yStart: number, yEnd: number, material: MaterialId): void;
 }

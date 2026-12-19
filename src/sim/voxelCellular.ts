@@ -70,6 +70,10 @@ export function stepVoxelCellular(
   if (chunks.activeChunkCount === 0) {
     return;
   }
+  if (chunks.mobileCellCount === 0) {
+    chunks.finishCellularStep();
+    return;
+  }
 
   // Cycle across all 4 horizontal sweep directions over 4 ticks to eliminate bias.
   const xForward = (stamp & 1) === 1;
@@ -77,6 +81,7 @@ export function stepVoxelCellular(
   const chunkSize = chunks.chunkSize;
   const activeChunks = chunks.currentActiveChunks;
   const activeLayerCounts = chunks.currentActiveLayerCounts;
+  const mobileCellCounts = chunks.chunkMobileCellCounts;
 
   const czStart = zForward ? 0 : chunks.chunksZ - 1;
   const czEnd = zForward ? chunks.chunksZ : -1;
@@ -104,7 +109,8 @@ export function stepVoxelCellular(
         const chunkRowBase = (chunkLayerBase + cz) * chunks.chunksX;
 
         for (let cx = cxStart; cx !== cxEnd; cx += cxStep) {
-          if (activeChunks[chunkRowBase + cx] === 0) {
+          const chunkIdx = chunkRowBase + cx;
+          if (activeChunks[chunkIdx] === 0 || (mobileCellCounts[chunkIdx] ?? 0) === 0) {
             continue;
           }
 
