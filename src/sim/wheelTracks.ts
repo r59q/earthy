@@ -7,8 +7,10 @@ import type { VoxelWorld } from "./voxelWorld.ts";
 const RUT_DEPTH = 2;
 const RIDGE_HEIGHT = 2;
 
-function isDirt(material: MaterialId): boolean {
-  return material === MaterialId.Grass || material === MaterialId.Earth;
+function isYieldingGround(material: MaterialId): boolean {
+  return (
+    material === MaterialId.Grass || material === MaterialId.Earth || material === MaterialId.Sand
+  );
 }
 
 /** One course's original surface, shared across axles, passes and respawns. */
@@ -42,7 +44,7 @@ export class WheelTracks {
         const floor = Math.max(0, (this.surface[z * this.world.width + x] ?? 0) - RUT_DEPTH);
         for (let y = top; y > floor; y--) {
           const material = this.world.get(x, y, z);
-          if (!isDirt(material)) break;
+          if (!isYieldingGround(material)) break;
           const shade = this.world.getShade(x, y, z);
           // Most soil is pressed sideways. Only loose grains ride the tread
           // into the existing throttle-dependent launch and settling system.
@@ -89,9 +91,10 @@ export class WheelTracks {
         const offset = side * (halfWidth + d) - v;
         const tx = x + Math.round(offset * rightX);
         const tz = z + Math.round(offset * rightZ);
+        if (tx < 0 || tx >= world.width || tz < 0 || tz >= world.depth) continue;
         const ground = this.surface[tz * world.width + tx] ?? -1;
         const ty = ground + layer;
-        if (ground < 0 || !isDirt(world.get(tx, ty - 1, tz))) continue;
+        if (ground < 0 || !isYieldingGround(world.get(tx, ty - 1, tz))) continue;
         if (world.placeDebrisVoxel(tx, ty, tz, material, shade)) return true;
       }
     }
