@@ -1,5 +1,11 @@
 import { BuggyDrivetrain } from "./buggyDrivetrain.ts";
-import { BuggySuspension, MAX_BUMP, MAX_DROOP, PATCH_FLAT_HALF_LENGTH } from "./buggySuspension.ts";
+import {
+  BuggySuspension,
+  MAX_BUMP,
+  MAX_DROOP,
+  PATCH_FLAT_HALF_LENGTH,
+  SUSPENSION_GRAVITY,
+} from "./buggySuspension.ts";
 import { BuggyTuning } from "./buggyTuning.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
@@ -77,6 +83,18 @@ const MAX_STEER = Math.PI / 6;
 const BRAKE_DECELERATION = 205;
 const ROLLING_RESISTANCE = 4.5;
 const DRAG = 0.6;
+/** Nominal ground clearance under the chassis belly and axle housings on level terrain, in voxels. */
+export const BUGGY_UNDERBODY_CLEARANCE = 5.5;
+const UNDERBODY_DROP = BUGGY_RIDE_HEIGHT - BUGGY_UNDERBODY_CLEARANCE;
+const UNDERBODY_FORWARD_NORMS = [-0.75, -0.375, 0, 0.375, 0.75] as const;
+const UNDERBODY_RIGHT_NORMS = [-0.36, 0, 0.36] as const;
+const UNDERBODY_SAMPLE_COUNT = UNDERBODY_FORWARD_NORMS.length * UNDERBODY_RIGHT_NORMS.length;
+const BELLY_FRICTION = 0.85;
+const BELLY_PLOW_DRAG = 36;
+const WALL_LATERAL_BINS = 8;
+const WALL_DEADBAND = 0.4;
+const WALL_CLIMB_SCALE = 0.55;
+const WALL_LIMIT_RADIUS_RATIO = 0.65;
 
 /**
  * Oriented tire contact patch and exact supporting terrain columns for one wheel,
@@ -246,6 +264,12 @@ export class Buggy {
 
   /** Signed longitudinal speed at the rear axle, in voxels per second. */
   speed = 0;
+  /** World-space chassis Y floor imposed by terrain contacting the underbody, or `-Infinity` when clear. */
+  underbodyFloor = Number.NEGATIVE_INFINITY;
+  /** Fraction of the underbody sample grid currently contacting terrain in `[0, 1]`. */
+  underbodyContact = 0;
+  /** Mean terrain intrusion above the underbody clearance plane, in voxels. */
+  underbodyDepth = 0;
   private readonly terrain: TerrainReadTarget;
 
   // Reusable per-instance scratch buffers so contact resolution allocates nothing per tick.
@@ -259,6 +283,9 @@ export class Buggy {
   private readonly materialCounts = new Uint16Array(256);
   private readonly materialMinDistSq = new Float32Array(256);
   private readonly seenMaterials = new Uint8Array(256);
+  private readonly wheelMeanU = new Float32Array(4);
+  private readonly wheelHubFloorY = new Float32Array(4);
+  private readonly wallBins = new Float32Array(WALL_LATERAL_BINS);
 
   constructor(terrain: TerrainReadTarget, start: BuggyStart, tuning = new BuggyTuning()) {
     this.terrain = terrain;
@@ -300,10 +327,18 @@ export class Buggy {
       previousSpeed / BUGGY_WHEEL_RADIUS,
       this.tuning,
       dt,
+      this.suspension.bellyLoad,
     );
     const drivenSpeed = previousSpeed + thrust * dt;
+    const travelDir = Math.sign(drivenSpeed);
+    const wallResistance = travelDir !== 0 ? this.computeWallResistance(travelDir) : 0;
+    const bellyResistance =
+      this.suspension.bellyLoad * SUSPENSION_GRAVITY * BELLY_FRICTION +
+      this.underbodyDepth * BELLY_PLOW_DRAG;
     const resistance =
-      grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION * this.tuning.friction);
+      grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION * this.tuning.friction) +
+      bellyResistance +
+      wallResistance;
     const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dt);
     this.speed =
       magnitude === 0
@@ -364,7 +399,105 @@ export class Buggy {
     }
   }
 
-  private resolveWheelPatch(wheel: BuggyWheel, heading: number): boolean {
+  private findSupportSurfaceY(ix: number, iz: number): number {
+    let cellY = this.terrain.getSurfaceY(ix, iz);
+    // A negative index means open air or out-of-bounds. Calling get there would return Stone.
+    while (cellY >= 0) {
+      const phase = MATERIALS[this.terrain.get(ix, cellY, iz)].phase;
+      if (phase !== "empty" && phase !== "liquid") {
+        return cellY;
+      }
+      cellY -= 1;
+    }
+    return -1;
+  }
+
+  private computeWallResistance(dir: number): number {
+    let totalDrag = 0;
+    for (let i = 0; i < this.wheels.length; i += 1) {
+      const wheel = this.wheels[i];
+      if (!wheel?.grounded) {
+        continue;
+      }
+      const obstruction = this.measureWheelWallObstruction(i, wheel, dir);
+      const excess = obstruction - WALL_DEADBAND;
+      if (excess <= 0) {
+        continue;
+      }
+      const sinAngle = clamp(excess / (wheel.radius * WALL_LIMIT_RADIUS_RATIO), 0, 0.96);
+      const tanAngle = sinAngle / Math.sqrt(1 - sinAngle * sinAngle);
+      totalDrag += SUSPENSION_GRAVITY * WALL_CLIMB_SCALE * tanAngle;
+    }
+    return totalDrag / this.wheels.length;
+  }
+
+  private measureWheelWallObstruction(wheelIndex: number, wheel: BuggyWheel, dir: number): number {
+    const contact = wheel.contact;
+    const radius = wheel.radius;
+    const radiusSq = radius * radius;
+    const halfWidth = contact.halfWidth;
+    const fwdX = contact.forwardX * dir;
+    const fwdZ = contact.forwardZ * dir;
+    const rightX = contact.rightX;
+    const rightZ = contact.rightZ;
+
+    const extentX = Math.abs(fwdX) * radius + Math.abs(rightX) * halfWidth;
+    const extentZ = Math.abs(fwdZ) * radius + Math.abs(rightZ) * halfWidth;
+    const minX = Math.floor(wheel.x - extentX);
+    const maxX = Math.floor(wheel.x + extentX);
+    const minZ = Math.floor(wheel.z - extentZ);
+    const maxZ = Math.floor(wheel.z + extentZ);
+
+    this.wallBins.fill(0);
+    const binScale = WALL_LATERAL_BINS / (halfWidth * 2);
+
+    for (let iz = minZ; iz <= maxZ; iz += 1) {
+      const dz = iz + 0.5 - wheel.z;
+      for (let ix = minX; ix <= maxX; ix += 1) {
+        const dx = ix + 0.5 - wheel.x;
+        const s = dx * fwdX + dz * fwdZ;
+        if (s <= 0 || s > radius) {
+          continue;
+        }
+        const v = dx * rightX + dz * rightZ;
+        if (Math.abs(v) > halfWidth) {
+          continue;
+        }
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY < 0) {
+          continue;
+        }
+        const rimY = contact.contactY + (radius - Math.sqrt(Math.max(0, radiusSq - s * s)));
+        const protrusion = cellY + 1 - rimY;
+        if (protrusion > 0) {
+          const bin = clamp(Math.floor((v + halfWidth) * binScale), 0, WALL_LATERAL_BINS - 1);
+          if (protrusion > (this.wallBins[bin] ?? 0)) {
+            this.wallBins[bin] = protrusion;
+          }
+        }
+      }
+    }
+
+    let protrusionSum = 0;
+    for (let b = 0; b < WALL_LATERAL_BINS; b += 1) {
+      protrusionSum += this.wallBins[b] ?? 0;
+    }
+    const meanProtrusion = protrusionSum / WALL_LATERAL_BINS;
+
+    // Catch steep walls already lifting the tire's leading contact shoulder above the rut floor.
+    const meanU = (this.wheelMeanU[wheelIndex] ?? 0) * dir;
+    const hubFloorY = this.wheelHubFloorY[wheelIndex] ?? contact.contactY;
+    let perchLift = 0;
+    if (meanU > wheel.flatLength && contact.contactY > hubFloorY) {
+      const span = Math.max(0.5, contact.halfLength - wheel.flatLength);
+      const edgeFactor = clamp((meanU - wheel.flatLength) / span, 0, 1);
+      perchLift = (contact.contactY - hubFloorY) * edgeFactor;
+    }
+
+    return meanProtrusion + perchLift;
+  }
+
+  private resolveWheelPatch(wheelIndex: number, wheel: BuggyWheel, heading: number): boolean {
     const contact = wheel.contact as MutableWheelContactFootprint;
     const fwdX = Math.cos(heading);
     const fwdZ = Math.sin(heading);
@@ -397,6 +530,8 @@ export class Buggy {
     const chordHeight = Math.sqrt(radiusSq - flat * flat);
     let candCount = 0;
     let maxBottom = Number.NEGATIVE_INFINITY;
+    let hubFloorSum = 0;
+    let hubFloorCount = 0;
 
     for (let iz = minZ; iz <= maxZ; iz += 1) {
       const dz = iz + 0.5 - wheel.z;
@@ -412,21 +547,11 @@ export class Buggy {
           continue;
         }
 
-        let cellY = this.terrain.getSurfaceY(ix, iz);
-        // A negative index means open air or out-of-bounds. Calling get there would return Stone.
-        let foundMaterial: MaterialId = MaterialId.Empty;
-        while (cellY >= 0) {
-          const material = this.terrain.get(ix, cellY, iz);
-          const phase = MATERIALS[material].phase;
-          if (phase !== "empty" && phase !== "liquid") {
-            foundMaterial = material;
-            break;
-          }
-          cellY -= 1;
-        }
-        if (foundMaterial === MaterialId.Empty || candCount >= MAX_PATCH_CELLS) {
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY < 0 || candCount >= MAX_PATCH_CELLS) {
           continue;
         }
+        const foundMaterial = this.terrain.get(ix, cellY, iz);
 
         const rise = absU <= flat ? 0 : chordHeight - Math.sqrt(radiusSq - u * u);
         const impliedBottom = cellY + 1 - rise;
@@ -439,6 +564,11 @@ export class Buggy {
         this.candBottom[candCount] = impliedBottom;
         candCount += 1;
 
+        if (absU <= flat) {
+          hubFloorSum += cellY + 1;
+          hubFloorCount += 1;
+        }
+
         if (impliedBottom > maxBottom) {
           maxBottom = impliedBottom;
         }
@@ -449,12 +579,15 @@ export class Buggy {
       contact.count = 0;
       contact.grip = 0;
       wheel.material = MaterialId.Empty;
+      this.wheelMeanU[wheelIndex] = 0;
+      this.wheelHubFloorY[wheelIndex] = 0;
       return false;
     }
 
     const minActiveBottom = maxBottom - CONTACT_HEIGHT_TOLERANCE;
     let activeCount = 0;
     let gripSum = 0;
+    let uSum = 0;
     let seenCount = 0;
 
     for (let i = 0; i < candCount; i += 1) {
@@ -474,6 +607,7 @@ export class Buggy {
       activeCount += 1;
 
       gripSum += MATERIALS[mat].tireGrip;
+      uSum += u;
 
       const prevCount = this.materialCounts[mat] ?? 0;
       if (prevCount === 0) {
@@ -513,9 +647,71 @@ export class Buggy {
     contact.contactY = maxBottom;
     contact.grip = activeCount > 0 ? gripSum / activeCount : 0;
     wheel.material = dominantMaterial;
+    this.wheelMeanU[wheelIndex] = activeCount > 0 ? uSum / activeCount : 0;
+    this.wheelHubFloorY[wheelIndex] = hubFloorCount > 0 ? hubFloorSum / hubFloorCount : maxBottom;
     // Keep the resolved contact plane until suspension reach is settled across all four wheels.
     wheel.y = maxBottom;
     return activeCount > 0;
+  }
+
+  private wheelOverTerrain(wheel: BuggyWheel): boolean {
+    return (
+      wheel.grounded || this.findSupportSurfaceY(Math.floor(wheel.x), Math.floor(wheel.z)) >= 0
+    );
+  }
+
+  private resolveUnderbody(cos: number, sin: number): void {
+    const [fl, fr, rl, rr] = this.wheels;
+    // Only engage underbody high-centering while both axles remain over terrain,
+    // so driving off a world edge falls cleanly instead of snagging the belly on the lip.
+    if (
+      (!this.wheelOverTerrain(fl) && !this.wheelOverTerrain(fr)) ||
+      (!this.wheelOverTerrain(rl) && !this.wheelOverTerrain(rr))
+    ) {
+      this.underbodyContact = 0;
+      this.underbodyDepth = 0;
+      this.underbodyFloor = Number.NEGATIVE_INFINITY;
+      return;
+    }
+
+    const body = this.chassis;
+    const halfWheelbase = BUGGY_WHEELBASE / 2;
+    const halfTrack = BUGGY_TRACK / 2;
+    let intrusionSum = 0;
+    let hitCount = 0;
+    let frontHits = 0;
+    let rearHits = 0;
+
+    for (const nf of UNDERBODY_FORWARD_NORMS) {
+      const fx = nf * halfWheelbase;
+      for (const nr of UNDERBODY_RIGHT_NORMS) {
+        const fz = nr * halfTrack;
+        const ix = Math.floor(body.x + fx * cos - fz * sin);
+        const iz = Math.floor(body.z + fx * sin + fz * cos);
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY < 0) {
+          continue;
+        }
+        const localBottom = body.y + this.suspension.planeRise(nf, nr) - UNDERBODY_DROP;
+        const intrusion = cellY + 1 - localBottom;
+        if (intrusion > 0) {
+          intrusionSum += intrusion;
+          hitCount += 1;
+          if (nf > 0) frontHits += 1;
+          if (nf < 0) rearHits += 1;
+        }
+      }
+    }
+
+    if (hitCount > 0 && frontHits > 0 && rearHits > 0) {
+      this.underbodyContact = hitCount / UNDERBODY_SAMPLE_COUNT;
+      this.underbodyDepth = intrusionSum / UNDERBODY_SAMPLE_COUNT;
+      this.underbodyFloor = body.y + intrusionSum / hitCount;
+    } else {
+      this.underbodyContact = 0;
+      this.underbodyDepth = 0;
+      this.underbodyFloor = Number.NEGATIVE_INFINITY;
+    }
   }
 
   private updateContacts(): void {
@@ -525,10 +721,12 @@ export class Buggy {
     const restBottom = body.y - BUGGY_RIDE_HEIGHT;
     let highest = restBottom;
 
-    for (const wheel of this.wheels) {
+    for (let i = 0; i < this.wheels.length; i += 1) {
+      const wheel = this.wheels[i];
+      if (!wheel) continue;
       wheel.x = body.x + wheel.forward * cos - wheel.right * sin;
       wheel.z = body.z + wheel.forward * sin + wheel.right * cos;
-      if (this.resolveWheelPatch(wheel, body.heading + wheel.steering)) {
+      if (this.resolveWheelPatch(i, wheel, body.heading + wheel.steering)) {
         if (wheel.y > highest) {
           highest = wheel.y;
         }
@@ -551,6 +749,8 @@ export class Buggy {
       wheel.y = contact.contactY + wheel.radius;
       wheel.compression = contact.contactY - (extended + MAX_DROOP);
     }
+
+    this.resolveUnderbody(cos, sin);
   }
 }
 
