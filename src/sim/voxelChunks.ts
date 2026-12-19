@@ -47,6 +47,9 @@ export class VoxelChunkTracker {
   private readonly dirtyChunks: Uint8Array;
   private dirtyChunkTotal = 0;
 
+  private readonly mobileCellCounts: Uint32Array;
+  private mobileCellTotal = 0;
+
   private currentActivity: ChunkActivityBuffer;
   private nextActivity: ChunkActivityBuffer;
   private lastStepVisitedChunkCount = 0;
@@ -62,6 +65,7 @@ export class VoxelChunkTracker {
     this.chunkCount = this.chunksX * this.chunksY * this.chunksZ;
 
     this.dirtyChunks = new Uint8Array(this.chunkCount);
+    this.mobileCellCounts = new Uint32Array(this.chunkCount);
     this.currentActivity = createActivityBuffer(this.chunkCount, this.chunksY);
     this.nextActivity = createActivityBuffer(this.chunkCount, this.chunksY);
   }
@@ -76,6 +80,16 @@ export class VoxelChunkTracker {
 
   get lastStepVisitedChunks(): number {
     return this.lastStepVisitedChunkCount;
+  }
+
+  /** Total number of mobile (powder/liquid) voxels currently tracked across all chunks. */
+  get mobileCellCount(): number {
+    return this.mobileCellTotal;
+  }
+
+  /** Read-only view of per-chunk mobile voxel counts (used to skip immobile-only chunks). */
+  get chunkMobileCellCounts(): Uint32Array {
+    return this.mobileCellCounts;
   }
 
   /** Read-only view of the current tick's active chunk bitmap (used by cellular sweeps). */
@@ -209,6 +223,30 @@ export class VoxelChunkTracker {
     return consumed;
   }
 
+  /** Adjust the tracked mobile voxel count for the chunk containing `(x, y, z)`. */
+  adjustMobileCellCountForVoxel(x: number, y: number, z: number, delta: number): void {
+    const cs = this.chunkSize;
+    const cx = Math.floor(x / cs);
+    const cy = Math.floor(y / cs);
+    const cz = Math.floor(z / cs);
+    this.adjustMobileCellCountByIndex(this.chunkIndexOf(cx, cy, cz), delta);
+  }
+
+  /** Adjust the tracked mobile voxel count for a precomputed chunk index. */
+  adjustMobileCellCountByIndex(chunkIndex: number, delta: number): void {
+    this.mobileCellCounts[chunkIndex] = (this.mobileCellCounts[chunkIndex] ?? 0) + delta;
+    this.mobileCellTotal += delta;
+  }
+
+  /** Clear all per-chunk mobile voxel counts (called on world clear). */
+  resetMobileCells(): void {
+    if (this.mobileCellTotal === 0) {
+      return;
+    }
+    this.mobileCellCounts.fill(0);
+    this.mobileCellTotal = 0;
+  }
+
   /** Mark the chunk containing `(x, y, z)` and any adjacent face-sharing neighbor chunks dirty. */
   markDirtyForVoxel(x: number, y: number, z: number): void {
     const cs = this.chunkSize;
@@ -240,6 +278,90 @@ export class VoxelChunkTracker {
     }
     if (lz === cs - 1 && cz + 1 < this.chunksZ) {
       this.markChunkDirtyUnchecked(cx, cy, cz + 1);
+    }
+  }
+
+  /** Mark chunks touched by the vertical voxel span `(x, yMin..yMax, z)` dirty. */
+  markDirtyForColumnSpan(x: number, yMin: number, yMax: number, z: number): void {
+    if (this.dirtyChunkTotal === this.chunkCount) {
+      return;
+    }
+    const cs = this.chunkSize;
+    const cx = Math.floor(x / cs);
+    const cz = Math.floor(z / cs);
+    const lx = x - cx * cs;
+    const lz = z - cz * cs;
+    const minCy = Math.floor(yMin / cs);
+    const maxCy = Math.floor(yMax / cs);
+
+    const touchLeft = lx === 0 && cx > 0;
+    const touchRight = lx === cs - 1 && cx + 1 < this.chunksX;
+    const touchBack = lz === 0 && cz > 0;
+    const touchFront = lz === cs - 1 && cz + 1 < this.chunksZ;
+
+    for (let cy = minCy; cy <= maxCy; cy += 1) {
+      this.markChunkDirtyUnchecked(cx, cy, cz);
+      if (touchLeft) {
+        this.markChunkDirtyUnchecked(cx - 1, cy, cz);
+      }
+      if (touchRight) {
+        this.markChunkDirtyUnchecked(cx + 1, cy, cz);
+      }
+      if (touchBack) {
+        this.markChunkDirtyUnchecked(cx, cy, cz - 1);
+      }
+      if (touchFront) {
+        this.markChunkDirtyUnchecked(cx, cy, cz + 1);
+      }
+    }
+
+    if (yMin - minCy * cs === 0 && minCy > 0) {
+      this.markChunkDirtyUnchecked(cx, minCy - 1, cz);
+    }
+    if (yMax - maxCy * cs === cs - 1 && maxCy + 1 < this.chunksY) {
+      this.markChunkDirtyUnchecked(cx, maxCy + 1, cz);
+    }
+  }
+
+  /** Wake chunks in the current-tick active set around the vertical span `(x, yMin..yMax, z)`. */
+  wakeCurrentForColumnSpan(
+    x: number,
+    yMin: number,
+    yMax: number,
+    z: number,
+    horizontalMargin: number,
+  ): void {
+    const cs = this.chunkSize;
+    const cx = Math.floor(x / cs);
+    const cz = Math.floor(z / cs);
+    const lx = x - cx * cs;
+    const lz = z - cz * cs;
+    const hMargin = Math.min(horizontalMargin, cs);
+
+    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
+    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
+    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
+    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
+
+    const cyStart = Math.floor(yMin / cs);
+    const cyEnd = Math.floor(yMax / cs);
+    const minCy = yMin - cyStart * cs === 0 && cyStart > 0 ? cyStart - 1 : cyStart;
+    const maxCy = yMax - cyEnd * cs === cs - 1 && cyEnd + 1 < this.chunksY ? cyEnd + 1 : cyEnd;
+
+    const buffer = this.currentActivity;
+    const { chunks, layerCounts } = buffer;
+    for (let ny = minCy; ny <= maxCy; ny += 1) {
+      for (let nz = minCz; nz <= maxCz; nz += 1) {
+        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
+        for (let nx = minCx; nx <= maxCx; nx += 1) {
+          const idx = rowBase + nx;
+          if (chunks[idx] === 0) {
+            chunks[idx] = 1;
+            layerCounts[ny] = (layerCounts[ny] ?? 0) + 1;
+            buffer.total += 1;
+          }
+        }
+      }
     }
   }
 

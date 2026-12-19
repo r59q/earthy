@@ -633,8 +633,12 @@ export function seedDrivingCourse(
       const colHeight = colSurfaceY + 1;
 
       if (surfaceMaterial === MaterialId.Stone) {
-        for (let y = 0; y < colHeight; y += 1) {
-          world.set(x, y, z, MaterialId.Stone);
+        if (world.fillColumnRange) {
+          world.fillColumnRange(x, z, 0, colHeight, MaterialId.Stone);
+        } else {
+          for (let y = 0; y < colHeight; y += 1) {
+            world.set(x, y, z, MaterialId.Stone);
+          }
         }
         continue;
       }

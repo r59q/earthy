@@ -106,4 +106,44 @@ describe("VoxelChunkTracker", () => {
     expect(tracker.activeChunkCount).toBe(0);
     expect(Array.from(tracker.currentActiveLayerCounts)).toEqual([0, 0, 0]);
   });
+
+  it("matches per-voxel dirty and wake neighborhoods for column spans and tracks mobile cell counts", () => {
+    const spanTracker = new VoxelChunkTracker(24, 24, 24, 8);
+    const voxelTracker = new VoxelChunkTracker(24, 24, 24, 8);
+
+    // Column at chunk X/Z corner spanning across two vertical chunk boundaries (y = 7..16).
+    spanTracker.markDirtyForColumnSpan(8, 7, 16, 15);
+    spanTracker.wakeCurrentForColumnSpan(8, 7, 16, 15, 4);
+    for (let y = 7; y <= 16; y += 1) {
+      voxelTracker.markDirtyForVoxel(8, y, 15);
+      voxelTracker.wakeCurrentForVoxel(8, y, 15, 4);
+    }
+
+    expect(spanTracker.dirtyChunkCount).toBe(voxelTracker.dirtyChunkCount);
+    expect(spanTracker.activeChunkCount).toBe(voxelTracker.activeChunkCount);
+    expect(spanTracker.currentActiveChunks).toEqual(voxelTracker.currentActiveChunks);
+    expect(spanTracker.currentActiveLayerCounts).toEqual(voxelTracker.currentActiveLayerCounts);
+    for (let cy = 0; cy < spanTracker.chunksY; cy += 1) {
+      for (let cz = 0; cz < spanTracker.chunksZ; cz += 1) {
+        for (let cx = 0; cx < spanTracker.chunksX; cx += 1) {
+          expect(spanTracker.isChunkDirty(cx, cy, cz)).toBe(voxelTracker.isChunkDirty(cx, cy, cz));
+        }
+      }
+    }
+
+    expect(spanTracker.mobileCellCount).toBe(0);
+    spanTracker.adjustMobileCellCountForVoxel(2, 2, 2, 3);
+    spanTracker.adjustMobileCellCountForVoxel(10, 10, 10, 2);
+    expect(spanTracker.mobileCellCount).toBe(5);
+    expect(spanTracker.chunkMobileCellCounts[spanTracker.chunkIndexOf(0, 0, 0)]).toBe(3);
+    expect(spanTracker.chunkMobileCellCounts[spanTracker.chunkIndexOf(1, 1, 1)]).toBe(2);
+
+    spanTracker.adjustMobileCellCountByIndex(spanTracker.chunkIndexOf(0, 0, 0), -1);
+    expect(spanTracker.mobileCellCount).toBe(4);
+    expect(spanTracker.chunkMobileCellCounts[spanTracker.chunkIndexOf(0, 0, 0)]).toBe(2);
+
+    spanTracker.resetMobileCells();
+    expect(spanTracker.mobileCellCount).toBe(0);
+    expect(spanTracker.chunkMobileCellCounts.every((v) => v === 0)).toBe(true);
+  });
 });

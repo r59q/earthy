@@ -640,4 +640,45 @@ describe("VoxelWorld", () => {
       delete registry[customSolid];
     }
   });
+
+  it("matches set() bit-for-bit in fillColumnRange and settles mobile sand across chunk boundaries", () => {
+    const fast = new VoxelWorld(24, 24, 24, 0x2468ace1, 8);
+    const slow = new VoxelWorld(24, 24, 24, 0x2468ace1, 8);
+
+    for (let z = 0; z < 24; z += 1) {
+      for (let x = 0; x < 24; x += 1) {
+        fast.fillColumnRange(x, z, 0, 6, MaterialId.Stone);
+        fast.fillColumnRange(x, z, 6, 10, MaterialId.Earth);
+        fast.fillColumnRange(x, z, 10, 14, x >= 12 ? MaterialId.Sand : MaterialId.Grass);
+
+        for (let y = 0; y < 6; y += 1) slow.set(x, y, z, MaterialId.Stone);
+        for (let y = 6; y < 10; y += 1) slow.set(x, y, z, MaterialId.Earth);
+        for (let y = 10; y < 14; y += 1) {
+          slow.set(x, y, z, x >= 12 ? MaterialId.Sand : MaterialId.Grass);
+        }
+      }
+    }
+
+    expect(fast.cells).toEqual(slow.cells);
+    expect(fast.shades).toEqual(slow.shades);
+    expect(fast.activeParticles).toBe(slow.activeParticles);
+    expect(fast.dirtyChunkCount).toBe(slow.dirtyChunkCount);
+    expect(fast.activeChunkCount).toBe(slow.activeChunkCount);
+
+    // Excavate a hole below the Grass side (immobile only) and below the Sand side (cross-chunk fall).
+    fast.paintSphere(4, 10, 12, 2, MaterialId.Empty);
+    slow.paintSphere(4, 10, 12, 2, MaterialId.Empty);
+    fast.paintSphere(16, 7, 12, 3, MaterialId.Empty);
+    slow.paintSphere(16, 7, 12, 3, MaterialId.Empty);
+
+    for (let i = 0; i < 40; i += 1) {
+      fast.step();
+      slow.step();
+    }
+
+    expect(fast.cells).toEqual(slow.cells);
+    expect(fast.shades).toEqual(slow.shades);
+    expect(fast.activeParticles).toBe(slow.activeParticles);
+    expect(fast.activeChunkCount).toBe(slow.activeChunkCount);
+  });
 });

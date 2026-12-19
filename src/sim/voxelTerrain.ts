@@ -184,13 +184,20 @@ export function computeStratifiedLayers(
  * {@link TerrainColumnProfile}: Stone bedrock -> Clay -> Earth -> `surfaceMaterial`.
  */
 export function fillStratifiedColumn(
-  world: Pick<TerrainWriteTarget, "set">,
+  world: Pick<TerrainWriteTarget, "set" | "fillColumnRange">,
   x: number,
   z: number,
   profile: TerrainColumnProfile,
   surfaceMaterial: MaterialId = MaterialId.Grass,
 ): void {
   const { surfaceHeight, stoneTop, clayTop, earthTop } = profile;
+  if (world.fillColumnRange) {
+    world.fillColumnRange(x, z, 0, stoneTop, MaterialId.Stone);
+    world.fillColumnRange(x, z, stoneTop, clayTop, MaterialId.Clay);
+    world.fillColumnRange(x, z, clayTop, earthTop, MaterialId.Earth);
+    world.fillColumnRange(x, z, earthTop, surfaceHeight, surfaceMaterial);
+    return;
+  }
   for (let y = 0; y < surfaceHeight; y += 1) {
     let material: MaterialId;
     if (y < stoneTop) {
