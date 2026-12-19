@@ -36,6 +36,13 @@ export interface DrivingCommand {
   readonly brake: number;
 }
 
+/** Return true when the supporting terrain changed and contacts need refreshing. */
+export type RollingContactHandler = (
+  buggy: Buggy,
+  command: DrivingCommand,
+  acceleration: number,
+) => boolean;
+
 const BASE_WHEEL_RADIUS = 0.6;
 const VEHICLE_SCALE = 20 / (BASE_WHEEL_RADIUS * 2);
 
@@ -216,7 +223,7 @@ export class BuggyWheel {
  * +Z (nose up), then bank about local -X (right side up). Wheel positions are
  * independent world coordinates, with vertical suspension, upright tires, and
  * multi-voxel oriented contact patches. Read the same live objects after each step.
- * No terrain is modified.
+ * The buggy only reads terrain. An optional rolling contact handler can edit it.
  */
 export class Buggy {
   readonly chassis;
@@ -261,7 +268,7 @@ export class Buggy {
   }
 
   /** Advance once per fixed update, using the same step duration as VoxelWorld. */
-  step(command: DrivingCommand, dtSeconds = 1 / 60): void {
+  step(command: DrivingCommand, dtSeconds = 1 / 60, onRoll?: RollingContactHandler): void {
     const dt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0;
     const throttle = Number.isFinite(command.throttle) ? clamp(command.throttle, -1, 1) : 0;
     const brake = Number.isFinite(command.brake) ? clamp(command.brake, 0, 1) : 0;
@@ -276,7 +283,8 @@ export class Buggy {
     this.updateContacts();
 
     const grip = (fl.grip + fr.grip + rl.grip + rr.grip) / 4;
-    const drivenSpeed = this.speed + throttle * grip * DRIVE_ACCELERATION * dt;
+    const previousSpeed = this.speed;
+    const drivenSpeed = previousSpeed + throttle * grip * DRIVE_ACCELERATION * dt;
     const resistance = grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION);
     const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dt);
     this.speed = magnitude === 0 ? 0 : (Math.sign(drivenSpeed) * magnitude) / (1 + DRAG * dt);
@@ -289,9 +297,8 @@ export class Buggy {
     const body = this.chassis;
     const mid = body.heading + turn / 2;
     const lateral = BUGGY_WHEELBASE * Math.sin(turn / 2);
-    body.x += distance * Math.cos(mid) - lateral * Math.sin(mid);
-    body.z += distance * Math.sin(mid) + lateral * Math.cos(mid);
-    body.heading += turn;
+    const dx = distance * Math.cos(mid) - lateral * Math.sin(mid);
+    const dz = distance * Math.sin(mid) + lateral * Math.cos(mid);
 
     // Project each hub's travel onto its own rolling direction. Outside
     // wheels cover more distance and reversing unwinds the roll.
@@ -305,8 +312,24 @@ export class Buggy {
     }
 
     this.verticalSpeed -= GRAVITY * dt;
-    body.y += this.verticalSpeed * dt;
-    this.updateContacts();
+    // At low tick rates even the outside front tire must sample overlapping
+    // patches. Integrate drive forces just once and resolve real support along the way.
+    const travel = Math.abs(distance) + Math.abs(turn) * (BUGGY_WHEELBASE + BUGGY_TRACK / 2);
+    const samples = onRoll ? Math.max(1, Math.ceil(travel / PATCH_FLAT_HALF_LENGTH)) : 1;
+    for (let i = 0; i < samples; i++) {
+      body.x += dx / samples;
+      body.z += dz / samples;
+      body.heading += turn / samples;
+      body.y += (this.verticalSpeed * dt) / samples;
+      this.updateContacts();
+      if (
+        distance !== 0 &&
+        body.y >= 0 &&
+        onRoll?.(this, command, (this.speed - previousSpeed) / dt)
+      ) {
+        this.updateContacts();
+      }
+    }
   }
 
   private resolveWheelPatch(wheel: BuggyWheel, heading: number): boolean {

@@ -19,6 +19,7 @@ import {
   VoxelDebrisSystem,
 } from "./voxelDebris.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
+import { WheelTracks } from "./wheelTracks.ts";
 
 const DT = 1 / 60;
 
@@ -553,6 +554,22 @@ describe("Tire dirt launch — acceleration response, directionality, and gating
 });
 
 describe("Tire dirt launch — exact accounting, edge cases, pool pressure, clear/reseed, and determinism", () => {
+  it("preserves excavated materials and shades in flight and on the ground even with blocked shoulders", () => {
+    for (const height of [32, 13]) {
+      // At height 13 the turf reaches the ceiling. Every unlaunched voxel
+      // must fit back in the rut, even when only part of its column launched.
+      const world = dirtSlabWorld(112, height);
+      const before = fullInventory(world);
+      const buggy = new Buggy(world, { x: 56, y: 13, z: 32, heading: 0 });
+      const tracks = new WheelTracks(world);
+      buggy.speed = 25;
+      buggy.step({ throttle: 0, steer: 0, brake: 0 }, DT, tracks.onRoll);
+      expect(world.airborneVoxelCount).toBeGreaterThan(0);
+      expect(fullInventory(world)).toEqual(before);
+      assertZeroFloatingVoxels(world);
+    }
+  });
+
   it("conserves every supplied voxel (material and shade) across launch, flight, and landing", () => {
     const world = dirtSlabWorld(80, 32, 64, 12, 909);
     const initialInv = fullInventory(world);
