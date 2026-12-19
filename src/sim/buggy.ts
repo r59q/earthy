@@ -1,4 +1,5 @@
 import { BuggyDrivetrain } from "./buggyDrivetrain.ts";
+import { BuggySuspension, MAX_BUMP, MAX_DROOP, PATCH_FLAT_HALF_LENGTH } from "./buggySuspension.ts";
 import { BuggyTuning } from "./buggyTuning.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
@@ -59,16 +60,12 @@ export const BUGGY_TRACK = 2 * VEHICLE_SCALE;
 /** Nominal chassis center height above average supporting ground plane in voxels. */
 export const BUGGY_RIDE_HEIGHT = 1.1 * VEHICLE_SCALE;
 /** Vertical suspension articulation reach below the highest supported wheel, in voxels. */
-export const BUGGY_SUSPENSION_TRAVEL = 8;
+export const BUGGY_SUSPENSION_TRAVEL = MAX_BUMP + MAX_DROOP;
 /** Oriented tire contact patch half-length along the steered rolling direction, in voxels. */
 export const BUGGY_CONTACT_PATCH_HALF_LENGTH = 5;
 /** Oriented tire contact patch half-width across the tire tread, in voxels. */
 export const BUGGY_CONTACT_PATCH_HALF_WIDTH = BUGGY_WHEEL_WIDTH * 0.5;
 
-const PATCH_FLAT_HALF_LENGTH = 2.5;
-const FLAT_CHORD_HEIGHT = Math.sqrt(
-  BUGGY_WHEEL_RADIUS * BUGGY_WHEEL_RADIUS - PATCH_FLAT_HALF_LENGTH * PATCH_FLAT_HALF_LENGTH,
-);
 const CONTACT_HEIGHT_TOLERANCE = 0.25;
 const MAX_PATCH_CELLS = 256;
 
@@ -76,7 +73,6 @@ const MAX_STEER = Math.PI / 6;
 const BRAKE_DECELERATION = 205;
 const ROLLING_RESISTANCE = 4.5;
 const DRAG = 0.6;
-const GRAVITY = 180;
 
 /**
  * Oriented tire contact patch and exact supporting terrain columns for one wheel,
@@ -173,16 +169,6 @@ function createWheelContactFootprint(): MutableWheelContactFootprint {
   };
 }
 
-function tireProfileRise(absU: number): number {
-  if (absU <= PATCH_FLAT_HALF_LENGTH) {
-    return 0;
-  }
-  const clampedU = Math.min(absU, BUGGY_WHEEL_RADIUS);
-  return (
-    FLAT_CHORD_HEIGHT - Math.sqrt(BUGGY_WHEEL_RADIUS * BUGGY_WHEEL_RADIUS - clampedU * clampedU)
-  );
-}
-
 /** World-space hub center and tire state. Angles are in radians. */
 export class BuggyWheel {
   x = 0;
@@ -197,6 +183,12 @@ export class BuggyWheel {
   /** Signed shaft speed and excess tread spin magnitude, in radians/s. */
   spin = 0;
   slip = 0;
+  /** Spring travel relative to ride height (+ compressed), in voxels. */
+  compression = 0;
+  /** Normal force relative to a quarter of the static vehicle weight. */
+  load = 1;
+  /** Loaded half-length of the flat tire chord, in voxels. */
+  flatLength = PATCH_FLAT_HALF_LENGTH;
   /** Dominant supporting material across the contact patch, or Empty when off the ground. */
   material: MaterialId = MaterialId.Empty;
   /** Live oriented tire contact patch and supporting terrain columns. */
@@ -221,7 +213,7 @@ export class BuggyWheel {
 }
 
 /**
- * Kinematic buggy in right-handed Y-up voxel units, seconds and radians.
+ * Sprung buggy in right-handed Y-up voxel units, seconds and radians.
  * The chassis origin is midway between axles, BUGGY_RIDE_HEIGHT above average support.
  * Apply heading about -Y (0 faces +X, pi/2 faces +Z), then pitch about local
  * +Z (nose up), then bank about local -X (right side up). Wheel positions are
@@ -242,10 +234,10 @@ export class Buggy {
   readonly tuning = new BuggyTuning();
   readonly drivetrain = new BuggyDrivetrain(this.wheels);
 
+  readonly suspension = new BuggySuspension();
+
   /** Signed longitudinal speed at the rear axle, in voxels per second. */
   speed = 0;
-  private verticalSpeed = 0;
-  private wasGrounded = true;
   private readonly terrain: TerrainReadTarget;
 
   // Reusable per-instance scratch buffers so contact resolution allocates nothing per tick.
@@ -272,11 +264,13 @@ export class Buggy {
     };
     this.materialMinDistSq.fill(Number.POSITIVE_INFINITY);
     this.updateContacts();
+    this.suspension.place(this, BUGGY_RIDE_HEIGHT);
+    this.updateContacts();
   }
 
   /** Advance once per fixed update, using the same step duration as VoxelWorld. */
   step(command: DrivingCommand, dtSeconds = 1 / 60, onRoll?: RollingContactHandler): void {
-    const dt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0;
+    const dt = Number.isFinite(dtSeconds) ? clamp(dtSeconds, 0, 0.25) : 0;
     const throttle = Number.isFinite(command.throttle) ? clamp(command.throttle, -1, 1) : 0;
     const brake = Number.isFinite(command.brake) ? clamp(command.brake, 0, 1) : 0;
     const steerInput = Number.isFinite(command.steer) ? clamp(command.steer, -1, 1) : 0;
@@ -332,22 +326,24 @@ export class Buggy {
       }
     }
 
-    this.verticalSpeed -= GRAVITY * dt;
+    const acceleration = (this.speed - previousSpeed) / dt;
     // At low tick rates even the outside front tire must sample overlapping
     // patches. Integrate drive forces just once and resolve real support along the way.
     const travel = Math.abs(distance) + Math.abs(turn) * (BUGGY_WHEELBASE + BUGGY_TRACK / 2);
     const samples = onRoll ? Math.max(1, Math.ceil(travel / PATCH_FLAT_HALF_LENGTH)) : 1;
     for (let i = 0; i < samples; i++) {
+      this.suspension.step(
+        this,
+        BUGGY_RIDE_HEIGHT,
+        acceleration,
+        (this.speed * turn) / dt,
+        dt / samples,
+      );
       body.x += dx / samples;
       body.z += dz / samples;
       body.heading += turn / samples;
-      body.y += (this.verticalSpeed * dt) / samples;
       this.updateContacts();
-      if (
-        distance !== 0 &&
-        body.y >= 0 &&
-        onRoll?.(this, command, (this.speed - previousSpeed) / dt)
-      ) {
+      if (distance !== 0 && body.y >= 0 && onRoll?.(this, command, acceleration)) {
         this.updateContacts();
       }
     }
@@ -381,6 +377,9 @@ export class Buggy {
     contact.minZ = minZ;
     contact.maxZ = maxZ;
 
+    const flat = wheel.flatLength || PATCH_FLAT_HALF_LENGTH;
+    const radiusSq = wheel.radius * wheel.radius;
+    const chordHeight = Math.sqrt(radiusSq - flat * flat);
     let candCount = 0;
     let maxBottom = Number.NEGATIVE_INFINITY;
 
@@ -414,7 +413,8 @@ export class Buggy {
           continue;
         }
 
-        const impliedBottom = cellY + 1 - tireProfileRise(absU);
+        const rise = absU <= flat ? 0 : chordHeight - Math.sqrt(radiusSq - u * u);
+        const impliedBottom = cellY + 1 - rise;
         this.candX[candCount] = ix;
         this.candY[candCount] = cellY;
         this.candZ[candCount] = iz;
@@ -509,59 +509,33 @@ export class Buggy {
     const sin = Math.sin(body.heading);
     const restBottom = body.y - BUGGY_RIDE_HEIGHT;
     let highest = restBottom;
-    let airborneTouched = false;
 
     for (const wheel of this.wheels) {
       wheel.x = body.x + wheel.forward * cos - wheel.right * sin;
       wheel.z = body.z + wheel.forward * sin + wheel.right * cos;
       if (this.resolveWheelPatch(wheel, body.heading + wheel.steering)) {
-        if (wheel.y >= restBottom) {
-          airborneTouched = true;
-        }
         if (wheel.y > highest) {
           highest = wheel.y;
         }
       }
     }
 
-    // While airborne, wait until at least one tire actually meets ground before latching,
-    // so landing never snaps across full suspension travel from midair.
-    const canCatchGround = this.wasGrounded || airborneTouched;
-    const minReachable = highest - BUGGY_SUSPENSION_TRAVEL;
-
-    let heightSum = 0;
-    let count = 0;
     for (const wheel of this.wheels) {
-      if (canCatchGround && wheel.grounded && wheel.y >= minReachable) {
-        heightSum += wheel.y;
-        count += 1;
-      } else {
-        const contact = wheel.contact as MutableWheelContactFootprint;
+      const contact = wheel.contact as MutableWheelContactFootprint;
+      const extended = restBottom + this.suspension.mountRise(wheel) - MAX_DROOP;
+      if (!wheel.grounded || wheel.y < Math.max(highest - BUGGY_SUSPENSION_TRAVEL, extended)) {
         wheel.material = MaterialId.Empty;
         contact.count = 0;
         contact.grip = 0;
+        contact.contactY = extended;
+        wheel.load = 0;
+        wheel.flatLength = 0;
+      } else if (wheel.flatLength === 0) {
+        wheel.flatLength = PATCH_FLAT_HALF_LENGTH;
       }
+      wheel.y = contact.contactY + wheel.radius;
+      wheel.compression = contact.contactY - (extended + MAX_DROOP);
     }
-
-    if (count > 0) {
-      body.y = heightSum / count + BUGGY_RIDE_HEIGHT;
-      this.verticalSpeed = 0;
-      this.wasGrounded = true;
-    } else {
-      this.wasGrounded = false;
-    }
-
-    const fallbackBottom = body.y - BUGGY_RIDE_HEIGHT;
-    for (const wheel of this.wheels) {
-      const contact = wheel.contact as MutableWheelContactFootprint;
-      const bottom = wheel.grounded ? wheel.y : fallbackBottom;
-      contact.contactY = bottom;
-      wheel.y = bottom + wheel.radius;
-    }
-
-    const [fl, fr, rl, rr] = this.wheels;
-    body.pitch = Math.atan2(fl.y + fr.y - (rl.y + rr.y), 2 * BUGGY_WHEELBASE);
-    body.bank = Math.atan2(fr.y + rr.y - (fl.y + rl.y), 2 * BUGGY_TRACK);
   }
 }
 

@@ -9,11 +9,12 @@ const REVERSE_RATIO = 2.85;
 // torque (N·m) to acceleration (vx/s²) independently of the visual model.
 const RPM_PER_RADIAN_PER_SECOND = 550;
 const ACCELERATION_PER_NM = 0.2;
-const TRACTION_LIMIT = 116;
+const TRACTION_LIMIT = 135;
 const NM_RPM_PER_HP = 7121;
 
 interface DrivenWheel {
   readonly grip: number;
+  readonly load: number;
   readonly grounded: boolean;
   spin: number;
   slip: number;
@@ -43,7 +44,8 @@ export class DriveAxle {
 
   private transmit(wheel: DrivenWheel, demand: number, friction: number): number {
     const grip = wheel.grip * friction;
-    const capacity = TRACTION_LIMIT * grip;
+    // Limit the impact of sharp load changes from individual voxel steps.
+    const capacity = TRACTION_LIMIT * grip * clamp(wheel.load, 0.85, 1.4);
     // Excess demand spins the tread faster than the hub travels.
     wheel.slip = wheel.grounded ? Math.max(0, demand - capacity) * 0.035 : 0;
     return Math.min(capacity, demand * Math.sqrt(grip));
