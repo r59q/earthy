@@ -1,10 +1,14 @@
 import * as THREE from "three";
+import { STEERING_RATIO } from "../sim/buggySteering.ts";
 import {
   antennaGeometry,
   armGeometry,
   axleGeometry,
   chassisGeometry,
   shockGeometry,
+  steeringArmGeometry,
+  steeringColumnGeometry,
+  steeringLinkGeometry,
   wheelGeometry,
 } from "./buggyParts.ts";
 import type { VoxelSceneContext, VoxelSceneOverlay } from "./voxelRenderer.ts";
@@ -16,6 +20,7 @@ const BASE_HUB_OFFSET_Y = -0.5;
 const BASE_AXLE_THICKNESS = 0.18;
 const BASE_INNER_CLEARANCE_HALF_WIDTH = 0.76;
 const TIRE_TREAD_HALF_WIDTH_RATIO = 0.4;
+const STEERING_COLUMN_TILT = 0.88;
 const UNIT_Z = new THREE.Vector3(0, 0, 1);
 
 export interface BuggyChassisPose {
@@ -44,6 +49,10 @@ export interface BuggyPoseSource {
   readonly suspension?: {
     readonly antennaForward: { readonly angle: number };
     readonly antennaRight: { readonly angle: number };
+  };
+  readonly steering?: {
+    readonly columnAngle: number;
+    readonly wheelAngle: number;
   };
   readonly wheels: readonly BuggyWheelPose[];
 }
@@ -184,11 +193,25 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
   readonly wheels: Part[];
   readonly links: WheelLinks[];
   readonly antenna: Part[];
+  readonly steeringColumn: Part;
+  readonly tieRod: Part;
+  readonly dragLink: Part;
+  readonly pitmanArm: Part;
+  readonly steeringArms: readonly [Part, Part];
+  private readonly pitmanPivot: THREE.Vector3;
+  private readonly steeringArmLength: number;
+  private readonly pitmanArmLength: number;
   private readonly invChassisQuat = new THREE.Quaternion();
   private readonly localLeft = new THREE.Vector3();
   private readonly localRight = new THREE.Vector3();
   private readonly localDir = new THREE.Vector3();
   private readonly knuckle = new THREE.Vector3();
+  private readonly frontKnuckleLeft = new THREE.Vector3();
+  private readonly frontKnuckleRight = new THREE.Vector3();
+  private readonly steeringArmOffset = new THREE.Vector3();
+  private readonly tieLeft = new THREE.Vector3();
+  private readonly tieRight = new THREE.Vector3();
+  private readonly pitmanTip = new THREE.Vector3();
   private disposed = false;
 
   constructor(buggy: BuggyPoseSource) {
@@ -246,6 +269,37 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
       parent = segment;
     }
 
+    const steeringScale = Math.min(dims.scaleX, dims.scaleY, dims.bodyScaleZ);
+    this.steeringColumn = this.part(steeringColumnGeometry());
+    this.steeringColumn.position.set(
+      dims.midX + 0.55 * dims.scaleX,
+      dims.bodyOffsetY + 0.3 * dims.scaleY,
+      dims.midZ - 0.31 * dims.bodyScaleZ,
+    );
+    this.steeringColumn.scale.setScalar(steeringScale);
+    this.steeringColumn.rotation.set(0, 0, STEERING_COLUMN_TILT, "ZYX");
+
+    const steeringLink = steeringLinkGeometry(steeringScale);
+    const steeringArm = steeringArmGeometry(steeringScale);
+    this.tieRod = this.part(steeringLink);
+    this.dragLink = this.part(steeringLink);
+    this.pitmanArm = this.part(steeringArm);
+    this.steeringArms = [this.part(steeringArm), this.part(steeringArm)];
+    this.pitmanPivot = new THREE.Vector3(
+      dims.midX + 1.62 * dims.scaleX,
+      dims.bodyOffsetY - 0.38 * dims.scaleY,
+      dims.midZ - 0.31 * dims.bodyScaleZ,
+    );
+    this.steeringArmLength = 0.28 * steeringScale;
+    this.pitmanArmLength = 0.16 * steeringScale;
+    this.chassis.add(
+      this.steeringColumn,
+      this.tieRod,
+      this.dragLink,
+      this.pitmanArm,
+      ...this.steeringArms,
+    );
+
     this.wheels = buggy.wheels.map(() => {
       const tire = this.tire.clone();
       const positions = tire.getAttribute("position");
@@ -268,12 +322,19 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
   }
 
   update(): void {
-    const { chassis: body, suspension } = this.buggy;
+    const { chassis: body, suspension, steering, wheels } = this.buggy;
     this.chassis.position.copy(body);
     this.chassis.rotation.set(-body.bank, -body.heading, body.pitch, "YZX");
     this.invChassisQuat.copy(this.chassis.quaternion).invert();
     this.alignAxle(this.axles[0], 0);
     this.alignAxle(this.axles[1], 2);
+
+    const [fl, fr] = wheels;
+    const wheelAngle =
+      steering?.wheelAngle ?? (fl && fr ? (fl.steering + fr.steering) * 0.5 : (fl?.steering ?? 0));
+    const columnAngle = steering?.columnAngle ?? wheelAngle * STEERING_RATIO;
+    this.steeringColumn.rotation.set(0, -columnAngle, STEERING_COLUMN_TILT, "ZYX");
+    this.alignSteering(wheelAngle);
 
     for (const segment of this.antenna) {
       segment.rotation.x = (suspension?.antennaRight.angle ?? 0) / this.antenna.length;
@@ -319,6 +380,10 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     this.localLeft.copy(left).sub(chassis).applyQuaternion(this.invChassisQuat);
     this.localRight.copy(right).sub(chassis).applyQuaternion(this.invChassisQuat);
     this.align(axle, this.localLeft, this.localRight);
+    if (index === 0) {
+      this.frontKnuckleLeft.lerpVectors(this.localLeft, this.localRight, 0.17);
+      this.frontKnuckleRight.lerpVectors(this.localLeft, this.localRight, 0.83);
+    }
     for (let side = 0; side < 2; side++) {
       const link = this.links[index + side];
       if (!link) continue;
@@ -326,6 +391,35 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
       this.align(link.shock, link.upper, this.knuckle);
       this.align(link.arm, link.pivot, this.knuckle);
     }
+  }
+
+  private alignSteering(wheelAngle: number): void {
+    const hasFrontAxle = Boolean(this.buggy.wheels[0] && this.buggy.wheels[1]);
+    this.tieRod.visible = hasFrontAxle;
+    this.dragLink.visible = hasFrontAxle;
+    this.pitmanArm.visible = hasFrontAxle;
+    this.steeringArms[0].visible = hasFrontAxle;
+    this.steeringArms[1].visible = hasFrontAxle;
+    if (!hasFrontAxle) {
+      return;
+    }
+
+    const cos = Math.cos(wheelAngle);
+    const sin = Math.sin(wheelAngle);
+    this.steeringArmOffset.set(cos, 0, sin).multiplyScalar(this.steeringArmLength);
+    this.tieLeft.copy(this.frontKnuckleLeft).add(this.steeringArmOffset);
+    this.tieRight.copy(this.frontKnuckleRight).add(this.steeringArmOffset);
+    this.pitmanTip.set(
+      this.pitmanPivot.x + cos * this.pitmanArmLength,
+      this.pitmanPivot.y - 0.04 * this.dimensions.scaleY,
+      this.pitmanPivot.z + sin * this.pitmanArmLength,
+    );
+
+    this.align(this.steeringArms[0], this.frontKnuckleLeft, this.tieLeft);
+    this.align(this.steeringArms[1], this.frontKnuckleRight, this.tieRight);
+    this.align(this.tieRod, this.tieLeft, this.tieRight);
+    this.align(this.pitmanArm, this.pitmanPivot, this.pitmanTip);
+    this.align(this.dragLink, this.pitmanTip, this.tieRight);
   }
 
   private align(mesh: Part, from: THREE.Vector3, to: THREE.Vector3): void {

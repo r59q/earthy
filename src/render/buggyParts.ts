@@ -45,11 +45,9 @@ export function chassisGeometry(dims: BuggyDimensions): THREE.BufferGeometry {
     disc(0.062, 1.42, FRAME).translate(-0.8, 1.13, 0),
     disc(0.062, 1.42, FRAME).translate(0.5, 1.13, 0),
     box(0.15, 0.12, 1.15, FRAME).translate(0.4, 1.31, 0),
-    cylinder(0.04, 0.48, FRAME).rotateZ(0.88).translate(0.55, 0.3, -0.31),
-    colored(new THREE.TorusGeometry(0.2, 0.027, 6, 16), BLACK)
-      .rotateY(Math.PI / 2)
-      .rotateZ(-0.65)
-      .translate(0.37, 0.46, -0.31),
+    // Fixed dash steering column jacket and front-left steering gearbox housing.
+    cylinder(0.058, 0.2, FRAME).rotateZ(0.88).translate(0.66, 0.21, -0.31),
+    box(0.24, 0.14, 0.18, FRAME).translate(1.62, -0.33, -0.31),
   ];
   for (let i = -2; i <= 2; i++) {
     parts.push(
@@ -120,6 +118,46 @@ export function armGeometry(scale: number): THREE.BufferGeometry {
   return mergeGeometries([
     disc(0.052 * scale, 1, FRAME),
     disc(0.078 * scale, 0.19, METAL).translate(0, 0, 0.405),
+  ]);
+}
+
+/**
+ * Rotating steering column shaft and 3-spoke off-road steering wheel.
+ * Local +Y points up-rearward along the column axis toward the driver;
+ * local +X aligns with the 12 o'clock top-center marker when tilted into the dash.
+ */
+export function steeringColumnGeometry(): THREE.BufferGeometry {
+  return mergeGeometries([
+    cylinder(0.036, 0.52, METAL, 10).translate(0, -0.02, 0),
+    cylinder(0.048, 0.06, BLACK, 10).translate(0, 0.08, 0),
+    box(0.11, 0.03, 0.03, GOLD).translate(0, 0.08, 0),
+    cylinder(0.066, 0.055, FRAME, 12).translate(0, 0.24, 0),
+    cylinder(0.04, 0.064, PAINT, 10).translate(0, 0.244, 0),
+    colored(new THREE.TorusGeometry(0.22, 0.032, 8, 20), BLACK)
+      .rotateX(Math.PI / 2)
+      .translate(0, 0.24, 0),
+    // High-contrast 12 o'clock band and 3/6/9 o'clock spokes make column rotation unmistakable.
+    box(0.072, 0.072, 0.066, GOLD).translate(0.22, 0.24, 0),
+    box(0.042, 0.026, 0.16, METAL).translate(0, 0.236, -0.13),
+    box(0.042, 0.026, 0.16, METAL).translate(0, 0.236, 0.13),
+    box(0.16, 0.026, 0.046, METAL).translate(-0.13, 0.236, 0),
+  ]);
+}
+
+/** Tie rod / drag link rod spanning [-0.5, 0.5] along Z with ball-joint ends. */
+export function steeringLinkGeometry(scale: number): THREE.BufferGeometry {
+  return mergeGeometries([
+    disc(0.03 * scale, 1, METAL, 8),
+    disc(0.046 * scale, 0.11, FRAME, 8).translate(0, 0, -0.445),
+    disc(0.046 * scale, 0.11, FRAME, 8).translate(0, 0, 0.445),
+  ]);
+}
+
+/** Knuckle steering arm / pitman arm spanning [-0.5, 0.5] along Z with an outer joint boss. */
+export function steeringArmGeometry(scale: number): THREE.BufferGeometry {
+  return mergeGeometries([
+    disc(0.036 * scale, 1, FRAME, 8),
+    disc(0.05 * scale, 0.26, METAL, 8).translate(0, 0, 0.37),
   ]);
 }
 

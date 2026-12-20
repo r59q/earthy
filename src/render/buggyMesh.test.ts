@@ -217,6 +217,12 @@ describe("BuggyMeshOverlay", () => {
     const sharedShock = overlay.links[0]?.shock.geometry;
     if (!sharedShock) throw new Error("Missing shock");
     const disposeShock = vi.spyOn(sharedShock, "dispose");
+    const disposeColumn = vi.spyOn(overlay.steeringColumn.geometry, "dispose");
+    const disposeTieRod = vi.spyOn(overlay.tieRod.geometry, "dispose");
+    const disposeSteeringArm = vi.spyOn(overlay.steeringArms[0].geometry, "dispose");
+    expect(overlay.dragLink.geometry).toBe(overlay.tieRod.geometry);
+    expect(overlay.steeringArms[1].geometry).toBe(overlay.steeringArms[0].geometry);
+    expect(overlay.pitmanArm.geometry).toBe(overlay.steeringArms[0].geometry);
     overlay.dispose();
     overlay.dispose();
     expect(overlayRoot.children).toHaveLength(0);
@@ -226,6 +232,82 @@ describe("BuggyMeshOverlay", () => {
     expect(disposeBody).toHaveBeenCalledTimes(1);
     expect(disposeMaterial).toHaveBeenCalledTimes(1);
     expect(disposeShock).toHaveBeenCalledTimes(1);
+    expect(disposeColumn).toHaveBeenCalledTimes(1);
+    expect(disposeTieRod).toHaveBeenCalledTimes(1);
+    expect(disposeSteeringArm).toHaveBeenCalledTimes(1);
+  });
+
+  it("rotates the steering column around its tilted shaft axis and keeps the front steering linkage pinned to both knuckles", () => {
+    const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
+    const buggy = new Buggy(world, world.seedDrivingCourse().start);
+    const overlay = new BuggyMeshOverlay(buggy);
+    try {
+      const markerInChassis = () => {
+        overlay.chassis.updateWorldMatrix(true, true);
+        const worldPoint = new THREE.Vector3(0.22, 0.24, 0).applyMatrix4(
+          overlay.steeringColumn.matrixWorld,
+        );
+        return overlay.chassis.worldToLocal(worldPoint);
+      };
+      const shaftTopInChassis = () => {
+        overlay.chassis.updateWorldMatrix(true, true);
+        const worldPoint = new THREE.Vector3(0, 0.24, 0).applyMatrix4(
+          overlay.steeringColumn.matrixWorld,
+        );
+        return overlay.chassis.worldToLocal(worldPoint);
+      };
+
+      const restShaftTop = shaftTopInChassis();
+      const restMarker = markerInChassis();
+      const [restTieLeft, restTieRight] = getLinkEndpoints(overlay.tieRod);
+      const restTieLength = restTieLeft.distanceTo(restTieRight);
+
+      // Steer right to a quarter turn on the column (~+90°): 12 o'clock marker moves to driver's right (+Z).
+      for (let i = 0; i < 8; i += 1) {
+        buggy.step({ throttle: 0, brake: 0, steer: 1 });
+      }
+      overlay.update();
+      expect(buggy.steering.columnAngle).toBeGreaterThan(0);
+      expect(buggy.steering.columnAngle).toBeLessThan(Math.PI);
+      expect(overlay.steeringColumn.rotation.y).toBeCloseTo(-buggy.steering.columnAngle, 6);
+      expectVec3Close(shaftTopInChassis(), restShaftTop);
+      expect(markerInChassis().z).toBeGreaterThan(restMarker.z);
+
+      // Drive while steering left into full lock + body squat/bank and verify every steering link joint stays pinned.
+      for (let i = 0; i < 45; i += 1) {
+        buggy.step({ throttle: 1, brake: 0, steer: -1 });
+      }
+      overlay.update();
+      expect(buggy.steering.columnAngle).toBeLessThan(0);
+      expect(overlay.steeringColumn.rotation.y).toBeCloseTo(-buggy.steering.columnAngle, 6);
+      expectVec3Close(shaftTopInChassis(), restShaftTop);
+
+      const [frontAxleLeft, frontAxleRight] = getLinkEndpoints(overlay.axles[0]);
+      const [leftArmBase, leftArmTip] = getLinkEndpoints(overlay.steeringArms[0]);
+      const [rightArmBase, rightArmTip] = getLinkEndpoints(overlay.steeringArms[1]);
+      const [tieLeft, tieRight] = getLinkEndpoints(overlay.tieRod);
+      const [, pitmanTip] = getLinkEndpoints(overlay.pitmanArm);
+      const [dragStart, dragEnd] = getLinkEndpoints(overlay.dragLink);
+
+      // Knuckle arms stay pinned to the exact front-axle knuckle points and tie-rod ends.
+      expectVec3Close(
+        leftArmBase,
+        new THREE.Vector3().lerpVectors(frontAxleLeft, frontAxleRight, 0.17),
+      );
+      expectVec3Close(
+        rightArmBase,
+        new THREE.Vector3().lerpVectors(frontAxleLeft, frontAxleRight, 0.83),
+      );
+      expectVec3Close(leftArmTip, tieLeft);
+      expectVec3Close(rightArmTip, tieRight);
+      // Tie rod keeps constant rigid length as the front wheels steer and articulate.
+      expect(tieLeft.distanceTo(tieRight)).toBeCloseTo(restTieLength, 4);
+      // Drag link connects the chassis pitman arm tip directly to the right tie-rod end.
+      expectVec3Close(dragStart, pitmanTip);
+      expectVec3Close(dragEnd, tieRight);
+    } finally {
+      overlay.dispose();
+    }
   });
 
   it("scales chassis and axles proportionally from baseline 1.2-voxel tires to 20-voxel target tires", () => {
