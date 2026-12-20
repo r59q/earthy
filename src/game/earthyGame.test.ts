@@ -929,6 +929,7 @@ describe("EarthyGame driving course", () => {
       game.toggleDrive();
       game.buggyTuning.set("horsepower", 175);
       game.buggyTuning.set("stiffness", 0.6);
+      game.buggyTuning.set("steeringSpeed", 360);
       key("s");
       game.stepOnce();
       const { drivetrain } = game.buggy ?? {};
@@ -941,10 +942,12 @@ describe("EarthyGame driving course", () => {
       expect(drivetrain?.power).toBeGreaterThan(0);
       game.resetDemo();
       expect(game.buggy?.tuning.horsepower).toBe(175);
+      expect(game.buggy?.tuning.steeringSpeed).toBe(360);
       expect(snapshots.at(-1)?.drive).toMatchObject({ gear: 1, power: 0 });
       game.toggleDrive();
       game.toggleDrive();
       expect(game.buggy?.tuning.stiffness).toBe(0.6);
+      expect(game.buggy?.tuning.steeringSpeed).toBe(360);
       expect(game.buggy?.tuning).toBe(game.buggyTuning);
     } finally {
       game.dispose();
@@ -1066,11 +1069,20 @@ describe("EarthyGame driving course", () => {
       key("ArrowUp", "keyup");
       key("ArrowLeft", "keyup");
       key("b");
+      const steeringBeforeRelease = buggy?.wheels[0].steering ?? 0;
+      expect(steeringBeforeRelease).toBeGreaterThan(0);
       game.stepOnce();
       expect(buggy?.speed).toBeLessThan(reference.speed);
-      expect(buggy?.wheels[0].steering).toBe(0);
+      // Releasing steering unwinds the steering column smoothly toward center rather than snapping to 0.
+      expect(buggy?.wheels[0].steering).toBeGreaterThan(0);
+      expect(buggy?.wheels[0].steering).toBeLessThan(steeringBeforeRelease);
       game.stepOnce();
       expect(buggy?.speed).toBe(0);
+      for (let i = 0; i < 15; i += 1) {
+        game.stepOnce();
+      }
+      expect(buggy?.wheels[0].steering).toBe(0);
+      expect(buggy?.steering.columnAngle).toBe(0);
       key("b", "keyup");
       key("s");
       game.stepOnce();

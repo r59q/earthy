@@ -590,17 +590,23 @@ describe("Buggy multi-voxel tire contact", () => {
     expect(frontLeft.grounded).toBe(false);
     expect(frontLeft.contact.count).toBe(0);
 
-    // Steering right rotates the leading-right corner of the patch onto the Stone pad.
+    // A single steering tick rotates the steering column smoothly instead of snapping straight to full lock.
     buggy.step({ throttle: 0, brake: 0, steer: 1 });
     expect(frontLeft.steering).toBeGreaterThan(0);
+    expect(frontLeft.steering).toBeLessThan(Math.PI / 12);
+    expect(frontLeft.grounded).toBe(false);
+
+    // Holding right smoothly turns the column to full lock, rotating the patch onto the Stone pad.
+    drive(buggy, { throttle: 0, brake: 0, steer: 1 }, 40);
+    expect(frontLeft.steering).toBeCloseTo(Math.PI / 6, 5);
     expect(frontLeft.grounded).toBe(true);
     expect(frontLeft.material).toBe(MaterialId.Stone);
     expect(frontLeft.contact.count).toBe(1);
     expect(frontLeft.contact.cellX[0]).toBe(padX);
     expect(frontLeft.contact.cellZ[0]).toBe(padZ);
 
-    // Steering left rotates the patch away from the pad again.
-    buggy.step({ throttle: 0, brake: 0, steer: -1 });
+    // Steering left smoothly turns the column back across center and clears the pad again.
+    drive(buggy, { throttle: 0, brake: 0, steer: -1 }, 60);
     expect(frontLeft.steering).toBeLessThan(0);
     expect(frontLeft.grounded).toBe(false);
     expect(frontLeft.contact.count).toBe(0);

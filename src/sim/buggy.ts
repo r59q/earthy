@@ -1,4 +1,5 @@
 import { BuggyDrivetrain } from "./buggyDrivetrain.ts";
+import { BuggySteering } from "./buggySteering.ts";
 import {
   BuggySuspension,
   MAX_BUMP,
@@ -79,7 +80,6 @@ const MAX_PATCH_CELLS = 256;
 // Covers even an outside tire at full lock and top speed in a 250 ms tick.
 const MAX_SWEEP_SAMPLES = 48;
 
-const MAX_STEER = Math.PI / 6;
 const BRAKE_DECELERATION = 205;
 const ROLLING_RESISTANCE = 4.5;
 const DRAG = 0.6;
@@ -259,6 +259,7 @@ export class Buggy {
 
   readonly tuning: BuggyTuning;
   readonly drivetrain = new BuggyDrivetrain(this.wheels);
+  readonly steering = new BuggySteering();
 
   readonly suspension = new BuggySuspension();
 
@@ -310,7 +311,7 @@ export class Buggy {
     const throttle = Number.isFinite(command.throttle) ? clamp(command.throttle, -1, 1) : 0;
     const brake = Number.isFinite(command.brake) ? clamp(command.brake, 0, 1) : 0;
     const steerInput = Number.isFinite(command.steer) ? clamp(command.steer, -1, 1) : 0;
-    const steering = MAX_STEER * steerInput;
+    const steering = this.steering.step(steerInput, this.tuning, dt);
 
     const [fl, fr, rl, rr] = this.wheels;
     fl.steering = steering;
@@ -851,7 +852,7 @@ export function emitBuggyTireSpray(
   const absSpeed = Math.abs(buggy.speed);
   const throttle = clamp(command.throttle, -1, 1);
   const brake = clamp(command.brake, 0, 1);
-  const steer = clamp(command.steer, -1, 1);
+  const steer = clamp(buggy.steering.normalized, -1, 1);
   if (absSpeed < 0.35 && Math.abs(throttle) < 0.05) {
     return;
   }
