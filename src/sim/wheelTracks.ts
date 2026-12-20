@@ -14,13 +14,16 @@ const RIDGE_HEIGHT = 2;
 const ROLLING_YIELD_FORCE = 15;
 const FORCE_PER_LAYER = 100;
 const SLIP_MULTIPLIER = 3;
+const BASE_THROW_CHANCE = 0.125;
+const MAX_THROW_CHANCE = 0.85;
+const POWDER_SLIP_THROW_RATE = 0.25;
 
 /** Expected displaced volume on soft ground, shared by the supporting cells. */
 function tireWork(wheel: BuggyWheel, dt: number): number {
   // Rolling below the soil's shear threshold leaves the surface intact.
   // Excess spin scrubs the same patch even when the hub is stationary.
-  const rolling =
-    Math.abs(wheel.rollingSpeed) * Math.max(0, wheel.driveForce - ROLLING_YIELD_FORCE);
+  const shearForce = Math.max(wheel.driveForce, wheel.brakeForce);
+  const rolling = Math.abs(wheel.rollingSpeed) * Math.max(0, shearForce - ROLLING_YIELD_FORCE);
   const scrubbing = wheel.slip * wheel.radius * wheel.driveForce;
   const load = Math.min(1.5, wheel.load);
   return ((rolling + SLIP_MULTIPLIER * scrubbing) * dt * wheel.width * load) / FORCE_PER_LAYER;
@@ -60,10 +63,16 @@ export class WheelTracks {
         // Seeded rounding lets even a fraction of a voxel contribute.
         const material = this.world.get(x, top, z);
         if (!isSoilMaterial(material)) continue;
-        const chance = workPerCell * (1 - MATERIALS[material].hardness);
+        const spec = MATERIALS[material];
+        const chance = workPerCell * (1 - spec.hardness);
         if (this.world.nextFloat() >= chance) continue;
         const shade = this.world.getShade(x, top, z);
-        if (this.world.nextInt(8) === 0 || !this.pushAside(wheel, x, z, material, shade)) {
+        const throwToDebris =
+          spec.phase === "powder" && wheel.slip > 0
+            ? this.world.nextFloat() <
+              Math.min(MAX_THROW_CHANCE, BASE_THROW_CHANCE + wheel.slip * POWDER_SLIP_THROW_RATE)
+            : this.world.nextInt(8) === 0;
+        if (throwToDebris || !this.pushAside(wheel, x, z, material, shade)) {
           this.loose.push({ x, y: top, z, material, shade });
         }
         this.world.set(x, top, z, MaterialId.Empty);
