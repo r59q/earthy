@@ -1167,4 +1167,71 @@ describe("Buggy deep self-dug rut trapping", () => {
     drive(buggy, FORWARD, 60);
     expect(buggy.chassis.x - beforeX).toBeGreaterThan(20);
   });
+
+  it("digs through a stratified Sand bed under repeated wheelspin until bogging in bounds", () => {
+    const world = new VoxelWorld(220, 32, 140, 0x517cc1b7, 16);
+    const surfaceY = 13;
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        for (let y = 0; y <= surfaceY; y += 1) {
+          const mat =
+            y >= 10
+              ? MaterialId.Sand
+              : y >= 7
+                ? MaterialId.Earth
+                : y >= 3
+                  ? MaterialId.Clay
+                  : MaterialId.Stone;
+          world.set(x, y, z, mat);
+        }
+      }
+    }
+    for (let i = 0; i < 60 && world.activeChunkCount > 0; i += 1) {
+      world.step(1 / 60);
+    }
+
+    const total = world.activeParticles + world.exitedDebrisVoxelCount;
+    const sandStart = { x: 100.5, y: surfaceY + 1, z: 70, heading: 0 };
+    const buggy = new Buggy(world, sandStart);
+    buggy.tuning.set("horsepower", 240);
+    buggy.tuning.set("friction", 0.4);
+    const tracks = new WheelTracks(world);
+    const run = { world, layout: null as never, buggy, tracks };
+
+    const meanWheelDepth = () =>
+      buggy.wheels.reduce((sum, w) => sum + (surfaceY + 1 - w.contact.contactY), 0) / 4;
+
+    let depth10 = 0;
+    for (let c = 1; c <= 40; c += 1) {
+      stepCoupled(run, FORWARD, 15);
+      stepCoupled(run, REVERSE, 15);
+      if (c === 10) {
+        depth10 = meanWheelDepth();
+      }
+    }
+    stepCoupled(run, BRAKE, 30);
+    const depth40 = meanWheelDepth();
+
+    expect(depth10).toBeGreaterThan(2);
+    expect(depth40).toBeGreaterThan(depth10 + 2);
+    expect(depth40).toBeGreaterThan(5.5);
+    expect(
+      buggy.wheels.some((w) => w.material === MaterialId.Earth || w.material === MaterialId.Clay),
+    ).toBe(true);
+
+    const stuckStartX = buggy.chassis.x;
+    const rollBefore = buggy.wheels.map((w) => w.roll);
+    for (let i = 0; i < 180; i += 1) {
+      world.step(1 / 60);
+      buggy.step(FORWARD, 1 / 60, tracks.onRoll);
+      expectValidPose(buggy);
+    }
+
+    const minRollDelta = Math.min(...buggy.wheels.map((w, i) => w.roll - (rollBefore[i] ?? 0)));
+    expect(Math.abs(buggy.chassis.x - stuckStartX)).toBeLessThan(1);
+    expect(minRollDelta).toBeGreaterThan(8);
+    expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+      total,
+    );
+  });
 });

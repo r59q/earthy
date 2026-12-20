@@ -209,6 +209,8 @@ export class BuggyWheel {
   rollingSpeed = 0;
   /** Magnitude of drive force after traction and differential limits, in acceleration units. */
   driveForce = 0;
+  /** Magnitude of applied braking shear force at the tire patch, in acceleration units. */
+  brakeForce = 0;
   /** Spring travel relative to ride height (+ compressed), in voxels. */
   compression = 0;
   /** Normal force relative to a quarter of the static vehicle weight. */
@@ -336,10 +338,18 @@ export class Buggy {
     const bellyResistance =
       this.suspension.bellyLoad * SUSPENSION_GRAVITY * BELLY_FRICTION +
       this.underbodyDepth * BELLY_PLOW_DRAG;
-    const resistance =
-      grip * (ROLLING_RESISTANCE + brake * BRAKE_DECELERATION * this.tuning.friction) +
-      bellyResistance +
-      wallResistance;
+    const brakeDecel = grip * brake * BRAKE_DECELERATION * this.tuning.friction;
+    const resistance = grip * ROLLING_RESISTANCE + brakeDecel + bellyResistance + wallResistance;
+    const appliedBrake =
+      brakeDecel > 0 && Math.abs(drivenSpeed) > 0
+        ? clamp(Math.abs(drivenSpeed) / (resistance * dt), 0, 1) *
+          brake *
+          BRAKE_DECELERATION *
+          this.tuning.friction
+        : 0;
+    for (const wheel of this.wheels) {
+      wheel.brakeForce = wheel.grounded ? wheel.grip * appliedBrake : 0;
+    }
     const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dt);
     this.speed =
       magnitude === 0

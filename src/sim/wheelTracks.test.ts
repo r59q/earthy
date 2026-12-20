@@ -470,4 +470,67 @@ describe("rolling tire tracks", () => {
     drive(rolling, coast, 10);
     expect(powered.world.airborneVoxelCount).toBeGreaterThan(rolling.world.airborneVoxelCount * 2);
   });
+
+  it("carves skid tracks under hard braking from speed on soil and Sand while leaving coasting, Stone, and parked stops intact", () => {
+    const hardBrake = { throttle: 0, steer: 0, brake: 1 };
+
+    function runStop(
+      scene: ReturnType<typeof slab>,
+      command: DrivingCommand,
+      initialSpeed: number,
+    ) {
+      const { world, buggy } = scene;
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      buggy.speed = initialSpeed;
+      drive(scene, command, 45);
+      settle(world);
+      expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+      return { world, buggy, cut: cutVolume(world) };
+    }
+
+    const grassCoast = runStop(slab(MaterialId.Grass), coast, 55);
+    const grassBrakeA = runStop(slab(MaterialId.Grass), hardBrake, 55);
+    const grassBrakeB = runStop(slab(MaterialId.Grass), hardBrake, 55);
+    const grassReverseBrake = runStop(slab(MaterialId.Grass), hardBrake, -55);
+    const sandCoast = runStop(sandBed(), coast, 55);
+    const sandBrake = runStop(sandBed(), hardBrake, 55);
+    const stoneBrake = runStop(slab(MaterialId.Stone), hardBrake, 55);
+
+    expect(grassCoast.cut).toBe(0);
+    expect(grassBrakeA.cut).toBeGreaterThan(80);
+    expect(grassBrakeA.buggy.speed).toBe(0);
+    expect(grassReverseBrake.cut).toBeGreaterThan(80);
+    expect(grassReverseBrake.buggy.speed).toBe(0);
+    expect(sandCoast.cut).toBe(0);
+    expect(sandBrake.cut).toBeGreaterThan(80);
+    expect(sandBrake.buggy.speed).toBe(0);
+    expect(stoneBrake.cut).toBe(0);
+    expect(stoneBrake.world.dirtyChunkCount).toBe(0);
+
+    // Continued braking after stopping does no additional digging.
+    const cutBeforeParkedBrake = grassBrakeA.cut;
+    const cellsBeforeParkedBrake = grassBrakeA.world.cells.slice();
+    drive(
+      {
+        world: grassBrakeA.world,
+        buggy: grassBrakeA.buggy,
+        tracks: new WheelTracks(grassBrakeA.world),
+      },
+      hardBrake,
+      30,
+    );
+    expect(grassBrakeA.buggy.wheels.every((w) => w.brakeForce === 0)).toBe(true);
+    expect(cutVolume(grassBrakeA.world)).toBe(cutBeforeParkedBrake);
+    expect(grassBrakeA.world.cells.every((cell, i) => cell === cellsBeforeParkedBrake[i])).toBe(
+      true,
+    );
+
+    // Deterministic replay for hard braking.
+    expect(grassBrakeA.world.cells.every((cell, i) => cell === grassBrakeB.world.cells[i])).toBe(
+      true,
+    );
+    expect(
+      grassBrakeA.world.shades.every((shade, i) => shade === grassBrakeB.world.shades[i]),
+    ).toBe(true);
+  });
 });
