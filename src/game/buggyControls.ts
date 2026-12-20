@@ -1,22 +1,25 @@
 import { BUGGY_RANGES, type BuggySetting, type BuggyTuning } from "../sim/buggyTuning.ts";
 
-const groups = [
+const groups: readonly (readonly [string, ...BuggySetting[]])[] = [
   ["Powertrain", "horsepower", "differential"],
   ["Suspension", "stiffness", "damping"],
+  ["Steering", "steeringSpeed"],
   ["Tires", "friction", "pressure"],
-] as const;
+];
 
 const labels: Record<BuggySetting, string> = {
   horsepower: "Engine power",
   differential: "Limited slip",
   stiffness: "Spring rate",
   damping: "Damping",
+  steeringSpeed: "Column speed",
   friction: "Friction",
   pressure: "Pressure",
 };
 
 function display(key: BuggySetting, value: number): string {
   if (key === "horsepower") return `${value} hp`;
+  if (key === "steeringSpeed") return `${Math.round(value)} °/s`;
   if (key === "differential" || key === "damping") return `${Math.round(value * 100)}%`;
   return `${value.toFixed(2)}×`;
 }

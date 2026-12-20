@@ -36,6 +36,7 @@ Open **Tune buggy** to adjust the car while driving. Changes take effect on the 
 | Limited slip | Set it to 0% for an open differential. Raise it to let the tire with better grip pull harder when the two sides touch different surfaces. |
 | Spring rate  | Soften the springs for more squat on launch and more dive under braking.                                                                  |
 | Damping      | Lower it for a bouncier ride. At 100% the suspension uses critical damping.                                                               |
+| Column speed | Adjust how quickly the steering column turns left, right, and back to center (`°/s`).                                                     |
 | Friction     | Reduce tire grip to lengthen braking distances and make wheelspin easier.                                                                 |
 | Pressure     | Lower it to flatten more tread against the terrain under load.                                                                            |
 
