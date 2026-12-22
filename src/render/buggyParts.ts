@@ -32,22 +32,35 @@ function disc(radius: number, width: number, color: number, sides = 12) {
   return cylinder(radius, width, color, sides).rotateX(Math.PI / 2);
 }
 
+function mergeAndDispose(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const merged = mergeGeometries(parts);
+  for (let i = 0; i < parts.length; i += 1) {
+    parts[i]?.dispose();
+  }
+  if (!merged) {
+    throw new Error("Failed to merge buggy part geometries");
+  }
+  return merged;
+}
+
 /** Nose along +X, driver's right along +Z. Leave the suspension towers exposed. */
 export function chassisGeometry(dims: BuggyDimensions): THREE.BufferGeometry {
   const parts = [
-    box(3.62, 0.16, 0.8, FRAME).translate(0, -0.32, 0),
+    // Center belly skidplate stays strictly between the front and rear axles; twin stepped frame
+    // rails below arch outside the differential housings so full bump travel never clips the body.
+    box(1.9, 0.16, 0.8, FRAME).translate(0, -0.32, 0),
     box(1.86, 0.48, 1.24, PAINT).translate(-0.06, -0.08, 0),
-    box(1.05, 0.38, 0.86, PAINT).rotateZ(-0.18).translate(1.33, 0, 0),
-    box(0.95, 0.32, 0.88, FRAME).translate(-1.39, 0.06, 0),
+    box(1.05, 0.26, 0.86, PAINT).rotateZ(-0.13).translate(1.33, 0.1, 0),
+    box(0.95, 0.26, 0.88, FRAME).translate(-1.39, 0.09, 0),
     box(0.89, 0.16, 0.9, PAINT).translate(-1.42, 0.28, 0),
-    box(0.1, 0.3, 0.8, BLACK).translate(-1.87, 0.06, 0),
+    box(0.1, 0.26, 0.8, BLACK).translate(-1.87, 0.09, 0),
     box(1.43, 0.09, 1.46, PAINT).translate(-0.15, 1.22, 0),
     disc(0.062, 1.42, FRAME).translate(-0.8, 1.13, 0),
     disc(0.062, 1.42, FRAME).translate(0.5, 1.13, 0),
     box(0.15, 0.12, 1.15, FRAME).translate(0.4, 1.31, 0),
-    // Fixed dash steering column jacket and front-left steering gearbox housing.
+    // Fixed dash steering column jacket and high-mount front-left steering gearbox housing.
     cylinder(0.058, 0.2, FRAME).rotateZ(0.88).translate(0.66, 0.21, -0.31),
-    box(0.24, 0.14, 0.18, FRAME).translate(1.62, -0.33, -0.31),
+    box(0.24, 0.14, 0.18, FRAME).translate(1.68, -0.11, -0.34),
   ];
   for (let i = -2; i <= 2; i++) {
     parts.push(
@@ -59,14 +72,17 @@ export function chassisGeometry(dims: BuggyDimensions): THREE.BufferGeometry {
   for (const side of [-1, 1]) {
     const z = side * 0.65;
     parts.push(
-      disc(0.072, 1.18, METAL).translate(side * 1.99, -0.2, 0),
-      box(0.28, 0.1, 0.12, FRAME).translate(side * 1.86, -0.2, 0),
-      box(0.08, 0.19, 0.25, CREAM).translate(1.85, -0.04, side * 0.29),
-      box(0.08, 0.16, 0.19, 0xff3138).translate(-1.94, 0.09, side * 0.33),
+      // Twin high-clearance front & rear frame rails straddling the differential housings.
+      box(0.86, 0.14, 0.14, FRAME).translate(1.38, -0.09, side * 0.34),
+      box(0.86, 0.14, 0.14, FRAME).translate(-1.38, -0.09, side * 0.34),
+      disc(0.072, 1.18, METAL).translate(side * 1.99, -0.12, 0),
+      box(0.28, 0.1, 0.12, FRAME).translate(side * 1.86, -0.12, 0),
+      box(0.08, 0.19, 0.25, CREAM).translate(1.85, 0.04, side * 0.29),
+      box(0.08, 0.16, 0.19, 0xff3138).translate(-1.94, 0.11, side * 0.33),
       box(1.44, 0.01, 0.14, CREAM).translate(-0.15, 1.268, side * 0.17),
       box(1.02, 0.02, 0.14, CREAM)
-        .rotateZ(-0.18)
-        .translate(1.36, 0.19, side * 0.17),
+        .rotateZ(-0.13)
+        .translate(1.35, 0.236, side * 0.17),
       // Bucket seats, rock sliders and raked tubular roll cage.
       box(0.21, 0.72, 0.5, BLACK)
         .rotateZ(0.16)
@@ -98,14 +114,14 @@ export function chassisGeometry(dims: BuggyDimensions): THREE.BufferGeometry {
       );
     }
   }
-  return mergeGeometries(parts)
+  return mergeAndDispose(parts)
     .scale(dims.scaleX, dims.scaleY, dims.bodyScaleZ)
     .translate(dims.midX, dims.bodyOffsetY, dims.midZ);
 }
 
 /** All link geometries span [-0.5, 0.5] along Z before posing. */
 export function axleGeometry(thickness: number): THREE.BufferGeometry {
-  return mergeGeometries([
+  return mergeAndDispose([
     disc(thickness * 0.42, 1, METAL),
     disc(thickness * 0.99, 0.23, FRAME),
     disc(thickness * 1.1, 0.075, BLACK),
@@ -115,7 +131,7 @@ export function axleGeometry(thickness: number): THREE.BufferGeometry {
 }
 
 export function armGeometry(scale: number): THREE.BufferGeometry {
-  return mergeGeometries([
+  return mergeAndDispose([
     disc(0.052 * scale, 1, FRAME),
     disc(0.078 * scale, 0.19, METAL).translate(0, 0, 0.405),
   ]);
@@ -127,7 +143,7 @@ export function armGeometry(scale: number): THREE.BufferGeometry {
  * local +X aligns with the 12 o'clock top-center marker when tilted into the dash.
  */
 export function steeringColumnGeometry(): THREE.BufferGeometry {
-  return mergeGeometries([
+  return mergeAndDispose([
     cylinder(0.036, 0.52, METAL, 10).translate(0, -0.02, 0),
     cylinder(0.048, 0.06, BLACK, 10).translate(0, 0.08, 0),
     box(0.11, 0.03, 0.03, GOLD).translate(0, 0.08, 0),
@@ -146,7 +162,7 @@ export function steeringColumnGeometry(): THREE.BufferGeometry {
 
 /** Tie rod / drag link rod spanning [-0.5, 0.5] along Z with ball-joint ends. */
 export function steeringLinkGeometry(scale: number): THREE.BufferGeometry {
-  return mergeGeometries([
+  return mergeAndDispose([
     disc(0.03 * scale, 1, METAL, 8),
     disc(0.046 * scale, 0.11, FRAME, 8).translate(0, 0, -0.445),
     disc(0.046 * scale, 0.11, FRAME, 8).translate(0, 0, 0.445),
@@ -155,7 +171,7 @@ export function steeringLinkGeometry(scale: number): THREE.BufferGeometry {
 
 /** Knuckle steering arm / pitman arm spanning [-0.5, 0.5] along Z with an outer joint boss. */
 export function steeringArmGeometry(scale: number): THREE.BufferGeometry {
-  return mergeGeometries([
+  return mergeAndDispose([
     disc(0.036 * scale, 1, FRAME, 8),
     disc(0.05 * scale, 0.26, METAL, 8).translate(0, 0, 0.37),
   ]);
@@ -176,7 +192,7 @@ export function shockGeometry(scale: number): THREE.BufferGeometry {
     7,
     false,
   );
-  return mergeGeometries([
+  return mergeAndDispose([
     disc(0.035, 1, METAL),
     disc(0.061, 0.6, BLACK).translate(0, 0, -0.2),
     disc(0.133, 0.065, FRAME).translate(0, 0, -0.42),
@@ -194,7 +210,7 @@ export function antennaGeometry(tip: boolean): THREE.BufferGeometry {
       box(0.08, 0.18, 0.03, CREAM).translate(-0.22, 0.28, 0),
     );
   }
-  return mergeGeometries(parts);
+  return mergeAndDispose(parts);
 }
 
 /** Unit radius, staggered tread blocks, beadlock rims and a single painted spoke. */
@@ -238,5 +254,5 @@ export function wheelGeometry(): THREE.BufferGeometry {
         .rotateZ(a + Math.PI / 6),
     );
   }
-  return mergeGeometries(parts);
+  return mergeAndDispose(parts);
 }

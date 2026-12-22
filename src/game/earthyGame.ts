@@ -2,13 +2,17 @@ import { FixedTimestepLoop, type LoopStats } from "../engine/loop.ts";
 import {
   getDevicePixelRatio,
   type MutableRay3D,
+  type TerrainStyle,
   ThreeVoxelWorldRenderer,
   type VoxelRendererOptions,
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
 import type { Buggy } from "../sim/buggy.ts";
+import type { CourseBallSystem } from "../sim/courseBalls.ts";
+import type { CoursePropSystem } from "../sim/courseProps.ts";
 import { BRUSH_MATERIALS, isMobileMaterial, MaterialId } from "../sim/materials.ts";
 import { clamp } from "../sim/math.ts";
+import type { SkidSteer } from "../sim/skidSteer.ts";
 import {
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
   DEFAULT_DRIVING_COURSE_DEPTH,
@@ -29,6 +33,7 @@ import {
   type BuggyFactory,
   DriveGameMode,
   type DriveTelemetry,
+  type DriveVehicleId,
   type GameMode,
   type GameModeCapabilities,
   type GameModeContext,
@@ -43,7 +48,14 @@ import {
   type VoxelRaycastHit,
 } from "./voxelRaycast.ts";
 
-export type { BuggyFactory, DriveTelemetry, GameModeCapabilities, GameModeId };
+export type {
+  BuggyFactory,
+  DriveTelemetry,
+  DriveVehicleId,
+  GameModeCapabilities,
+  GameModeId,
+  TerrainStyle,
+};
 
 export interface GameHudSnapshot {
   mode: GameModeId;
@@ -56,6 +68,7 @@ export interface GameHudSnapshot {
   paused: boolean;
   material: MaterialId;
   brushRadius: number;
+  terrainStyle: TerrainStyle;
   drive: DriveTelemetry | null;
   rendererFallback: string | null;
 }
@@ -74,6 +87,8 @@ export interface EarthyGameOptions {
   width?: number;
   height?: number;
   depth?: number;
+  /** Optional initial game mode on startup (defaults to `"sandbox"`). */
+  initialMode?: GameModeId;
   /** Optional dimensions for the Drive buggy scene (defaults to the expanded course unless sandbox dimensions are customized). */
   driveWorld?: WorldSizeConfig;
   seed?: number;
@@ -95,6 +110,7 @@ const DEFAULT_BRUSH_RADIUS = 3;
 const MIN_BRUSH_RADIUS = 1;
 const MAX_BRUSH_RADIUS = 8;
 const HUD_UPDATE_INTERVAL_MS = 120;
+const DEFAULT_FALLBACK_REASON = "WebGL2 context could not be initialized.";
 const SHORTCUT_TO_MATERIAL = new Map<string, MaterialId>(
   BRUSH_MATERIALS.map((spec) => [spec.shortcut, spec.id]),
 );
@@ -133,6 +149,7 @@ export class EarthyGame {
 
   private selectedMaterial: MaterialId = MaterialId.Sand;
   private brushRadius = DEFAULT_BRUSH_RADIUS;
+  private activeTerrainStyle: TerrainStyle = "smooth";
   private interactionMode: InteractionMode = "none";
   private activePointerId: number | null = null;
   private pointerHovering = false;
@@ -210,10 +227,9 @@ export class EarthyGame {
     }
 
     if (this.renderer.isFallback) {
-      this.notifyRendererFallback(
-        this.renderer.fallbackReason ?? "WebGL2 context could not be initialized.",
-      );
+      this.notifyRendererFallback(this.renderer.fallbackReason ?? DEFAULT_FALLBACK_REASON);
     }
+    this.activeTerrainStyle = this.renderer.getTerrainStyle?.() ?? "smooth";
 
     this.camera = new OrbitCameraController(this.sandboxWorld);
     this.modes = {
@@ -239,9 +255,13 @@ export class EarthyGame {
         this.emitHudSnapshot(0, true);
       },
     };
-    this.activeMode = this.modes.sandbox;
+    const initialMode = options.initialMode ?? "sandbox";
+    this.activeMode = this.modes[initialMode];
+    const worldBeforeEnter = this.activeWorld;
     this.activeMode.enter(this.modeContext);
-    this.renderer.frameWorld(this.activeWorld);
+    if (this.activeWorld === worldBeforeEnter) {
+      this.renderer.frameWorld(this.activeWorld);
+    }
     this.camera.applyTo(this.renderer);
 
     this.loop = new FixedTimestepLoop(
@@ -299,6 +319,9 @@ export class EarthyGame {
   }
 
   setMaterial(material: MaterialId): void {
+    if (this.disposed) {
+      return;
+    }
     this.selectedMaterial = material;
     this.refreshHoverBrushPreview();
     this.emitHudSnapshot(0, true);
@@ -309,18 +332,49 @@ export class EarthyGame {
   }
 
   setBrushRadius(radius: number): void {
+    if (this.disposed) {
+      return;
+    }
     this.brushRadius = clamp(Math.round(radius), MIN_BRUSH_RADIUS, MAX_BRUSH_RADIUS);
     this.refreshHoverBrushPreview();
     this.emitHudSnapshot(0, true);
   }
 
+  get terrainStyle(): TerrainStyle {
+    return this.activeTerrainStyle;
+  }
+
+  setTerrainStyle(style: TerrainStyle): void {
+    if (this.disposed || this.activeTerrainStyle === style) {
+      return;
+    }
+    this.activeTerrainStyle = style;
+    this.renderer.setTerrainStyle?.(style);
+    if (this.loop.isPaused) {
+      this.renderer.render(this.world, 1);
+    }
+    this.emitHudSnapshot(0, true);
+  }
+
+  toggleTerrainStyle(): TerrainStyle {
+    const next: TerrainStyle = this.activeTerrainStyle === "smooth" ? "blocky" : "smooth";
+    this.setTerrainStyle(next);
+    return this.activeTerrainStyle;
+  }
+
   togglePaused(): boolean {
+    if (this.disposed) {
+      return this.loop.isPaused;
+    }
     const paused = this.loop.togglePaused();
     this.emitHudSnapshot(0, true);
     return paused;
   }
 
   stepOnce(): void {
+    if (this.disposed) {
+      return;
+    }
     if (!this.loop.isPaused) {
       this.loop.setPaused(true);
     }
@@ -340,6 +394,42 @@ export class EarthyGame {
     return this.activeMode.buggy;
   }
 
+  get skidSteer(): SkidSteer | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.skidSteer : null;
+  }
+
+  get vehicle(): DriveVehicleId {
+    return this.modes.drive.vehicle;
+  }
+
+  setVehicle(vehicleId: DriveVehicleId): void {
+    if (this.disposed) {
+      return;
+    }
+    this.modes.drive.setVehicle(this.modeContext, vehicleId);
+    if (this.activeMode.id === "drive") {
+      this.refreshSceneAfterWorldChange(false);
+    }
+  }
+
+  toggleVehicle(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.modes.drive.toggleVehicle(this.modeContext);
+    if (this.activeMode.id === "drive") {
+      this.refreshSceneAfterWorldChange(false);
+    }
+  }
+
+  get courseBalls(): CourseBallSystem | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.balls : null;
+  }
+
+  get courseProps(): CoursePropSystem | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.props : null;
+  }
+
   get buggyTuning() {
     return this.modes.drive.tuning;
   }
@@ -351,7 +441,7 @@ export class EarthyGame {
   async toggleEngineSound(): Promise<void> {
     if (this.engineSound) {
       this.stopEngineSound();
-    } else if (this.buggy && !this.disposed) {
+    } else if ((this.buggy || this.skidSteer) && !this.disposed) {
       const sound = new EngineSound();
       this.engineSound = sound;
       try {
@@ -379,9 +469,7 @@ export class EarthyGame {
     this.activeMode.exit(this.modeContext);
     this.activeMode = this.modes[modeId];
     this.activeMode.enter(this.modeContext);
-    this.camera.applyTo(this.renderer);
-    this.renderer.render(this.activeWorld, 1);
-    this.emitHudSnapshot(0, true);
+    this.refreshSceneAfterWorldChange(false);
   }
 
   toggleDrive(): void {
@@ -394,10 +482,7 @@ export class EarthyGame {
     }
     this.clearInteractionState();
     this.activeMode.reset(this.modeContext);
-    this.refreshHoverBrushPreview(false);
-    this.camera.applyTo(this.renderer);
-    this.renderer.render(this.activeWorld, 1);
-    this.emitHudSnapshot(0, true);
+    this.refreshSceneAfterWorldChange(true);
   }
 
   clearWorld(): void {
@@ -406,7 +491,13 @@ export class EarthyGame {
     }
     this.clearInteractionState();
     this.activeMode.clear(this.modeContext);
-    this.refreshHoverBrushPreview(false);
+    this.refreshSceneAfterWorldChange(true);
+  }
+
+  private refreshSceneAfterWorldChange(refreshHover: boolean): void {
+    if (refreshHover) {
+      this.refreshHoverBrushPreview(false);
+    }
     this.camera.applyTo(this.renderer);
     this.renderer.render(this.activeWorld, 1);
     this.emitHudSnapshot(0, true);
@@ -436,6 +527,15 @@ export class EarthyGame {
 
     switch (key.toLowerCase()) {
       case " ":
+        // In Drive mode, Spacebar is reserved for the handbrake (handled by DrivingInput).
+        if (this.activeMode.id === "drive") {
+          return false;
+        }
+        if (!repeat) {
+          this.togglePaused();
+        }
+        return true;
+      case "p":
         if (!repeat) {
           this.togglePaused();
         }
@@ -452,9 +552,22 @@ export class EarthyGame {
         }
         this.clearWorld();
         return true;
+      case "tab":
+        if (this.activeMode.id !== "drive") {
+          return false;
+        }
+        if (!repeat) {
+          this.toggleVehicle();
+        }
+        return true;
       case "v":
       case "0":
         this.resetView();
+        return true;
+      case "m":
+        if (!repeat) {
+          this.toggleTerrainStyle();
+        }
         return true;
       default:
         return false;
@@ -463,6 +576,9 @@ export class EarthyGame {
 
   /** Smoothly ease (or immediately snap) the camera back to the scene's home view. */
   resetView(immediate = false): void {
+    if (this.disposed) {
+      return;
+    }
     this.camera.resetView(immediate);
     if (immediate) {
       this.camera.applyTo(this.renderer);
@@ -502,9 +618,13 @@ export class EarthyGame {
   }
 
   private onRender(alpha: number, stats: LoopStats): void {
-    if (this.engineSound && this.buggy) {
-      const { rpm, torque } = this.buggy.drivetrain;
-      this.engineSound.update(rpm, torque, stats.paused);
+    if (this.engineSound) {
+      if (this.buggy) {
+        const { rpm, torque } = this.buggy.drivetrain;
+        this.engineSound.update(rpm, torque, stats.paused);
+      } else if (this.skidSteer) {
+        this.engineSound.update(this.skidSteer.rpm, this.skidSteer.torque, stats.paused);
+      }
     }
     const frameDt = stats.frameDeltaSeconds > 0 ? stats.frameDeltaSeconds : 1 / this.stepHz;
     this.camera.update(frameDt, this.renderer);
@@ -535,9 +655,10 @@ export class EarthyGame {
       paused: this.loop.isPaused,
       material: this.selectedMaterial,
       brushRadius: this.brushRadius,
+      terrainStyle: this.activeTerrainStyle,
       drive: this.activeMode.getDriveTelemetry(),
       rendererFallback: this.renderer.isFallback
-        ? (this.renderer.fallbackReason ?? "WebGL2 context could not be initialized.")
+        ? (this.renderer.fallbackReason ?? DEFAULT_FALLBACK_REASON)
         : null,
     });
   }
@@ -586,9 +707,7 @@ export class EarthyGame {
         }
       });
       this.resizeObserver.observe(this.canvas);
-    }
-
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    } else if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("resize", this.onWindowResize);
     }
   }
@@ -597,8 +716,7 @@ export class EarthyGame {
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
-    }
-    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+    } else if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("resize", this.onWindowResize);
     }
   }
@@ -614,7 +732,7 @@ export class EarthyGame {
     this.canvas.addEventListener("pointerdown", this.onPointerDown);
     this.canvas.addEventListener("pointermove", this.onPointerMove);
     this.canvas.addEventListener("pointerup", this.onPointerUp);
-    this.canvas.addEventListener("pointercancel", this.onPointerUp);
+    this.canvas.addEventListener("pointercancel", this.onPointerCancel);
     this.canvas.addEventListener("pointerleave", this.onPointerLeave);
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
@@ -624,7 +742,7 @@ export class EarthyGame {
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("pointermove", this.onPointerMove);
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
-    this.canvas.removeEventListener("pointercancel", this.onPointerUp);
+    this.canvas.removeEventListener("pointercancel", this.onPointerCancel);
     this.canvas.removeEventListener("pointerleave", this.onPointerLeave);
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContextMenu);
@@ -725,6 +843,15 @@ export class EarthyGame {
     if (this.pointerHovering) {
       this.updateBrushPreviewAtClient(event.clientX, event.clientY);
     }
+  };
+
+  private readonly onPointerCancel = (event: PointerEvent): void => {
+    if (this.activePointerId !== event.pointerId) {
+      return;
+    }
+    this.clearInteractionState();
+    this.pointerHovering = false;
+    this.renderer.setBrushPreview?.(null);
   };
 
   private readonly onPointerLeave = (): void => {

@@ -34,8 +34,8 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
     if (this.disposed) {
       return;
     }
-    if (this.group.parent !== context.scene) {
-      context.scene.add(this.group);
+    if (this.group.parent !== context.overlayRoot) {
+      context.overlayRoot.add(this.group);
     }
   }
 
@@ -87,18 +87,19 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
     ]);
     const borderGeo = new THREE.BufferGeometry();
     borderGeo.setAttribute("position", new THREE.BufferAttribute(borderPositions, 3));
-    const borderMat = new THREE.LineBasicMaterial({
-      color: BUILD_PLATE_BORDER_HEX,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-    });
-    const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+    if (!this.borderMaterial) {
+      this.borderMaterial = new THREE.LineBasicMaterial({
+        color: BUILD_PLATE_BORDER_HEX,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+      });
+    }
+    const borderLines = new THREE.LineSegments(borderGeo, this.borderMaterial);
     borderLines.name = "build-plate-border";
     this.group.add(borderLines);
     this.borderLines = borderLines;
     this.borderGeometry = borderGeo;
-    this.borderMaterial = borderMat;
 
     // Subtle interior 8-voxel grid lines revealed on Clear (C) or bedrock excavations.
     const step = 8;
@@ -113,18 +114,19 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
     if (gridCoords.length > 0) {
       const gridGeo = new THREE.BufferGeometry();
       gridGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(gridCoords), 3));
-      const gridMat = new THREE.LineBasicMaterial({
-        color: BUILD_PLATE_GRID_HEX,
-        transparent: true,
-        opacity: 0.22,
-        depthWrite: false,
-      });
-      const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+      if (!this.gridMaterial) {
+        this.gridMaterial = new THREE.LineBasicMaterial({
+          color: BUILD_PLATE_GRID_HEX,
+          transparent: true,
+          opacity: 0.22,
+          depthWrite: false,
+        });
+      }
+      const gridLines = new THREE.LineSegments(gridGeo, this.gridMaterial);
       gridLines.name = "build-plate-grid";
       this.group.add(gridLines);
       this.gridLines = gridLines;
       this.gridGeometry = gridGeo;
-      this.gridMaterial = gridMat;
     }
   }
 
@@ -134,6 +136,14 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
     }
     this.disposed = true;
     this.disposeGeometry();
+    if (this.borderMaterial) {
+      this.borderMaterial.dispose();
+      this.borderMaterial = null;
+    }
+    if (this.gridMaterial) {
+      this.gridMaterial.dispose();
+      this.gridMaterial = null;
+    }
     this.group.parent?.remove(this.group);
   }
 
@@ -146,10 +156,6 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
       this.borderGeometry.dispose();
       this.borderGeometry = null;
     }
-    if (this.borderMaterial) {
-      this.borderMaterial.dispose();
-      this.borderMaterial = null;
-    }
     if (this.gridLines) {
       this.group.remove(this.gridLines);
       this.gridLines = null;
@@ -157,10 +163,6 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
     if (this.gridGeometry) {
       this.gridGeometry.dispose();
       this.gridGeometry = null;
-    }
-    if (this.gridMaterial) {
-      this.gridMaterial.dispose();
-      this.gridMaterial = null;
     }
     this.currentWidth = -1;
     this.currentDepth = -1;
@@ -214,8 +216,8 @@ export class BrushPreviewOverlay implements VoxelSceneOverlay {
     if (this.disposed) {
       return;
     }
-    if (this.group.parent !== context.scene) {
-      context.scene.add(this.group);
+    if (this.group.parent !== context.overlayRoot) {
+      context.overlayRoot.add(this.group);
     }
   }
 

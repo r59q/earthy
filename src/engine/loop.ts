@@ -46,6 +46,12 @@ export class FixedTimestepLoop {
   private lastTimestampMs: number | null = null;
   private accumulatorMs = 0;
   private smoothedFps = 0;
+  private readonly statsScratch: LoopStats = {
+    fps: 0,
+    stepsLastFrame: 0,
+    paused: false,
+    frameDeltaSeconds: 0,
+  };
 
   constructor(callbacks: LoopCallbacks, options: FixedTimestepLoopOptions = {}) {
     const stepHz = options.stepHz ?? 60;
@@ -57,7 +63,7 @@ export class FixedTimestepLoop {
     this.stepMs = 1000 / stepHz;
     this.stepSeconds = 1 / stepHz;
     this.maxDeltaMs = options.maxDeltaMs ?? 100;
-    this.maxStepsPerFrame = options.maxStepsPerFrame ?? 5;
+    this.maxStepsPerFrame = options.maxStepsPerFrame ?? 3;
     this.scheduler = options.scheduler ?? DEFAULT_SCHEDULER;
   }
 
@@ -106,12 +112,12 @@ export class FixedTimestepLoop {
   /** Advance exactly one fixed simulation tick and render the new authoritative state immediately. */
   stepOnce(): void {
     this.callbacks.update(this.stepSeconds);
-    this.callbacks.render(1, {
-      fps: this.smoothedFps,
-      stepsLastFrame: 1,
-      paused: this.paused,
-      frameDeltaSeconds: this.stepSeconds,
-    });
+    const stats = this.statsScratch;
+    stats.fps = this.smoothedFps;
+    stats.stepsLastFrame = 1;
+    stats.paused = this.paused;
+    stats.frameDeltaSeconds = this.stepSeconds;
+    this.callbacks.render(1, stats);
   }
 
   private readonly onFrame = (timestampMs: number): void => {
@@ -149,13 +155,15 @@ export class FixedTimestepLoop {
     this.lastTimestampMs = timestampMs;
     const alpha = this.paused ? 1 : this.accumulatorMs / this.stepMs;
 
-    this.callbacks.render(alpha, {
-      fps: this.smoothedFps,
-      stepsLastFrame: steps,
-      paused: this.paused,
-      frameDeltaSeconds,
-    });
+    const stats = this.statsScratch;
+    stats.fps = this.smoothedFps;
+    stats.stepsLastFrame = steps;
+    stats.paused = this.paused;
+    stats.frameDeltaSeconds = frameDeltaSeconds;
+    this.callbacks.render(alpha, stats);
 
-    this.rafHandle = this.scheduler.requestFrame(this.onFrame);
+    if (this.running) {
+      this.rafHandle = this.scheduler.requestFrame(this.onFrame);
+    }
   };
 }

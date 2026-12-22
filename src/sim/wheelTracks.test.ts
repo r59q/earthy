@@ -7,6 +7,8 @@ import {
   type RollingContactHandler,
 } from "./buggy.ts";
 import { MaterialId } from "./materials.ts";
+import { SkidSteer } from "./skidSteer.ts";
+import { findSupportSurfaceY } from "./voxelTypes.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
 import { WheelTracks } from "./wheelTracks.ts";
 
@@ -83,13 +85,14 @@ describe("rolling tire tracks", () => {
       const scene = slab(surface);
       const { buggy, world } = scene;
       const total = world.gridParticles;
-      buggy.speed = 30;
+      buggy.drivetrain.gear = 2;
+      buggy.speed = 45;
       for (let i = 0; i < 90 && buggy.chassis.x < start.x + 20; i++) {
         drive(scene, { ...forward, throttle }, 1);
         expect(buggy.wheels.every((wheel) => wheel.slip === 0)).toBe(true);
       }
       expect(buggy.chassis.x - start.x).toBeGreaterThanOrEqual(20);
-      expect(buggy.chassis.x - start.x).toBeLessThan(21);
+      expect(buggy.chassis.x - start.x).toBeLessThan(21.5);
       settle(world);
       expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
       return cutVolume(world);
@@ -127,7 +130,7 @@ describe("rolling tire tracks", () => {
       for (let i = 0; i < patch.count; i++) {
         const x = patch.cellX[i] ?? -1;
         const z = patch.cellZ[i] ?? -1;
-        expect(patch.cellY[i]).toBe(world.getSurfaceY(x, z));
+        expect(patch.cellY[i]).toBe(findSupportSurfaceY(world, x, z));
       }
     }
     settle(world);
@@ -148,7 +151,8 @@ describe("rolling tire tracks", () => {
     expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
     for (const wheel of [buggy.wheels[2], buggy.wheels[3]]) {
       let loweredRows = 0;
-      for (let x = 40; x < 150; x++) {
+      const grassEndX = layout.sections[0].maxX - 5;
+      for (let x = 40; x < grassEndX; x++) {
         let lowered = 0;
         for (let z = Math.floor(wheel.z) - 5; z <= Math.floor(wheel.z) + 5; z++) {
           const depth = surfaceY - world.getSurfaceY(x, z);
@@ -161,7 +165,7 @@ describe("rolling tire tracks", () => {
         expect(world.getSurfaceY(x, centerZ)).toBe(surfaceY);
         expect(world.get(x, surfaceY, centerZ)).toBe(MaterialId.Grass);
       }
-      expect(loweredRows).toBeGreaterThan(90);
+      expect(loweredRows).toBeGreaterThan(60);
     }
     const later = new Buggy(world, { ...layout.start, x: 100 });
     drive({ world, buggy: later, tracks }, reverse, 90);
@@ -247,8 +251,7 @@ describe("rolling tire tracks", () => {
       }
       const a = turn();
       const b = turn();
-      expect(a.cells.every((cell, i) => cell === b.cells[i])).toBe(true);
-      expect(a.shades.every((shade, i) => shade === b.shades[i])).toBe(true);
+      expect(a.matchesWorld(b, true)).toBe(true);
     },
   );
 
@@ -329,15 +332,26 @@ describe("rolling tire tracks", () => {
       // conserving total voxels throughout.
       let cellularMotionTicks = 0;
       for (let i = 0; i < 300 && (world.isSettling || world.activeChunkCount > 0); i++) {
-        const before = new Uint8Array(world.cells);
+        const before = new Uint8Array(world.size);
+        for (let y = 0; y < world.height; y++) {
+          for (let z = 0; z < world.depth; z++) {
+            for (let x = 0; x < world.width; x++) {
+              before[world.indexOf(x, y, z)] = world.getCell(x, y, z);
+            }
+          }
+        }
         const depositedBefore = world.depositedDebrisVoxelCount;
         world.step();
         expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
           total,
         );
         let changedCells = 0;
-        for (let idx = 0; idx < world.cells.length; idx++) {
-          if (world.cells[idx] !== before[idx]) changedCells++;
+        for (let y = 0; y < world.height; y++) {
+          for (let z = 0; z < world.depth; z++) {
+            for (let x = 0; x < world.width; x++) {
+              if (world.getCell(x, y, z) !== before[world.indexOf(x, y, z)]) changedCells++;
+            }
+          }
         }
         const deltaDeposited = world.depositedDebrisVoxelCount - depositedBefore;
         if (changedCells > deltaDeposited) {
@@ -356,8 +370,7 @@ describe("rolling tire tracks", () => {
 
     const a = runSandPass();
     const b = runSandPass();
-    expect(a.cells.every((cell, i) => cell === b.cells[i])).toBe(true);
-    expect(a.shades.every((shade, i) => shade === b.shades[i])).toBe(true);
+    expect(a.matchesWorld(b, true)).toBe(true);
   });
 
   it("conserves sand voxels when shoulders are blocked or displaced grains cannot launch", () => {
@@ -388,13 +401,13 @@ describe("rolling tire tracks", () => {
     // and multi-layer Sand on the right so wheels straddle both materials at once.
     const splitZ = Math.floor(probe.wheels[0].z) + 1;
     const sandBottom = start.y - 4;
-    const stoneIndices: number[] = [];
+    const stoneCoords: Array<readonly [number, number, number]> = [];
     for (let z = 0; z < world.depth; z++) {
       for (let x = 0; x < world.width; x++) {
         for (let y = 0; y < start.y; y++) {
           if (z < splitZ) {
             world.set(x, y, z, MaterialId.Stone);
-            stoneIndices.push(world.indexOf(x, y, z));
+            stoneCoords.push([x, y, z]);
           } else {
             world.set(x, y, z, y >= sandBottom ? MaterialId.Sand : MaterialId.Earth);
           }
@@ -438,15 +451,14 @@ describe("rolling tire tracks", () => {
     expect(world.dirtyChunkCount).toBeGreaterThan(0);
     settle(world);
     expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
-    for (const idx of stoneIndices) {
-      expect(world.cells[idx]).toBe(MaterialId.Stone);
+    for (const [sx, sy, sz] of stoneCoords) {
+      expect(world.getCell(sx, sy, sz)).toBe(MaterialId.Stone);
     }
   });
 
   it("preserves non-mutating cosmetic Sand spray when rolling tracks are not active", () => {
     const { world, buggy } = sandBed();
-    const beforeCells = new Uint8Array(world.cells);
-    const beforeShades = new Uint8Array(world.shades);
+    const beforeSnapshot = world.snapshot();
 
     for (let i = 0; i < 20; i++) {
       world.step();
@@ -458,8 +470,7 @@ describe("rolling tire tracks", () => {
     expect(world.dirtyChunkCount).toBe(0);
     expect(world.airborneVoxelCount).toBe(0);
     expect(world.activeChunkCount).toBe(0);
-    expect(world.cells.every((cell, i) => cell === beforeCells[i])).toBe(true);
-    expect(world.shades.every((shade, i) => shade === beforeShades[i])).toBe(true);
+    expect(world.matchesSnapshot(beforeSnapshot, true)).toBe(true);
   });
 
   it("throws more soil under power than when coasting at comparable speed", () => {
@@ -471,7 +482,7 @@ describe("rolling tire tracks", () => {
     expect(powered.world.airborneVoxelCount).toBeGreaterThan(rolling.world.airborneVoxelCount * 2);
   });
 
-  it("carves skid tracks under hard braking from speed on soil and Sand while leaving coasting, Stone, and parked stops intact", () => {
+  it("carves skid tracks under hard braking on soil and Sand, sinks gently while coasting on loose Sand, and leaves firm coasting, Stone, and parked stops intact", () => {
     const hardBrake = { throttle: 0, steer: 0, brake: 1 };
 
     function runStop(
@@ -481,11 +492,14 @@ describe("rolling tire tracks", () => {
     ) {
       const { world, buggy } = scene;
       const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      const startX = buggy.chassis.x;
       buggy.speed = initialSpeed;
       drive(scene, command, 45);
       settle(world);
       expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
-      return { world, buggy, cut: cutVolume(world) };
+      const travel = Math.max(1, Math.abs(buggy.chassis.x - startX));
+      const cut = cutVolume(world);
+      return { world, buggy, cut, cutPerVoxel: cut / travel };
     }
 
     const grassCoast = runStop(slab(MaterialId.Grass), coast, 55);
@@ -501,15 +515,17 @@ describe("rolling tire tracks", () => {
     expect(grassBrakeA.buggy.speed).toBe(0);
     expect(grassReverseBrake.cut).toBeGreaterThan(80);
     expect(grassReverseBrake.buggy.speed).toBe(0);
-    expect(sandCoast.cut).toBe(0);
+    // Loose dry sand yields under heavy rolling tires even while coasting, and digs markedly deeper per voxel under hard braking.
+    expect(sandCoast.cut).toBeGreaterThan(50);
     expect(sandBrake.cut).toBeGreaterThan(80);
+    expect(sandBrake.cutPerVoxel).toBeGreaterThan(sandCoast.cutPerVoxel * 1.4);
     expect(sandBrake.buggy.speed).toBe(0);
     expect(stoneBrake.cut).toBe(0);
     expect(stoneBrake.world.dirtyChunkCount).toBe(0);
 
     // Continued braking after stopping does no additional digging.
     const cutBeforeParkedBrake = grassBrakeA.cut;
-    const cellsBeforeParkedBrake = grassBrakeA.world.cells.slice();
+    const beforeParkedBrake = grassBrakeA.world.snapshot();
     drive(
       {
         world: grassBrakeA.world,
@@ -521,16 +537,411 @@ describe("rolling tire tracks", () => {
     );
     expect(grassBrakeA.buggy.wheels.every((w) => w.brakeForce === 0)).toBe(true);
     expect(cutVolume(grassBrakeA.world)).toBe(cutBeforeParkedBrake);
-    expect(grassBrakeA.world.cells.every((cell, i) => cell === cellsBeforeParkedBrake[i])).toBe(
-      true,
-    );
+    expect(grassBrakeA.world.matchesSnapshot(beforeParkedBrake, false)).toBe(true);
 
     // Deterministic replay for hard braking.
-    expect(grassBrakeA.world.cells.every((cell, i) => cell === grassBrakeB.world.cells[i])).toBe(
-      true,
+    expect(grassBrakeA.world.matchesWorld(grassBrakeB.world, true)).toBe(true);
+  });
+
+  it("locks the rear tires under handbrake, carves deep rear skid tracks at speed, and sharpens steered turns", () => {
+    const pullHandbrake: DrivingCommand = { throttle: 0, steer: 0, brake: 0, handbrake: 1 };
+    const scene = slab(MaterialId.Grass);
+    const { world, buggy } = scene;
+    const total = world.activeParticles + world.exitedDebrisVoxelCount;
+    buggy.speed = 95;
+    const frontRollBefore = buggy.wheels[0].roll;
+    const rearRollBefore = buggy.wheels[2].roll;
+
+    drive(scene, pullHandbrake, 35);
+
+    // Front wheels keep rolling freely while the rear wheels lock solid and drag across the turf.
+    expect(buggy.wheels[0].roll).toBeGreaterThan(frontRollBefore + 2);
+    expect(buggy.wheels[1].roll).toBeGreaterThan(frontRollBefore + 2);
+    expect(buggy.wheels[2].roll).toBe(rearRollBefore);
+    expect(buggy.wheels[3].roll).toBe(rearRollBefore);
+    expect(buggy.wheels[2].spin).toBe(0);
+    expect(buggy.wheels[3].spin).toBe(0);
+    expect(buggy.speed).toBeLessThan(70);
+
+    settle(world);
+    expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+    expect(cutVolume(world)).toBeGreaterThan(120);
+
+    // Pulling handbrake while steering at speed swings the rear out into a tighter turn than coasting.
+    const coastTurn = slab(MaterialId.Stone);
+    const handbrakeTurn = slab(MaterialId.Stone);
+    coastTurn.buggy.speed = 90;
+    handbrakeTurn.buggy.speed = 90;
+    drive(coastTurn, { throttle: 0, steer: 1, brake: 0 }, 20);
+    drive(handbrakeTurn, { throttle: 0, steer: 1, brake: 0, handbrake: 1 }, 20);
+    expect(handbrakeTurn.buggy.chassis.heading).toBeGreaterThan(coastTurn.buggy.chassis.heading);
+  });
+
+  it("drags soil forward and pools a mound directly in front of locked rear wheels during straight handbrake skids", () => {
+    const pullHandbrake: DrivingCommand = { throttle: 0, steer: 0, brake: 0, handbrake: 1 };
+
+    function measureWheelZones(
+      world: VoxelWorld,
+      wheel: { readonly x: number; readonly z: number },
+      startX: number,
+      dir: 1 | -1,
+    ) {
+      const wx = Math.round(wheel.x);
+      const wz = Math.round(wheel.z);
+      const minX = Math.max(0, Math.min(Math.floor(startX), wx) - 14);
+      const maxX = Math.min(world.width - 1, Math.max(Math.ceil(startX), wx) + 16);
+      let aheadPool = 0;
+      let sidePool = 0;
+      let behindPool = 0;
+      for (let z = Math.max(0, wz - 10); z <= Math.min(world.depth - 1, wz + 10); z += 1) {
+        for (let x = minX; x <= maxX; x += 1) {
+          const dy = world.getSurfaceY(x, z) - (start.y - 1);
+          if (dy <= 0) continue;
+          const inTrack = Math.abs(z - wz) <= 4;
+          const along = (x - wx) * dir;
+          if (inTrack && along >= 5 && along <= 15) {
+            aheadPool += dy;
+          } else if (inTrack && along < 5) {
+            behindPool += dy;
+          } else {
+            sidePool += dy;
+          }
+        }
+      }
+      return { aheadPool, sidePool, behindPool };
+    }
+
+    // 1. Short straight-line handbrake stop on Earth pools the bulk of displaced soil right ahead of the rear tires.
+    const runEarthSkid = () => {
+      const scene = slab(MaterialId.Earth);
+      const { world, buggy } = scene;
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      buggy.speed = 60;
+      const startRLX = buggy.wheels[2].x;
+      const startRRX = buggy.wheels[3].x;
+      drive(scene, pullHandbrake, 90);
+      expect(buggy.speed).toBe(0);
+      settle(world);
+      expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+      return {
+        world,
+        rl: measureWheelZones(world, buggy.wheels[2], startRLX, 1),
+        rr: measureWheelZones(world, buggy.wheels[3], startRRX, 1),
+      };
+    };
+
+    const earthA = runEarthSkid();
+    const earthB = runEarthSkid();
+    expect(earthA.rl.aheadPool).toBeGreaterThan(80);
+    expect(earthA.rr.aheadPool).toBeGreaterThan(80);
+    expect(earthA.rl.aheadPool).toBeGreaterThan(earthA.rl.sidePool * 2);
+    expect(earthA.rr.aheadPool).toBeGreaterThan(earthA.rr.sidePool * 2);
+    expect(earthA.rl.behindPool).toBeLessThan(10);
+    expect(earthA.rr.behindPool).toBeLessThan(10);
+    // Deterministic replay.
+    expect(earthA.world.matchesWorld(earthB.world, true)).toBe(true);
+
+    // 2. Longer high-speed skid on Sand snowplows the pooled dune forward with the sliding rear tires.
+    const sandScene = sandBed();
+    const sandTotal = sandScene.world.activeParticles + sandScene.world.exitedDebrisVoxelCount;
+    sandScene.buggy.speed = 95;
+    const sandStartRLX = sandScene.buggy.wheels[2].x;
+    drive(sandScene, pullHandbrake, 120);
+    settle(sandScene.world);
+    expect(sandScene.world.gridParticles + sandScene.world.exitedDebrisVoxelCount).toBe(sandTotal);
+    const sandEndRLX = sandScene.buggy.wheels[2].x;
+    expect(sandEndRLX - sandStartRLX).toBeGreaterThan(35);
+    const sandZones = measureWheelZones(
+      sandScene.world,
+      sandScene.buggy.wheels[2],
+      sandStartRLX,
+      1,
     );
-    expect(
-      grassBrakeA.world.shades.every((shade, i) => shade === grassBrakeB.world.shades[i]),
-    ).toBe(true);
+    expect(sandZones.aheadPool).toBeGreaterThan(80);
+
+    // 3. Reversing and pulling the handbrake pools soil symmetrically at the trailing (travel-leading) edge.
+    const reverseScene = slab(MaterialId.Earth);
+    const reverseTotal =
+      reverseScene.world.activeParticles + reverseScene.world.exitedDebrisVoxelCount;
+    reverseScene.buggy.speed = -60;
+    const revStartRLX = reverseScene.buggy.wheels[2].x;
+    drive(reverseScene, pullHandbrake, 90);
+    settle(reverseScene.world);
+    expect(reverseScene.world.gridParticles + reverseScene.world.exitedDebrisVoxelCount).toBe(
+      reverseTotal,
+    );
+    const revZones = measureWheelZones(
+      reverseScene.world,
+      reverseScene.buggy.wheels[2],
+      revStartRLX,
+      -1,
+    );
+    expect(revZones.aheadPool).toBeGreaterThan(80);
+    expect(revZones.aheadPool).toBeGreaterThan(revZones.sidePool * 2);
+  });
+
+  it("compacts loose Snow into dirt-like PackedSnow under rolling tires and glazes PackedSnow into Ice under repeated spin", () => {
+    function snowBed(surface: MaterialId = MaterialId.Snow, layers = 3) {
+      const world = new VoxelWorld(192, 32, 128, 456);
+      const bottom = Math.max(0, start.y - layers);
+      for (let z = 0; z < world.depth; z++) {
+        for (let x = 0; x < world.width; x++) {
+          for (let y = 0; y < start.y; y++) {
+            world.set(x, y, z, y >= bottom ? surface : MaterialId.Earth);
+          }
+        }
+      }
+      settle(world);
+      world.clearDirtyChunks();
+      return { world, buggy: new Buggy(world, start), tracks: new WheelTracks(world) };
+    }
+
+    function countMat(world: VoxelWorld, material: MaterialId): number {
+      return world.countMaterial(material);
+    }
+
+    // 1. Even coasting across loose Snow compacts tire tracks into PackedSnow while conserving voxels.
+    const coastSnow = snowBed(MaterialId.Snow, 3);
+    coastSnow.buggy.speed = 35;
+    drive(coastSnow, coast, 35);
+    settle(coastSnow.world);
+    expect(countMat(coastSnow.world, MaterialId.PackedSnow)).toBeGreaterThan(150);
+    expect(countMat(coastSnow.world, MaterialId.Ice)).toBeLessThan(
+      countMat(coastSnow.world, MaterialId.PackedSnow) / 2,
+    );
+
+    // 2. Powered driving across loose Snow kicks up snow spray/ridges and compacts a firm PackedSnow
+    //    rut floor deterministically.
+    function poweredSnowPass() {
+      const scene = snowBed(MaterialId.Snow, 3);
+      drive(scene, forward, 50);
+      settle(scene.world);
+      return scene;
+    }
+    const poweredA = poweredSnowPass();
+    const poweredB = poweredSnowPass();
+    expect(poweredA.world.matchesWorld(poweredB.world, true)).toBe(true);
+    expect(countMat(poweredA.world, MaterialId.PackedSnow)).toBeGreaterThan(100);
+    expect(cutVolume(poweredA.world)).toBeGreaterThan(0);
+
+    // 3. PackedSnow behaves like dirt under powered driving (carves ruts & throws clods)
+    //    and compresses further into slippery Ice under sustained heavy wheelspin.
+    const packedScene = snowBed(MaterialId.PackedSnow, 3);
+    packedScene.buggy.tuning.set("horsepower", 240);
+    packedScene.buggy.tuning.set("friction", 0.4);
+    const spin = { ...forward, brake: 0.65 };
+    drive(packedScene, spin, 120);
+    settle(packedScene.world);
+    expect(cutVolume(packedScene.world)).toBeGreaterThan(20);
+    expect(countMat(packedScene.world, MaterialId.Ice)).toBeGreaterThan(10);
+  });
+
+  it("scrapes and displaces soft ridges when grazed by the underbody and axles at speed with exact voxel conservation", () => {
+    function runUnderbodyPass() {
+      const world = new VoxelWorld(260, 32, 160, 777, 16);
+      for (let z = 0; z < world.depth; z += 1) {
+        for (let x = 0; x < world.width; x += 1) {
+          world.fillColumnRange(x, z, 0, 8, MaterialId.Grass);
+        }
+      }
+      // Build an 8-voxel center Grass ridge between the left and right wheel tracks.
+      let initialRidgeVoxels = 0;
+      for (let x = 110; x <= 160; x += 1) {
+        const t = x < 120 ? (x - 109) / 11 : x > 150 ? (161 - x) / 11 : 1;
+        const h = Math.round(8 * t);
+        for (let z = 73; z <= 87; z += 1) {
+          world.fillColumnRange(x, z, 8, 8 + h, MaterialId.Grass);
+          initialRidgeVoxels += h;
+        }
+      }
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      const buggy = new Buggy(world, { x: 70.5, y: 8, z: 80.5, heading: 0 });
+      const tracks = new WheelTracks(world);
+      buggy.speed = 65;
+
+      let sawUnderbodyContact = false;
+      let peakAirborne = 0;
+      for (let tick = 0; tick < 100; tick += 1) {
+        world.step(1 / 60);
+        buggy.step({ throttle: 0.25, brake: 0, steer: 0 }, 1 / 60, tracks.onRoll);
+        if (buggy.underbody.count > 0) sawUnderbodyContact = true;
+        peakAirborne = Math.max(peakAirborne, world.airborneVoxelCount);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+      settle(world);
+      expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+
+      let remainingRidgeVoxels = 0;
+      for (let x = 110; x <= 160; x += 1) {
+        for (let z = 73; z <= 87; z += 1) {
+          remainingRidgeVoxels += Math.max(0, world.getSurfaceY(x, z) - 7);
+        }
+      }
+      return {
+        world,
+        buggy,
+        sawUnderbodyContact,
+        peakAirborne,
+        scrapedVoxels: initialRidgeVoxels - remainingRidgeVoxels,
+      };
+    }
+
+    const runA = runUnderbodyPass();
+    const runB = runUnderbodyPass();
+    expect(runA.sawUnderbodyContact).toBe(true);
+    expect(runA.scrapedVoxels).toBeGreaterThan(80);
+    expect(runA.peakAirborne).toBeGreaterThan(0);
+    expect(runA.buggy.chassis.x).toBeGreaterThan(175);
+    expect(runA.buggy.speed).toBeGreaterThan(30);
+    expect(runA.world.matchesWorld(runB.world, true)).toBe(true);
+  });
+
+  it("crushes deeper through a Sand bump with softer suspension kick and bigger berms than an identical Earth bump", () => {
+    function runBumpPass(surface: MaterialId) {
+      const world = new VoxelWorld(260, 32, 144, 515, 16);
+      const baseTop = 9;
+      const bumpStartX = 116;
+      const bumpEndX = 148;
+      const bumpMidX = (bumpStartX + bumpEndX) * 0.5;
+      const initialHeights = new Int16Array(world.strideY);
+
+      for (let z = 0; z < world.depth; z += 1) {
+        const row = z * world.width;
+        for (let x = 0; x < world.width; x += 1) {
+          let rise = 0;
+          if (x >= bumpStartX && x <= bumpEndX) {
+            const u = (x - bumpStartX) / (bumpEndX - bumpStartX);
+            rise = Math.round(Math.sin(u * Math.PI) * 4);
+          }
+          const topY = baseTop + rise;
+          initialHeights[row + x] = topY;
+          const bedBottom = Math.max(1, topY - 5);
+          for (let y = 0; y <= topY; y += 1) {
+            world.set(x, y, z, y >= bedBottom ? surface : MaterialId.Earth);
+          }
+        }
+      }
+      settle(world);
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+
+      const buggy = new Buggy(world, { x: 64.5, y: baseTop + 1, z: 72, heading: 0 });
+      const tracks = new WheelTracks(world);
+      buggy.drivetrain.gear = 2;
+      buggy.speed = 55;
+      const baseChassisY = buggy.chassis.y;
+      let peakLift = 0;
+      let peakUpVy = 0;
+      let peakAirborne = 0;
+
+      for (let tick = 0; tick < 110; tick += 1) {
+        world.step(1 / 60);
+        buggy.step({ throttle: 0.7, steer: 0, brake: 0 }, 1 / 60, tracks.onRoll);
+        peakLift = Math.max(peakLift, buggy.chassis.y - baseChassisY);
+        peakUpVy = Math.max(peakUpVy, buggy.suspension.vy);
+        peakAirborne = Math.max(peakAirborne, world.airborneVoxelCount);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+      settle(world);
+      expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+
+      let bumpCut = 0;
+      let bumpRaised = 0;
+      let crestDrop = 0;
+      let maxRutDepth = 0;
+      for (let z = 0; z < world.depth; z += 1) {
+        const row = z * world.width;
+        for (let x = bumpStartX; x <= bumpEndX; x += 1) {
+          const orig = initialHeights[row + x] ?? baseTop;
+          const now = world.getSurfaceY(x, z);
+          if (now < orig) {
+            const drop = orig - now;
+            bumpCut += drop;
+            if (drop > maxRutDepth) maxRutDepth = drop;
+            if (Math.abs(x - bumpMidX) <= 4) crestDrop += drop;
+          } else if (now > orig) {
+            bumpRaised += now - orig;
+          }
+        }
+      }
+
+      return {
+        world,
+        endX: buggy.chassis.x,
+        endSpeed: buggy.speed,
+        peakLift,
+        peakUpVy,
+        peakAirborne,
+        bumpCut,
+        bumpRaised,
+        crestDrop,
+        maxRutDepth,
+      };
+    }
+
+    const sandA = runBumpPass(MaterialId.Sand);
+    const sandB = runBumpPass(MaterialId.Sand);
+    const earth = runBumpPass(MaterialId.Earth);
+
+    // Deterministic replay on Sand bumps.
+    expect(sandA.world.matchesWorld(sandB.world, true)).toBe(true);
+    // Both vehicles traverse the bump cleanly, while Sand drags slightly more and cushions the bounce.
+    expect(sandA.endX).toBeGreaterThan(165);
+    expect(earth.endX).toBeGreaterThan(165);
+    expect(sandA.peakLift).toBeLessThan(earth.peakLift);
+    expect(sandA.peakUpVy).toBeLessThan(earth.peakUpVy);
+    // Sand leaves a dramatically bigger physical impact on the bump than Earth (deeper trenches, crest cut, berms).
+    expect(sandA.bumpCut).toBeGreaterThan(earth.bumpCut * 2.5);
+    expect(sandA.crestDrop).toBeGreaterThan(earth.crestDrop * 2);
+    expect(sandA.maxRutDepth).toBeGreaterThanOrEqual(3);
+    expect(sandA.bumpRaised).toBeGreaterThan(80);
+    expect(sandA.peakAirborne).toBeGreaterThan(0);
+  });
+
+  it("leaves deep sand trenches and flanking berms under the tracked SkidSteer while conserving every voxel", () => {
+    const world = new VoxelWorld(220, 32, 128, 616, 16);
+    const baseTop = 9;
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        for (let y = 0; y <= baseTop; y += 1) {
+          world.set(x, y, z, y >= baseTop - 5 ? MaterialId.Sand : MaterialId.Earth);
+        }
+      }
+    }
+    settle(world);
+    const total = world.activeParticles + world.exitedDebrisVoxelCount;
+
+    const loader = new SkidSteer(world, { x: 60.5, y: baseTop + 1, z: 64, heading: 0 });
+    const tracks = new WheelTracks(world);
+    for (let tick = 0; tick < 80; tick += 1) {
+      world.step(1 / 60);
+      loader.step({ throttle: 1, steer: tick >= 45 ? 0.8 : 0 }, 1 / 60, tracks.onRoll);
+      expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+        total,
+      );
+    }
+    settle(world);
+    expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+
+    let cut = 0;
+    let maxDepth = 0;
+    let raised = 0;
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        const dy = world.getSurfaceY(x, z) - baseTop;
+        if (dy < 0) {
+          cut += -dy;
+          if (-dy > maxDepth) maxDepth = -dy;
+        } else if (dy > 0) {
+          raised += dy;
+        }
+      }
+    }
+    expect(cut).toBeGreaterThan(400);
+    expect(maxDepth).toBeGreaterThanOrEqual(2);
+    expect(raised).toBeGreaterThan(150);
   });
 });

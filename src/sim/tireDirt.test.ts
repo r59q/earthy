@@ -95,11 +95,15 @@ function fullInventory(
   };
 
   let gridOccupied = 0;
-  for (let i = 0; i < world.cells.length; i += 1) {
-    const mat = (world.cells[i] ?? MaterialId.Empty) as MaterialId;
-    if (mat !== MaterialId.Empty) {
-      gridOccupied += 1;
-      bump(mat, world.shades[i] ?? 0);
+  for (let y = 0; y < world.height; y += 1) {
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        const mat = world.getCell(x, y, z);
+        if (mat !== MaterialId.Empty) {
+          gridOccupied += 1;
+          bump(mat, world.getShade(x, y, z));
+        }
+      }
     }
   }
 
@@ -150,6 +154,18 @@ function assertZeroFloatingVoxels(world: VoxelWorld): void {
   }
 }
 
+function snapshotFlatCells(world: VoxelWorld): Uint8Array {
+  const flat = new Uint8Array(world.size);
+  for (let y = 0; y < world.height; y += 1) {
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        flat[world.indexOf(x, y, z)] = world.getCell(x, y, z);
+      }
+    }
+  }
+  return flat;
+}
+
 /** Collect all newly deposited voxels above `surfaceY` (plus any filled cells changed from `afterExcavation`). */
 function collectLandedCells(
   world: VoxelWorld,
@@ -160,7 +176,7 @@ function collectLandedCells(
     for (let z = 0; z < world.depth; z += 1) {
       for (let x = 0; x < world.width; x += 1) {
         const idx = world.indexOf(x, y, z);
-        const now = (world.cells[idx] ?? MaterialId.Empty) as MaterialId;
+        const now = world.getCell(x, y, z);
         if (now !== MaterialId.Empty && afterExcavation[idx] === MaterialId.Empty) {
           landed.push({ x, y, z, material: now });
         }
@@ -186,7 +202,8 @@ describe("Tire dirt launch — acceleration response, directionality, and gating
       const world = dirtSlabWorld(120, 36, 64, 12, 777);
       const displaced = excavatePatch(world, 68, 73, 11, 12, 30, 33);
       expect(displaced.length).toBe(48);
-      const afterExcavation = world.cells.slice();
+      const afterExcavation = snapshotFlatCells(world);
+      const afterExcavationSnapshot = world.snapshot();
 
       const wheel: TireDirtWheelState = {
         contactX: 70.5,
@@ -201,7 +218,7 @@ describe("Tire dirt launch — acceleration response, directionality, and gating
 
       const result = launchTireDirt(world, { wheel, throttle, displaced });
       // Never re-excavates or mutates grid cells during launch.
-      expect(world.cells).toEqual(afterExcavation);
+      expect(world.matchesSnapshot(afterExcavationSnapshot, false)).toBe(true);
 
       let maxApexY = wheel.contactY;
       let maxHorizSpeed = 0;
@@ -320,7 +337,7 @@ describe("Tire dirt launch — acceleration response, directionality, and gating
     ({ heading, steering, throttle, speed }) => {
       const world = dirtSlabWorld(96, 32, 96, 12, 404);
       const displaced = excavatePatch(world, 46, 49, 11, 12, 46, 49);
-      const afterExcavation = world.cells.slice();
+      const afterExcavation = snapshotFlatCells(world);
 
       const wheelHeading = heading + steering;
       const driveSign = Math.sign(throttle);
@@ -407,7 +424,7 @@ describe("Tire dirt launch — acceleration response, directionality, and gating
   it("generates no new soil for idle, unsupported, liquid, and Stone contacts and accounts for every voxel", () => {
     const world = dirtSlabWorld(40, 24, 40, 10, 55);
     const displaced = excavatePatch(world, 18, 21, 9, 10, 18, 21);
-    const afterExcavation = world.cells.slice();
+    const afterExcavation = world.snapshot();
 
     const suppressedCases: Array<{
       label: string;
@@ -517,7 +534,7 @@ describe("Tire dirt launch — acceleration response, directionality, and gating
       ).toBe(true);
       expect(world.airborneVoxelCount, c.label).toBe(0);
       expect(world.dustCount, c.label).toBe(0);
-      expect(world.cells, c.label).toEqual(afterExcavation);
+      expect(world.matchesSnapshot(afterExcavation, false), c.label).toBe(true);
     }
 
     // Mixed payload on a valid Grass contact: rejects Stone, Water, Empty, and out-of-bounds voxels.
@@ -943,8 +960,7 @@ describe("Tire dirt launch — exact accounting, edge cases, pool pressure, clea
       settleWorld(world);
       return {
         snapshots,
-        cells: Array.from(world.cells),
-        shades: Array.from(world.shades),
+        world,
         deposited: world.depositedDebrisVoxelCount,
         exited: world.exitedDebrisVoxelCount,
         activeParticles: world.activeParticles,
@@ -955,7 +971,11 @@ describe("Tire dirt launch — exact accounting, edge cases, pool pressure, clea
     const second = runReplay();
 
     expect(first.deposited).toBeGreaterThan(0);
-    expect(first).toEqual(second);
+    expect(first.snapshots).toEqual(second.snapshots);
+    expect(first.deposited).toBe(second.deposited);
+    expect(first.exited).toBe(second.exited);
+    expect(first.activeParticles).toBe(second.activeParticles);
+    expect(first.world.matchesWorld(second.world, true)).toBe(true);
   });
 
   it("sanitizes invalid shade values and supports reusable displaced buffers via displacedCount", () => {

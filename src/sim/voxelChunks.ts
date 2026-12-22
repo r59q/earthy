@@ -7,9 +7,34 @@ export interface ChunkBounds {
   readonly maxZ: number;
 }
 
+/** Exact edge/corner diagonal neighbor dirty bitflags stored per chunk for zero-false-positive AO invalidation. */
+export const DIAG_NEG_X_NEG_Y = 1 << 0;
+export const DIAG_POS_X_NEG_Y = 1 << 1;
+export const DIAG_NEG_X_POS_Y = 1 << 2;
+export const DIAG_POS_X_POS_Y = 1 << 3;
+export const DIAG_NEG_X_NEG_Z = 1 << 4;
+export const DIAG_POS_X_NEG_Z = 1 << 5;
+export const DIAG_NEG_X_POS_Z = 1 << 6;
+export const DIAG_POS_X_POS_Z = 1 << 7;
+export const DIAG_NEG_Y_NEG_Z = 1 << 8;
+export const DIAG_POS_Y_NEG_Z = 1 << 9;
+export const DIAG_NEG_Y_POS_Z = 1 << 10;
+export const DIAG_POS_Y_POS_Z = 1 << 11;
+export const DIAG_NEG_X_NEG_Y_NEG_Z = 1 << 12;
+export const DIAG_POS_X_NEG_Y_NEG_Z = 1 << 13;
+export const DIAG_NEG_X_POS_Y_NEG_Z = 1 << 14;
+export const DIAG_POS_X_POS_Y_NEG_Z = 1 << 15;
+export const DIAG_NEG_X_NEG_Y_POS_Z = 1 << 16;
+export const DIAG_POS_X_NEG_Y_POS_Z = 1 << 17;
+export const DIAG_NEG_X_POS_Y_POS_Z = 1 << 18;
+export const DIAG_POS_X_POS_Y_POS_Z = 1 << 19;
+
 interface ChunkActivityBuffer {
   readonly chunks: Uint8Array;
   readonly layerCounts: Uint16Array;
+  readonly activeList: Int32Array;
+  readonly subMasksLo: Uint32Array;
+  readonly subMasksHi: Uint32Array;
   total: number;
 }
 
@@ -17,15 +42,28 @@ function createActivityBuffer(chunkCount: number, chunksY: number): ChunkActivit
   return {
     chunks: new Uint8Array(chunkCount),
     layerCounts: new Uint16Array(chunksY),
+    activeList: new Int32Array(chunkCount),
+    subMasksLo: new Uint32Array(chunkCount),
+    subMasksHi: new Uint32Array(chunkCount),
     total: 0,
   };
 }
 
 function clearActivityBuffer(buffer: ChunkActivityBuffer): void {
-  if (buffer.total === 0) {
+  const total = buffer.total;
+  if (total === 0) {
     return;
   }
-  buffer.chunks.fill(0);
+  const chunks = buffer.chunks;
+  const list = buffer.activeList;
+  const lo = buffer.subMasksLo;
+  const hi = buffer.subMasksHi;
+  for (let i = 0; i < total; i += 1) {
+    const idx = list[i] ?? 0;
+    chunks[idx] = 0;
+    lo[idx] = 0;
+    hi[idx] = 0;
+  }
   buffer.layerCounts.fill(0);
   buffer.total = 0;
 }
@@ -43,8 +81,15 @@ export class VoxelChunkTracker {
   readonly chunksY: number;
   readonly chunksZ: number;
   readonly chunkCount: number;
+  /** Sub-chunk grid divisions per chunk axis (`4` for chunkSize >= 8 and divisible by 4, else `1`). */
+  readonly subDiv: number;
+  /** Voxel width of each cellular sub-chunk along each axis. */
+  readonly subSize: number;
 
   private readonly dirtyChunks: Uint8Array;
+  private readonly dirtyDiagonalMasks: Uint32Array;
+  private readonly dirtyList: Int32Array;
+  private dirtyAllFlag = false;
   private dirtyChunkTotal = 0;
 
   private readonly mobileCellCounts: Uint32Array;
@@ -63,8 +108,12 @@ export class VoxelChunkTracker {
     this.chunksY = Math.ceil(height / chunkSize);
     this.chunksZ = Math.ceil(depth / chunkSize);
     this.chunkCount = this.chunksX * this.chunksY * this.chunksZ;
+    this.subDiv = chunkSize >= 8 && (chunkSize & 3) === 0 ? 4 : 1;
+    this.subSize = this.subDiv === 4 ? chunkSize >> 2 : chunkSize;
 
     this.dirtyChunks = new Uint8Array(this.chunkCount);
+    this.dirtyDiagonalMasks = new Uint32Array(this.chunkCount);
+    this.dirtyList = new Int32Array(this.chunkCount);
     this.mobileCellCounts = new Uint32Array(this.chunkCount);
     this.currentActivity = createActivityBuffer(this.chunkCount, this.chunksY);
     this.nextActivity = createActivityBuffer(this.chunkCount, this.chunksY);
@@ -100,6 +149,21 @@ export class VoxelChunkTracker {
   /** Read-only view of the current tick's active chunk count per `cy` layer. */
   get currentActiveLayerCounts(): Uint16Array {
     return this.currentActivity.layerCounts;
+  }
+
+  /** Compact list of currently active chunk indices (first `activeChunkCount` entries are valid). */
+  get currentActiveList(): Int32Array {
+    return this.currentActivity.activeList;
+  }
+
+  /** Lower 32 bits (`subY` 0..1) of the 4x4x4 active sub-chunk mask per chunk. */
+  get currentActiveSubMasksLo(): Uint32Array {
+    return this.currentActivity.subMasksLo;
+  }
+
+  /** Upper 32 bits (`subY` 2..3) of the 4x4x4 active sub-chunk mask per chunk. */
+  get currentActiveSubMasksHi(): Uint32Array {
+    return this.currentActivity.subMasksHi;
   }
 
   inChunkBounds(cx: number, cy: number, cz: number): boolean {
@@ -140,87 +204,88 @@ export class VoxelChunkTracker {
     return this.currentActivity.chunks[this.chunkIndexOf(cx, cy, cz)] !== 0;
   }
 
-  markChunkDirty(cx: number, cy: number, cz: number): void {
-    if (!this.inChunkBounds(cx, cy, cz)) {
-      return;
-    }
-    const idx = this.chunkIndexOf(cx, cy, cz);
-    if (this.dirtyChunks[idx] === 0) {
-      this.dirtyChunks[idx] = 1;
-      this.dirtyChunkTotal += 1;
-    }
-  }
-
   markAllChunksDirty(): void {
     this.dirtyChunks.fill(1);
+    this.dirtyDiagonalMasks.fill(0);
+    this.dirtyAllFlag = true;
     this.dirtyChunkTotal = this.chunkCount;
-  }
-
-  clearDirtyChunk(cx: number, cy: number, cz: number): void {
-    if (!this.inChunkBounds(cx, cy, cz)) {
-      return;
-    }
-    const idx = this.chunkIndexOf(cx, cy, cz);
-    if (this.dirtyChunks[idx] !== 0) {
-      this.dirtyChunks[idx] = 0;
-      this.dirtyChunkTotal -= 1;
-    }
   }
 
   clearDirtyChunks(): void {
     if (this.dirtyChunkTotal === 0) {
       return;
     }
-    this.dirtyChunks.fill(0);
-    this.dirtyChunkTotal = 0;
-  }
-
-  /** Visit every currently dirty chunk without allocating intermediate arrays. */
-  forEachDirtyChunk(
-    callback: (cx: number, cy: number, cz: number, chunkIndex: number) => void,
-  ): void {
-    if (this.dirtyChunkTotal === 0) {
-      return;
-    }
-    let idx = 0;
-    for (let cy = 0; cy < this.chunksY; cy += 1) {
-      for (let cz = 0; cz < this.chunksZ; cz += 1) {
-        for (let cx = 0; cx < this.chunksX; cx += 1) {
-          if (this.dirtyChunks[idx] !== 0) {
-            callback(cx, cy, cz, idx);
-          }
-          idx += 1;
-        }
+    if (this.dirtyAllFlag) {
+      this.dirtyChunks.fill(0);
+      this.dirtyDiagonalMasks.fill(0);
+      this.dirtyAllFlag = false;
+    } else {
+      const dirty = this.dirtyChunks;
+      const diag = this.dirtyDiagonalMasks;
+      const list = this.dirtyList;
+      for (let i = 0; i < this.dirtyChunkTotal; i += 1) {
+        const idx = list[i] ?? 0;
+        dirty[idx] = 0;
+        diag[idx] = 0;
       }
     }
+    this.dirtyChunkTotal = 0;
   }
 
   /**
-   * Visit and clear every currently dirty chunk in one pass (zero-allocation).
+   * Visit and clear every currently dirty chunk in O(dirtyChunkCount) with zero allocations.
+   * Passes the chunk's exact diagonal edge/corner mask as the 5th argument.
    * Returns the number of dirty chunks consumed.
    */
   consumeDirtyChunks(
-    callback: (cx: number, cy: number, cz: number, chunkIndex: number) => void,
+    callback: (
+      cx: number,
+      cy: number,
+      cz: number,
+      chunkIndex: number,
+      diagonalMask: number,
+    ) => void,
   ): number {
-    if (this.dirtyChunkTotal === 0) {
+    const total = this.dirtyChunkTotal;
+    if (total === 0) {
       return 0;
     }
-    let consumed = 0;
-    let idx = 0;
-    for (let cy = 0; cy < this.chunksY; cy += 1) {
-      for (let cz = 0; cz < this.chunksZ; cz += 1) {
-        for (let cx = 0; cx < this.chunksX; cx += 1) {
-          if (this.dirtyChunks[idx] !== 0) {
-            this.dirtyChunks[idx] = 0;
-            consumed += 1;
-            callback(cx, cy, cz, idx);
+    const dirty = this.dirtyChunks;
+    const diag = this.dirtyDiagonalMasks;
+    if (this.dirtyAllFlag) {
+      this.dirtyAllFlag = false;
+      this.dirtyChunkTotal = 0;
+      let idx = 0;
+      for (let cy = 0; cy < this.chunksY; cy += 1) {
+        for (let cz = 0; cz < this.chunksZ; cz += 1) {
+          for (let cx = 0; cx < this.chunksX; cx += 1) {
+            dirty[idx] = 0;
+            const dMask = diag[idx] ?? 0;
+            diag[idx] = 0;
+            callback(cx, cy, cz, idx, dMask);
+            idx += 1;
           }
-          idx += 1;
         }
       }
+      return total;
     }
+
+    const list = this.dirtyList;
+    const cxCount = this.chunksX;
+    const layerStride = cxCount * this.chunksZ;
     this.dirtyChunkTotal = 0;
-    return consumed;
+    for (let i = 0; i < total; i += 1) {
+      const idx = list[i] ?? 0;
+      dirty[idx] = 0;
+      const dMask = diag[idx] ?? 0;
+      diag[idx] = 0;
+      const cy = Math.floor(idx / layerStride);
+      const rem = idx - cy * layerStride;
+      const cz = Math.floor(rem / cxCount);
+      const cx = rem - cz * cxCount;
+      callback(cx, cy, cz, idx, dMask);
+    }
+    return total;
   }
 
   /** Adjust the tracked mobile voxel count for the chunk containing `(x, y, z)`. */
@@ -249,41 +314,12 @@ export class VoxelChunkTracker {
 
   /** Mark the chunk containing `(x, y, z)` and any adjacent face-sharing neighbor chunks dirty. */
   markDirtyForVoxel(x: number, y: number, z: number): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
-
-    this.markChunkDirtyUnchecked(cx, cy, cz);
-
-    if (lx === 0 && cx > 0) {
-      this.markChunkDirtyUnchecked(cx - 1, cy, cz);
-    }
-    if (lx === cs - 1 && cx + 1 < this.chunksX) {
-      this.markChunkDirtyUnchecked(cx + 1, cy, cz);
-    }
-
-    if (ly === 0 && cy > 0) {
-      this.markChunkDirtyUnchecked(cx, cy - 1, cz);
-    }
-    if (ly === cs - 1 && cy + 1 < this.chunksY) {
-      this.markChunkDirtyUnchecked(cx, cy + 1, cz);
-    }
-
-    if (lz === 0 && cz > 0) {
-      this.markChunkDirtyUnchecked(cx, cy, cz - 1);
-    }
-    if (lz === cs - 1 && cz + 1 < this.chunksZ) {
-      this.markChunkDirtyUnchecked(cx, cy, cz + 1);
-    }
+    this.markDirtyForColumnSpan(x, y, y, z);
   }
 
   /** Mark chunks touched by the vertical voxel span `(x, yMin..yMax, z)` dirty. */
   markDirtyForColumnSpan(x: number, yMin: number, yMax: number, z: number): void {
-    if (this.dirtyChunkTotal === this.chunkCount) {
+    if (this.dirtyAllFlag) {
       return;
     }
     const cs = this.chunkSize;
@@ -298,9 +334,18 @@ export class VoxelChunkTracker {
     const touchRight = lx === cs - 1 && cx + 1 < this.chunksX;
     const touchBack = lz === 0 && cz > 0;
     const touchFront = lz === cs - 1 && cz + 1 < this.chunksZ;
+    const spanTouchBottom = yMin - minCy * cs === 0 && minCy > 0;
+    const spanTouchTop = yMax - maxCy * cs === cs - 1 && maxCy + 1 < this.chunksY;
+
+    let xzDiagMask = 0;
+    if (touchLeft && touchBack) xzDiagMask |= DIAG_NEG_X_NEG_Z;
+    if (touchRight && touchBack) xzDiagMask |= DIAG_POS_X_NEG_Z;
+    if (touchLeft && touchFront) xzDiagMask |= DIAG_NEG_X_POS_Z;
+    if (touchRight && touchFront) xzDiagMask |= DIAG_POS_X_POS_Z;
 
     for (let cy = minCy; cy <= maxCy; cy += 1) {
-      this.markChunkDirtyUnchecked(cx, cy, cz);
+      const idx = this.chunkIndexOf(cx, cy, cz);
+      this.markChunkDirtyByIndex(idx);
       if (touchLeft) {
         this.markChunkDirtyUnchecked(cx - 1, cy, cz);
       }
@@ -313,12 +358,39 @@ export class VoxelChunkTracker {
       if (touchFront) {
         this.markChunkDirtyUnchecked(cx, cy, cz + 1);
       }
+
+      let diagMask = xzDiagMask;
+      const touchBottom = cy === minCy ? spanTouchBottom : cy > 0;
+      const touchTop = cy === maxCy ? spanTouchTop : cy + 1 < this.chunksY;
+      if (touchBottom) {
+        if (touchLeft) diagMask |= DIAG_NEG_X_NEG_Y;
+        if (touchRight) diagMask |= DIAG_POS_X_NEG_Y;
+        if (touchBack) diagMask |= DIAG_NEG_Y_NEG_Z;
+        if (touchFront) diagMask |= DIAG_NEG_Y_POS_Z;
+        if (touchLeft && touchBack) diagMask |= DIAG_NEG_X_NEG_Y_NEG_Z;
+        if (touchRight && touchBack) diagMask |= DIAG_POS_X_NEG_Y_NEG_Z;
+        if (touchLeft && touchFront) diagMask |= DIAG_NEG_X_NEG_Y_POS_Z;
+        if (touchRight && touchFront) diagMask |= DIAG_POS_X_NEG_Y_POS_Z;
+      }
+      if (touchTop) {
+        if (touchLeft) diagMask |= DIAG_NEG_X_POS_Y;
+        if (touchRight) diagMask |= DIAG_POS_X_POS_Y;
+        if (touchBack) diagMask |= DIAG_POS_Y_NEG_Z;
+        if (touchFront) diagMask |= DIAG_POS_Y_POS_Z;
+        if (touchLeft && touchBack) diagMask |= DIAG_NEG_X_POS_Y_NEG_Z;
+        if (touchRight && touchBack) diagMask |= DIAG_POS_X_POS_Y_NEG_Z;
+        if (touchLeft && touchFront) diagMask |= DIAG_NEG_X_POS_Y_POS_Z;
+        if (touchRight && touchFront) diagMask |= DIAG_POS_X_POS_Y_POS_Z;
+      }
+      if (diagMask !== 0) {
+        this.dirtyDiagonalMasks[idx] = (this.dirtyDiagonalMasks[idx] ?? 0) | diagMask;
+      }
     }
 
-    if (yMin - minCy * cs === 0 && minCy > 0) {
+    if (spanTouchBottom) {
       this.markChunkDirtyUnchecked(cx, minCy - 1, cz);
     }
-    if (yMax - maxCy * cs === cs - 1 && maxCy + 1 < this.chunksY) {
+    if (spanTouchTop) {
       this.markChunkDirtyUnchecked(cx, maxCy + 1, cz);
     }
   }
@@ -330,49 +402,55 @@ export class VoxelChunkTracker {
     yMax: number,
     z: number,
     horizontalMargin: number,
+    verticalBelowMargin = 1,
   ): void {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const lz = z - cz * cs;
-    const hMargin = Math.min(horizontalMargin, cs);
-
-    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
-    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
-    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
-    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
-
-    const cyStart = Math.floor(yMin / cs);
-    const cyEnd = Math.floor(yMax / cs);
-    const minCy = yMin - cyStart * cs === 0 && cyStart > 0 ? cyStart - 1 : cyStart;
-    const maxCy = yMax - cyEnd * cs === cs - 1 && cyEnd + 1 < this.chunksY ? cyEnd + 1 : cyEnd;
-
-    const buffer = this.currentActivity;
-    const { chunks, layerCounts } = buffer;
-    for (let ny = minCy; ny <= maxCy; ny += 1) {
-      for (let nz = minCz; nz <= maxCz; nz += 1) {
-        const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
-        for (let nx = minCx; nx <= maxCx; nx += 1) {
-          const idx = rowBase + nx;
-          if (chunks[idx] === 0) {
-            chunks[idx] = 1;
-            layerCounts[ny] = (layerCounts[ny] ?? 0) + 1;
-            buffer.total += 1;
-          }
-        }
-      }
-    }
+    this.wakeBufferForColumnSpan(
+      this.currentActivity,
+      x,
+      yMin,
+      yMax,
+      z,
+      horizontalMargin,
+      verticalBelowMargin,
+    );
   }
 
   /** Wake chunks in the current-tick active set around `(x, y, z)`. */
-  wakeCurrentForVoxel(x: number, y: number, z: number, horizontalMargin: number): void {
-    this.wakeBufferForVoxel(this.currentActivity, x, y, z, horizontalMargin);
+  wakeCurrentForVoxel(
+    x: number,
+    y: number,
+    z: number,
+    horizontalMargin: number,
+    verticalBelowMargin = 1,
+  ): void {
+    this.wakeBufferForColumnSpan(
+      this.currentActivity,
+      x,
+      y,
+      y,
+      z,
+      horizontalMargin,
+      verticalBelowMargin,
+    );
   }
 
   /** Wake chunks in the next-tick active set around `(x, y, z)`. */
-  wakeNextForVoxel(x: number, y: number, z: number, horizontalMargin: number): void {
-    this.wakeBufferForVoxel(this.nextActivity, x, y, z, horizontalMargin);
+  wakeNextForVoxel(
+    x: number,
+    y: number,
+    z: number,
+    horizontalMargin: number,
+    verticalBelowMargin = 1,
+  ): void {
+    this.wakeBufferForColumnSpan(
+      this.nextActivity,
+      x,
+      y,
+      y,
+      z,
+      horizontalMargin,
+      verticalBelowMargin,
+    );
   }
 
   /** Reset visited count at the start of a simulation step. */
@@ -397,39 +475,88 @@ export class VoxelChunkTracker {
     this.lastStepVisitedChunkCount = 0;
   }
 
-  private wakeBufferForVoxel(
+  private wakeBufferForColumnSpan(
     buffer: ChunkActivityBuffer,
     x: number,
-    y: number,
+    yMin: number,
+    yMax: number,
     z: number,
     horizontalMargin: number,
+    verticalBelowMargin: number,
   ): void {
     const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const ly = y - cy * cs;
-    const lz = z - cz * cs;
     const hMargin = Math.min(horizontalMargin, cs);
+    const vBelow = Math.max(1, verticalBelowMargin);
 
-    const minCx = lx < hMargin && cx > 0 ? cx - 1 : cx;
-    const maxCx = lx >= cs - hMargin && cx + 1 < this.chunksX ? cx + 1 : cx;
-    const minCy = ly === 0 && cy > 0 ? cy - 1 : cy;
-    const maxCy = ly === cs - 1 && cy + 1 < this.chunksY ? cy + 1 : cy;
-    const minCz = lz < hMargin && cz > 0 ? cz - 1 : cz;
-    const maxCz = lz >= cs - hMargin && cz + 1 < this.chunksZ ? cz + 1 : cz;
+    const vx0 = Math.max(0, x - hMargin);
+    const vx1 = Math.min(this.width - 1, x + hMargin);
+    const vy0 = Math.max(0, yMin - vBelow);
+    const vy1 = Math.min(this.height - 1, yMax + 1);
+    const vz0 = Math.max(0, z - hMargin);
+    const vz1 = Math.min(this.depth - 1, z + hMargin);
 
-    const { chunks, layerCounts } = buffer;
+    const minCx = Math.floor(vx0 / cs);
+    const maxCx = Math.floor(vx1 / cs);
+    const minCy = Math.floor(vy0 / cs);
+    const maxCy = Math.floor(vy1 / cs);
+    const minCz = Math.floor(vz0 / cs);
+    const maxCz = Math.floor(vz1 / cs);
+
+    const { chunks, layerCounts, activeList, subMasksLo, subMasksHi } = buffer;
+    const useSub = this.subDiv === 4;
+    const subSize = this.subSize;
+
     for (let ny = minCy; ny <= maxCy; ny += 1) {
+      let sy0 = 0;
+      let sy1 = 0;
+      if (useSub) {
+        const cyMinY = ny * cs;
+        const ly0 = vy0 > cyMinY ? vy0 - cyMinY : 0;
+        const ly1 = vy1 < cyMinY + cs ? vy1 - cyMinY : cs - 1;
+        sy0 = Math.floor(ly0 / subSize);
+        sy1 = Math.floor(ly1 / subSize);
+      }
+
       for (let nz = minCz; nz <= maxCz; nz += 1) {
+        let sz0 = 0;
+        let sz1 = 0;
+        if (useSub) {
+          const czMinZ = nz * cs;
+          const lz0 = vz0 > czMinZ ? vz0 - czMinZ : 0;
+          const lz1 = vz1 < czMinZ + cs ? vz1 - czMinZ : cs - 1;
+          sz0 = Math.floor(lz0 / subSize);
+          sz1 = Math.floor(lz1 / subSize);
+        }
+
         const rowBase = (ny * this.chunksZ + nz) * this.chunksX;
         for (let nx = minCx; nx <= maxCx; nx += 1) {
           const idx = rowBase + nx;
           if (chunks[idx] === 0) {
             chunks[idx] = 1;
             layerCounts[ny] = (layerCounts[ny] ?? 0) + 1;
+            activeList[buffer.total] = idx;
             buffer.total += 1;
+          }
+
+          if (useSub) {
+            const cxMinX = nx * cs;
+            const lx0 = vx0 > cxMinX ? vx0 - cxMinX : 0;
+            const lx1 = vx1 < cxMinX + cs ? vx1 - cxMinX : cs - 1;
+            const sx0 = Math.floor(lx0 / subSize);
+            const sx1 = Math.floor(lx1 / subSize);
+            const xBits = ((2 << sx1) - (1 << sx0)) & 0xf;
+            let xzBits = 0;
+            for (let sz = sz0; sz <= sz1; sz += 1) {
+              xzBits |= xBits << (sz << 2);
+            }
+            let lo = subMasksLo[idx] ?? 0;
+            let hi = subMasksHi[idx] ?? 0;
+            if (sy0 === 0) lo |= xzBits;
+            if (sy0 <= 1 && sy1 >= 1) lo |= xzBits << 16;
+            if (sy0 <= 2 && sy1 >= 2) hi |= xzBits;
+            if (sy1 === 3) hi |= xzBits << 16;
+            subMasksLo[idx] = lo;
+            subMasksHi[idx] = hi;
           }
         }
       }
@@ -437,9 +564,13 @@ export class VoxelChunkTracker {
   }
 
   private markChunkDirtyUnchecked(cx: number, cy: number, cz: number): void {
-    const idx = this.chunkIndexOf(cx, cy, cz);
+    this.markChunkDirtyByIndex(this.chunkIndexOf(cx, cy, cz));
+  }
+
+  private markChunkDirtyByIndex(idx: number): void {
     if (this.dirtyChunks[idx] === 0) {
       this.dirtyChunks[idx] = 1;
+      this.dirtyList[this.dirtyChunkTotal] = idx;
       this.dirtyChunkTotal += 1;
     }
   }

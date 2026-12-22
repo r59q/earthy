@@ -9,13 +9,7 @@ import {
 } from "./voxelWorld.ts";
 
 function countMaterial(world: VoxelWorld, material: MaterialId): number {
-  let count = 0;
-  for (let i = 0; i < world.cells.length; i += 1) {
-    if (world.cells[i] === material) {
-      count += 1;
-    }
-  }
-  return count;
+  return world.countMaterial(material);
 }
 
 describe("VoxelWorld", () => {
@@ -28,8 +22,7 @@ describe("VoxelWorld", () => {
     expect(world.size).toBe(
       DEFAULT_VOXEL_WORLD_WIDTH * DEFAULT_VOXEL_WORLD_HEIGHT * DEFAULT_VOXEL_WORLD_DEPTH,
     );
-    expect(world.cells.length).toBe(world.size);
-    expect(world.shades.length).toBe(world.size);
+    expect(world.countMaterial(MaterialId.Empty)).toBe(world.size);
 
     expect(() => new VoxelWorld(0, 8, 8)).toThrow(RangeError);
     expect(() => new VoxelWorld(8, -1, 8)).toThrow(RangeError);
@@ -167,14 +160,14 @@ describe("VoxelWorld", () => {
     expect(earthTops.size).toBeGreaterThanOrEqual(2);
 
     // Seeded solid terrain should remain stable and quiescent when stepped.
-    const snapshot = world.cells.slice();
+    const snapshot = world.snapshot();
     const count = world.activeParticles;
     expect(world.activeChunkCount).toBe(0);
     for (let i = 0; i < 10; i += 1) {
       world.step();
       expect(world.lastStepVisitedChunks).toBe(0);
     }
-    expect(world.cells).toEqual(snapshot);
+    expect(world.matchesSnapshot(snapshot, false)).toBe(true);
     expect(world.activeParticles).toBe(count);
   });
 
@@ -429,15 +422,19 @@ describe("VoxelWorld", () => {
         world.step();
       }
       return {
-        cells: Array.from(world.cells),
-        shades: Array.from(world.shades),
+        world,
         activeParticles: world.activeParticles,
         tick: world.tick,
       };
     };
 
-    expect(run(2026)).toEqual(run(2026));
-    expect(run(2026).cells).not.toEqual(run(9999).cells);
+    const runA = run(2026);
+    const runB = run(2026);
+    const runC = run(9999);
+    expect(runA.activeParticles).toBe(runB.activeParticles);
+    expect(runA.tick).toBe(runB.tick);
+    expect(runA.world.matchesWorld(runB.world, true)).toBe(true);
+    expect(runA.world.matchesWorld(runC.world, false)).toBe(false);
   });
 
   it("dispatches cellular powder, liquid, and solid simulation strictly by MaterialSpec.phase and density", () => {
@@ -620,9 +617,9 @@ describe("VoxelWorld", () => {
         }
       }
       expect(solidWorld.activeChunkCount).toBe(0);
-      const beforeImpact = solidWorld.cells.slice();
+      const beforeImpact = solidWorld.snapshot();
       solidWorld.step();
-      expect(solidWorld.cells).toEqual(beforeImpact);
+      expect(solidWorld.matchesSnapshot(beforeImpact, false)).toBe(true);
 
       const initialCustomSolid = countMaterial(solidWorld, customSolid);
       solidWorld.applyImpact({ cellX: 10, cellY: 6, cellZ: 10, scale: 4 });
@@ -639,6 +636,37 @@ describe("VoxelWorld", () => {
       delete registry[denseLiquid];
       delete registry[customSolid];
     }
+  });
+
+  it("supports zero-allocation uniform solid chunks, lazy materialization on edit, and empty-chunk collapse", () => {
+    const world = new VoxelWorld(32, 32, 32, 42, 16);
+    expect(world.isChunkEmpty(0, 0, 0)).toBe(true);
+    expect(world.storage.cells[0]).toBeNull();
+
+    world.fillUniformChunk(0, 0, 0, MaterialId.Stone);
+    expect(world.isChunkEmpty(0, 0, 0)).toBe(false);
+    expect(world.storage.cells[0]).toBeNull();
+    expect(world.activeParticles).toBe(16 * 16 * 16);
+    expect(world.get(7, 8, 9)).toBe(MaterialId.Stone);
+    expect(world.getSurfaceY(7, 9)).toBe(15);
+    expect(world.countMaterial(MaterialId.Stone)).toBe(4096);
+
+    // Editing a single voxel inside a uniform chunk materializes only that chunk cleanly.
+    world.set(7, 15, 9, MaterialId.Empty);
+    expect(world.storage.cells[0]).not.toBeNull();
+    expect(world.get(7, 15, 9)).toBe(MaterialId.Empty);
+    expect(world.get(7, 14, 9)).toBe(MaterialId.Stone);
+    expect(world.getSurfaceY(7, 9)).toBe(14);
+    expect(world.activeParticles).toBe(4095);
+
+    // Erasing every voxel in a dense chunk collapses it back to an empty chunk (null buffers).
+    const small = new VoxelWorld(8, 8, 8, 7, 8);
+    small.set(2, 2, 2, MaterialId.Earth);
+    expect(small.storage.cells[0]).not.toBeNull();
+    small.set(2, 2, 2, MaterialId.Empty);
+    expect(small.isChunkEmpty(0, 0, 0)).toBe(true);
+    expect(small.storage.cells[0]).toBeNull();
+    expect(small.activeParticles).toBe(0);
   });
 
   it("matches set() bit-for-bit in fillColumnRange and settles mobile sand across chunk boundaries", () => {
@@ -659,8 +687,7 @@ describe("VoxelWorld", () => {
       }
     }
 
-    expect(fast.cells).toEqual(slow.cells);
-    expect(fast.shades).toEqual(slow.shades);
+    expect(fast.matchesWorld(slow, true)).toBe(true);
     expect(fast.activeParticles).toBe(slow.activeParticles);
     expect(fast.dirtyChunkCount).toBe(slow.dirtyChunkCount);
     expect(fast.activeChunkCount).toBe(slow.activeChunkCount);
@@ -676,9 +703,247 @@ describe("VoxelWorld", () => {
       slow.step();
     }
 
-    expect(fast.cells).toEqual(slow.cells);
-    expect(fast.shades).toEqual(slow.shades);
+    expect(fast.matchesWorld(slow, true)).toBe(true);
     expect(fast.activeParticles).toBe(slow.activeParticles);
     expect(fast.activeChunkCount).toBe(slow.activeChunkCount);
+  });
+
+  it("compacts snow across three stages via compactVoxel and deep snowpack overburden while staying loose when shallow", () => {
+    // 1. Direct stage-by-stage compaction via compactVoxel conserves particles and updates mobility.
+    const direct = new VoxelWorld(8, 8, 8, 55);
+    direct.set(3, 1, 3, MaterialId.Snow);
+    expect(direct.activeParticles).toBe(1);
+    expect(direct.compactVoxel(3, 1, 3)).toBe(true);
+    expect(direct.get(3, 1, 3)).toBe(MaterialId.PackedSnow);
+    expect(direct.activeParticles).toBe(1);
+    expect(direct.compactVoxel(3, 1, 3)).toBe(true);
+    expect(direct.get(3, 1, 3)).toBe(MaterialId.Ice);
+    expect(direct.activeParticles).toBe(1);
+    expect(direct.compactVoxel(3, 1, 3)).toBe(false);
+    expect(direct.get(3, 1, 3)).toBe(MaterialId.Ice);
+
+    // 2. Shallow loose snow bed (4 voxels thick) stays loose powder and settles cleanly.
+    const shallow = new VoxelWorld(10, 12, 10, 77);
+    for (let z = 0; z < 10; z += 1) {
+      for (let x = 0; x < 10; x += 1) {
+        shallow.fillColumnRange(x, z, 0, 2, MaterialId.Stone);
+        shallow.fillColumnRange(x, z, 2, 6, MaterialId.Snow);
+      }
+    }
+    for (let i = 0; i < 30 && shallow.activeChunkCount > 0; i += 1) {
+      shallow.step();
+    }
+    expect(shallow.activeChunkCount).toBe(0);
+    expect(countMaterial(shallow, MaterialId.Snow)).toBe(400);
+    expect(countMaterial(shallow, MaterialId.PackedSnow)).toBe(0);
+    expect(countMaterial(shallow, MaterialId.Ice)).toBe(0);
+
+    // 3. Deep snowpack (14 voxels deep in a contained shaft) self-compacts deterministically into
+    //    loose Snow on top, Dense Snow (PackedSnow) in the middle, and Ice at the bottom.
+    function runDeepSnowpack() {
+      const world = new VoxelWorld(9, 18, 9, 101);
+      for (let z = 0; z < 9; z += 1) {
+        for (let x = 0; x < 9; x += 1) {
+          world.set(x, 0, z, MaterialId.Stone);
+          const isWall = x === 0 || x === 8 || z === 0 || z === 8;
+          if (isWall) {
+            world.fillColumnRange(x, z, 1, 17, MaterialId.Stone);
+          } else {
+            world.fillColumnRange(x, z, 1, 15, MaterialId.Snow);
+          }
+        }
+      }
+      const initialParticles = world.activeParticles;
+      for (let i = 0; i < 60 && world.activeChunkCount > 0; i += 1) {
+        world.step();
+      }
+      expect(world.activeChunkCount).toBe(0);
+      expect(world.activeParticles).toBe(initialParticles);
+      return world;
+    }
+
+    const packA = runDeepSnowpack();
+    const packB = runDeepSnowpack();
+    expect(packA.matchesWorld(packB, true)).toBe(true);
+
+    // Top 5 layers (y=10..14) remain loose Snow; middle layers (y=4..9) compact to PackedSnow;
+    // deepest layers (y=1..3) with >= 11 voxels of overburden compact to Ice.
+    expect(packA.get(4, 14, 4)).toBe(MaterialId.Snow);
+    expect(packA.get(4, 10, 4)).toBe(MaterialId.Snow);
+    expect(packA.get(4, 9, 4)).toBe(MaterialId.PackedSnow);
+    expect(packA.get(4, 4, 4)).toBe(MaterialId.PackedSnow);
+    expect(packA.get(4, 3, 4)).toBe(MaterialId.Ice);
+    expect(packA.get(4, 1, 4)).toBe(MaterialId.Ice);
+    expect(countMaterial(packA, MaterialId.Snow)).toBeGreaterThan(0);
+    expect(countMaterial(packA, MaterialId.PackedSnow)).toBeGreaterThan(0);
+    expect(countMaterial(packA, MaterialId.Ice)).toBeGreaterThan(0);
+
+    // 4. Loose Snow is lighter than Water so it rests atop water instead of sinking like Sand.
+    const pool = new VoxelWorld(7, 8, 7, 19);
+    for (let z = 0; z < 7; z += 1) {
+      for (let x = 0; x < 7; x += 1) {
+        pool.set(x, 0, z, MaterialId.Stone);
+        pool.set(x, 1, z, MaterialId.Water);
+        pool.set(x, 2, z, MaterialId.Water);
+      }
+    }
+    pool.set(3, 5, 3, MaterialId.Snow);
+    for (let i = 0; i < 30; i += 1) {
+      pool.step();
+    }
+    expect(pool.get(3, 3, 3)).toBe(MaterialId.Snow);
+    expect(pool.get(3, 2, 3)).toBe(MaterialId.Water);
+  });
+
+  it("keeps O(1) surface heightmap exact across set, fillColumnRange, cellular swaps, and clear", () => {
+    const world = new VoxelWorld(8, 12, 8, 55);
+    expect(world.getSurfaceY(2, 3)).toBe(-1);
+
+    // Build a 3x3 flat floor at y=0..4 so falling Sand lands cleanly at (2, 4, 3).
+    for (let z = 1; z <= 5; z += 1) {
+      for (let x = 0; x <= 4; x += 1) {
+        world.fillColumnRange(x, z, 0, 5, MaterialId.Earth);
+      }
+    }
+    expect(world.getSurfaceY(2, 3)).toBe(4);
+
+    // Clearing the top voxel updates the heightmap downward to the next occupied voxel.
+    world.set(2, 4, 3, MaterialId.Empty);
+    expect(world.getSurfaceY(2, 3)).toBe(3);
+
+    // Placing a falling Sand grain above raises surfaceY immediately and tracks its fall.
+    world.set(2, 10, 3, MaterialId.Sand);
+    expect(world.getSurfaceY(2, 3)).toBe(10);
+    for (let i = 0; i < 12; i += 1) {
+      world.step();
+    }
+    expect(world.getSurfaceY(2, 3)).toBe(4);
+    expect(world.get(2, 4, 3)).toBe(MaterialId.Sand);
+
+    // Verify O(1) heightmap matches brute-force scan across every column in the world.
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        let expected = -1;
+        for (let y = world.height - 1; y >= 0; y -= 1) {
+          if (world.get(x, y, z) !== MaterialId.Empty) {
+            expected = y;
+            break;
+          }
+        }
+        expect(world.getSurfaceY(x, z)).toBe(expected);
+      }
+    }
+
+    // Clearing resets all surface heights to -1 cleanly.
+    world.clear();
+    expect(world.getSurfaceY(2, 3)).toBe(-1);
+  });
+
+  it("settles sand across 32x32x32 X/Y/Z/corner chunk boundaries, compacts snow across a Y seam, and handles dynamic liquid transitions", () => {
+    // 1. Sand column straddling the (x=31|32, y=31|32, z=31|32) 8-chunk corner in a chunkSize=32 world.
+    const world = new VoxelWorld(64, 64, 64, 31415, 32);
+    for (let z = 24; z <= 39; z += 1) {
+      for (let x = 24; x <= 39; x += 1) {
+        world.fillColumnRange(x, z, 0, 29, MaterialId.Stone);
+      }
+    }
+    const sandTotal = 160;
+    for (let i = 0; i < sandTotal; i += 1) {
+      // Alternate drops directly across the x=31|32 and z=31|32 seams above y=32.
+      world.set(31 + (i & 1), 35, 31 + ((i >> 1) & 1), MaterialId.Sand);
+      world.step();
+    }
+    for (let i = 0; i < 120 && world.activeChunkCount > 0; i += 1) {
+      world.step();
+    }
+    expect(world.activeChunkCount).toBe(0);
+    expect(countMaterial(world, MaterialId.Sand)).toBe(sandTotal);
+
+    // Sand must have crossed into all four XZ quadrants around (31|32, 31|32) and down across y=32.
+    let q00 = 0;
+    let q10 = 0;
+    let q01 = 0;
+    let q11 = 0;
+    for (let y = 29; y < 38; y += 1) {
+      for (let z = 24; z <= 39; z += 1) {
+        for (let x = 24; x <= 39; x += 1) {
+          if (world.get(x, y, z) !== MaterialId.Sand) continue;
+          if (x < 32 && z < 32) q00 += 1;
+          else if (x >= 32 && z < 32) q10 += 1;
+          else if (x < 32 && z >= 32) q01 += 1;
+          else q11 += 1;
+        }
+      }
+    }
+    expect(q00).toBeGreaterThan(20);
+    expect(q10).toBeGreaterThan(20);
+    expect(q01).toBeGreaterThan(20);
+    expect(q11).toBeGreaterThan(20);
+
+    // Excavating beneath the chunk-corner pile wakes the neighbor chunks across X/Y/Z and settles cleanly.
+    world.set(31, 29, 31, MaterialId.Empty);
+    world.set(32, 29, 32, MaterialId.Empty);
+    for (let i = 0; i < 80 && world.activeChunkCount > 0; i += 1) {
+      world.step();
+    }
+    expect(world.activeChunkCount).toBe(0);
+    expect(countMaterial(world, MaterialId.Sand)).toBe(sandTotal - 2);
+
+    // 2. Deep snowpack straddling the y = 31 | 32 chunk boundary compacts across the seam.
+    const snowWorld = new VoxelWorld(64, 64, 64, 2718, 32);
+    for (let z = 29; z <= 34; z += 1) {
+      for (let x = 29; x <= 34; x += 1) {
+        snowWorld.fillColumnRange(x, z, 0, 26, MaterialId.Stone);
+        const wall = x === 29 || x === 34 || z === 29 || z === 34;
+        if (wall) {
+          snowWorld.fillColumnRange(x, z, 26, 44, MaterialId.Stone);
+        } else {
+          snowWorld.fillColumnRange(x, z, 26, 40, MaterialId.Snow);
+        }
+      }
+    }
+    const snowParticles = snowWorld.activeParticles;
+    for (let i = 0; i < 80 && snowWorld.activeChunkCount > 0; i += 1) {
+      snowWorld.step();
+    }
+    expect(snowWorld.activeChunkCount).toBe(0);
+    expect(snowWorld.activeParticles).toBe(snowParticles);
+    expect(snowWorld.get(31, 39, 31)).toBe(MaterialId.Snow);
+    expect(snowWorld.get(31, 32, 31)).toBe(MaterialId.PackedSnow);
+    expect(snowWorld.get(31, 31, 31)).toBe(MaterialId.PackedSnow);
+    expect(snowWorld.get(31, 26, 31)).toBe(MaterialId.Ice);
+
+    // 3. Adding water to a previously liquid-free world enables sand-through-water sinking,
+    //    and removing all water restores normal liquid-free powder settling.
+    const poolWorld = new VoxelWorld(64, 32, 64, 9001, 32);
+    for (let y = 0; y < 8; y += 1) {
+      for (let z = 30; z <= 32; z += 1) {
+        for (let x = 30; x <= 32; x += 1) {
+          if (y === 0 || x !== 31 || z !== 31) {
+            poolWorld.set(x, y, z, MaterialId.Stone);
+          }
+        }
+      }
+    }
+    expect(poolWorld.hasLiquidVoxels).toBe(false);
+    poolWorld.set(31, 4, 31, MaterialId.Sand);
+    for (let i = 0; i < 10; i += 1) poolWorld.step();
+    expect(poolWorld.get(31, 1, 31)).toBe(MaterialId.Sand);
+
+    poolWorld.set(31, 2, 31, MaterialId.Water);
+    poolWorld.set(31, 3, 31, MaterialId.Water);
+    poolWorld.set(31, 4, 31, MaterialId.Sand);
+    expect(poolWorld.hasLiquidVoxels).toBe(true);
+    for (let i = 0; i < 10; i += 1) poolWorld.step();
+    expect(poolWorld.get(31, 2, 31)).toBe(MaterialId.Sand);
+    expect(poolWorld.get(31, 3, 31)).toBe(MaterialId.Water);
+    expect(poolWorld.get(31, 4, 31)).toBe(MaterialId.Water);
+
+    poolWorld.set(31, 3, 31, MaterialId.Empty);
+    poolWorld.set(31, 4, 31, MaterialId.Empty);
+    expect(poolWorld.hasLiquidVoxels).toBe(false);
+    poolWorld.set(31, 6, 31, MaterialId.Sand);
+    for (let i = 0; i < 10; i += 1) poolWorld.step();
+    expect(poolWorld.get(31, 3, 31)).toBe(MaterialId.Sand);
   });
 });

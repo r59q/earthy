@@ -150,15 +150,29 @@ describe("VoxelChunkGpuStore and water normal texture", () => {
     const waterMesh = waterGroup?.children[0] as THREE.Mesh;
 
     const opaquePos = opaqueMesh.geometry.getAttribute("position") as THREE.BufferAttribute;
+    const opaqueRough = opaqueMesh.geometry.getAttribute("aRoughness") as THREE.BufferAttribute;
     const opaqueIdx = opaqueMesh.geometry.getIndex() as THREE.BufferAttribute;
     const waterUv = waterMesh.geometry.getAttribute("uv") as THREE.BufferAttribute;
 
+    expect(store.getTerrainStyle()).toBe("smooth");
     expect(opaquePos.usage).toBe(THREE.DynamicDrawUsage);
+    expect(opaqueRough.usage).toBe(THREE.DynamicDrawUsage);
     expect(opaqueIdx.usage).toBe(THREE.DynamicDrawUsage);
     expect(waterUv.usage).toBe(THREE.DynamicDrawUsage);
+    // Smooth Surface Nets shares the 8 corner dual vertices per isolated voxel (3x fewer vertices).
+    expect(opaquePos.updateRanges).toEqual([{ start: 0, count: 8 * 3 }]);
+    expect(opaqueRough.updateRanges).toEqual([{ start: 0, count: 8 }]);
+    expect(opaqueIdx.updateRanges).toEqual([{ start: 0, count: 36 }]);
+    expect(waterUv.updateRanges).toEqual([{ start: 0, count: 8 * 2 }]);
+
+    // Switching to blocky style rebuilds the chunk cleanly with 24 unshared cube-face vertices.
+    store.setTerrainStyle("blocky");
+    store.sync(world, 0.75);
     expect(opaquePos.updateRanges).toEqual([{ start: 0, count: 24 * 3 }]);
     expect(opaqueIdx.updateRanges).toEqual([{ start: 0, count: 36 }]);
     expect(waterUv.updateRanges).toEqual([{ start: 0, count: 24 * 2 }]);
+    store.setTerrainStyle("smooth");
+    store.sync(world, 0.85);
 
     const initialVertCap = opaquePos.count;
     const initialIdxCap = opaqueIdx.count;

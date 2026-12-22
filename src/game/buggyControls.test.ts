@@ -82,11 +82,26 @@ describe("bindBuggyControls", () => {
 
     const legends = findElements(controls, "LEGEND").map((el) => el.textContent);
     expect(legends).toContain("Steering");
+    expect(legends).toContain("World");
 
     const sliders = findElements(controls, "INPUT");
     const steerSlider = sliders.find((el) => el.name === "steeringSpeed");
     expect(steerSlider).toBeDefined();
     if (!steerSlider) throw new Error("Missing steeringSpeed slider");
+
+    const gravitySlider = sliders.find((el) => el.name === "gravity");
+    expect(gravitySlider).toBeDefined();
+    if (!gravitySlider) throw new Error("Missing gravity slider");
+    expect(gravitySlider.min).toBe(String(BUGGY_RANGES.gravity.min));
+    expect(gravitySlider.max).toBe(String(BUGGY_RANGES.gravity.max));
+    expect(gravitySlider.step).toBe(String(BUGGY_RANGES.gravity.step));
+    expect(gravitySlider.value).toBe(String(BUGGY_RANGES.gravity.initial));
+    expect(gravitySlider.attributes.get("aria-valuetext")).toBe("1.00 g");
+
+    gravitySlider.value = "0.5";
+    gravitySlider.dispatchEvent(new Event("input"));
+    expect(tuning.gravity).toBe(0.5);
+    expect(gravitySlider.attributes.get("aria-valuetext")).toBe("0.50 g");
 
     expect(steerSlider.min).toBe(String(BUGGY_RANGES.steeringSpeed.min));
     expect(steerSlider.max).toBe(String(BUGGY_RANGES.steeringSpeed.max));
@@ -102,13 +117,16 @@ describe("bindBuggyControls", () => {
     expect(tuning.steeringSpeed).toBe(360);
     expect(steerSlider.attributes.get("aria-valuetext")).toBe("360 °/s");
 
-    // Restore defaults resets steeringSpeed back to its initial value.
+    // Restore defaults resets steeringSpeed and gravity back to their initial values.
     defaults.dispatchEvent(new Event("click"));
     expect(tuning.steeringSpeed).toBe(BUGGY_RANGES.steeringSpeed.initial);
     expect(steerSlider.value).toBe(String(BUGGY_RANGES.steeringSpeed.initial));
     expect(steerSlider.attributes.get("aria-valuetext")).toBe(
       `${BUGGY_RANGES.steeringSpeed.initial} °/s`,
     );
+    expect(tuning.gravity).toBe(BUGGY_RANGES.gravity.initial);
+    expect(gravitySlider.value).toBe(String(BUGGY_RANGES.gravity.initial));
+    expect(gravitySlider.attributes.get("aria-valuetext")).toBe("1.00 g");
 
     // Aborting tears down generated controls cleanly.
     abort.abort();

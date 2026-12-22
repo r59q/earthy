@@ -370,10 +370,10 @@ describe("debrisInstancer — clod, ejecta, and dust packing & GPU lifecycle", (
 
     expect(overlay.clodMesh.castShadow).toBe(true);
     expect(overlay.clodMesh.receiveShadow).toBe(true);
-    expect(overlay.ejectaMesh.castShadow).toBe(true);
+    expect(overlay.ejectaMesh.castShadow).toBe(false);
     expect(overlay.ejectaMesh.receiveShadow).toBe(true);
     expect(overlay.dustMesh.castShadow).toBe(false);
-    expect(overlay.dustMesh.receiveShadow).toBe(true);
+    expect(overlay.dustMesh.receiveShadow).toBe(false);
     expect(overlay.clodMesh.frustumCulled).toBe(false);
     expect(overlay.ejectaMesh.frustumCulled).toBe(false);
     expect(overlay.dustMesh.frustumCulled).toBe(false);
@@ -533,6 +533,19 @@ describe("debrisInstancer — clod, ejecta, and dust packing & GPU lifecycle", (
     expect(overlay.activeClodInstances).toBe(0);
     expect(overlay.activeEjectaInstances).toBe(0);
     expect(overlay.activeDustInstances).toBe(0);
+
+    // Smooth mode uses sculpted organic clod geometry and lightweight rounded ejecta geometry;
+    // blocky mode restores unit BoxGeometry for both layers.
+    const smoothGeom = overlay.clodMesh.geometry;
+    const smoothEjectaGeom = overlay.ejectaMesh.geometry;
+    expect(smoothEjectaGeom).not.toBe(smoothGeom);
+    overlay.setTerrainStyle("blocky");
+    const blockyGeom = overlay.clodMesh.geometry;
+    expect(blockyGeom).not.toBe(smoothGeom);
+    expect(overlay.ejectaMesh.geometry).toBe(blockyGeom);
+    overlay.setTerrainStyle("smooth");
+    expect(overlay.clodMesh.geometry).toBe(smoothGeom);
+    expect(overlay.ejectaMesh.geometry).toBe(smoothEjectaGeom);
     expect(overlay.clodMesh.visible).toBe(false);
     expect(overlay.ejectaMesh.visible).toBe(false);
     expect(overlay.dustMesh.visible).toBe(false);

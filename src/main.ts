@@ -1,8 +1,15 @@
 import "./style.css";
 import { bindBuggyControls } from "./game/buggyControls.ts";
-import { EarthyGame, type GameHudSnapshot, type GameModeId } from "./game/earthyGame.ts";
+import {
+  type DriveVehicleId,
+  EarthyGame,
+  type GameHudSnapshot,
+  type GameModeId,
+  type TerrainStyle,
+} from "./game/earthyGame.ts";
 import { REDLINE } from "./sim/buggyDrivetrain.ts";
 import { BRUSH_MATERIALS, MATERIALS, MaterialId } from "./sim/materials.ts";
+import { VOXELS_PER_METER } from "./sim/voxelCourse.ts";
 
 function queryRequired<T extends Element>(selector: string): T {
   const el = document.querySelector<T>(selector);
@@ -16,11 +23,14 @@ const canvas = queryRequired<HTMLCanvasElement>("#sim-canvas");
 const sceneButton = queryRequired<HTMLButtonElement>("#btn-scene");
 const sandboxTools = queryRequired<HTMLDivElement>("#sandbox-tools");
 const driveControls = queryRequired<HTMLDivElement>("#drive-controls");
+const skidSteerControls = queryRequired<HTMLDivElement>("#skidsteer-controls");
 const buggyHud = queryRequired<HTMLElement>("#buggy-hud");
+const speedDisplay = queryRequired<HTMLElement>("#drive-speed");
 const gear = queryRequired<HTMLElement>("#drive-gear");
 const rpm = queryRequired<HTMLElement>("#drive-rpm");
 const rpmBar = queryRequired<HTMLElement>("#rpm-bar");
 const engineOutput = queryRequired<HTMLElement>("#drive-output");
+const vehicleButton = queryRequired<HTMLButtonElement>("#btn-vehicle");
 const tuneButton = queryRequired<HTMLButtonElement>("#btn-tune");
 const soundButton = queryRequired<HTMLButtonElement>("#btn-sound");
 const tuningPanel = queryRequired<HTMLElement>("#tuning-panel");
@@ -33,6 +43,7 @@ const stepButton = queryRequired<HTMLButtonElement>("#btn-step");
 const resetButton = queryRequired<HTMLButtonElement>("#btn-reset");
 const clearButton = queryRequired<HTMLButtonElement>("#btn-clear");
 const viewButton = queryRequired<HTMLButtonElement>("#btn-view");
+const terrainStyleButton = queryRequired<HTMLButtonElement>("#btn-terrain-style");
 const statsText = queryRequired<HTMLSpanElement>("#hud-stats");
 const fallbackBanner = queryRequired<HTMLDivElement>("#webgl-fallback");
 const fallbackReasonText = queryRequired<HTMLParagraphElement>("#webgl-fallback-reason");
@@ -95,7 +106,7 @@ const MODE_HUD: Readonly<Record<GameModeId, ModeHudConfig>> = {
   },
   drive: {
     switchButtonLabel: "Boulder demo",
-    stageHint: "Drag to orbit · Wheel zoom · V reset view · R restart drive",
+    stageHint: "Drag to orbit · Wheel zoom · V reset view · Tab swap vehicle · R restart drive",
     showDriveControls: true,
     formatStats(snapshot, fpsDisplay) {
       if (!snapshot.drive) {
@@ -105,12 +116,30 @@ const MODE_HUD: Readonly<Record<GameModeId, ModeHudConfig>> = {
         id === MaterialId.Empty ? "Air" : MATERIALS[id].label,
       );
       const speed = Math.abs(snapshot.drive.speed) < 0.05 ? 0 : snapshot.drive.speed;
-      return `${fpsDisplay} · ${speed.toFixed(1)} vx/s · ${surfaces.join(" + ")}`;
+      const kmh = (Math.abs(speed) / VOXELS_PER_METER) * 3.6;
+      if (snapshot.drive.vehicle === "skidsteer") {
+        const fillPct = Math.round((snapshot.drive.scoopFill ?? 0) * 100);
+        const liftTag = snapshot.drive.scoopSupporting ? " · Nose lift" : "";
+        return `${fpsDisplay} · ${kmh.toFixed(0)} km/h · Scoop ${fillPct}%${liftTag} · ${surfaces.join(" + ")}`;
+      }
+      return `${fpsDisplay} · ${kmh.toFixed(0)} km/h (${speed.toFixed(1)} vx/s) · ${surfaces.join(" + ")}`;
     },
   },
 };
 
 let previousMode: GameModeId | undefined;
+let previousVehicle: DriveVehicleId | undefined;
+let previousMaterial: MaterialId | undefined;
+let previousBrushRadius: number | undefined;
+let previousPaused: boolean | undefined;
+let previousTerrainStyle: TerrainStyle | undefined;
+let previousFallback: string | null | undefined;
+let previousSpeedText = "";
+let previousGearText = "";
+let previousRpmText = "";
+let previousRpmClip = "";
+let previousOutputText = "";
+let previousStatsText = "";
 
 function updateHud(snapshot: GameHudSnapshot): void {
   const hud = MODE_HUD[snapshot.mode];
@@ -118,8 +147,11 @@ function updateHud(snapshot: GameHudSnapshot): void {
     previousMode = snapshot.mode;
     sandboxTools.hidden = !snapshot.capabilities.brush;
     clearButton.hidden = !snapshot.capabilities.clear;
-    driveControls.hidden = !hud.showDriveControls;
     buggyHud.hidden = !hud.showDriveControls;
+    if (!hud.showDriveControls) {
+      driveControls.hidden = true;
+      skidSteerControls.hidden = true;
+    }
     updateSoundButton();
     sceneButton.textContent = hud.switchButtonLabel;
     canvas.classList.toggle("driving", snapshot.capabilities.primaryDragOrbits);
@@ -127,28 +159,108 @@ function updateHud(snapshot: GameHudSnapshot): void {
   }
   if (snapshot.drive) {
     const drive = snapshot.drive;
-    gear.textContent = drive.gear < 0 ? "R" : String(drive.gear);
-    rpm.textContent = `${Math.round(drive.rpm)} RPM`;
-    rpmBar.style.width = `${(drive.rpm / REDLINE) * 100}%`;
-    engineOutput.textContent = `${Math.round(drive.power)} hp · ${Math.round(drive.torque)} N·m`;
+    if (previousVehicle !== drive.vehicle || (driveControls.hidden && skidSteerControls.hidden)) {
+      previousVehicle = drive.vehicle;
+      const isSkid = drive.vehicle === "skidsteer";
+      driveControls.hidden = isSkid;
+      skidSteerControls.hidden = !isSkid;
+      vehicleButton.textContent = isSkid ? "Buggy" : "Skid-steer";
+      vehicleButton.title = isSkid ? "Swap to buggy (Tab)" : "Swap to skid-steer (Tab)";
+      tuneButton.hidden = isSkid;
+      if (isSkid && !tuningPanel.hidden) {
+        tuningPanel.hidden = true;
+        tuneButton.setAttribute("aria-expanded", "false");
+      }
+    }
+    const speedKmh = Math.round(
+      ((Math.abs(drive.speed) < 0.05 ? 0 : Math.abs(drive.speed)) / VOXELS_PER_METER) * 3.6,
+    );
+    const speedText = String(speedKmh);
+    if (speedText !== previousSpeedText) {
+      previousSpeedText = speedText;
+      speedDisplay.textContent = speedText;
+    }
+    const gearText =
+      drive.vehicle === "skidsteer"
+        ? drive.gear < 0
+          ? "R"
+          : "L"
+        : drive.gear < 0
+          ? "R"
+          : String(drive.gear);
+    if (gearText !== previousGearText) {
+      previousGearText = gearText;
+      gear.textContent = gearText;
+    }
+    const rpmText = `${Math.round(drive.rpm)} RPM`;
+    if (rpmText !== previousRpmText) {
+      previousRpmText = rpmText;
+      rpm.textContent = rpmText;
+    }
+    const rpmMax = drive.vehicle === "skidsteer" ? 3000 : REDLINE;
+    const rpmFillPct = Math.min(100, Math.max(0, (drive.rpm / rpmMax) * 100));
+    const rpmClip = `inset(0 ${(100 - rpmFillPct).toFixed(1)}% 0 0)`;
+    if (rpmClip !== previousRpmClip) {
+      previousRpmClip = rpmClip;
+      rpmBar.style.clipPath = rpmClip;
+    }
+    const pitchDeg = drive.scoopPitchDeg ?? 0;
+    const bucketMode =
+      pitchDeg <= -24
+        ? (drive.scoopFill ?? 0) > 0.01
+          ? "Dump"
+          : "Push"
+        : pitchDeg < -4
+          ? "Dig"
+          : pitchDeg <= 6
+            ? "Level"
+            : "Carry";
+    const outputText =
+      drive.vehicle === "skidsteer"
+        ? `Scoop ${Math.round((drive.scoopFill ?? 0) * 100)}% · ${bucketMode} ${pitchDeg > 0 ? `+${pitchDeg}` : pitchDeg}°`
+        : `${Math.round(drive.power)} hp · ${Math.round(drive.torque)} N·m`;
+    if (outputText !== previousOutputText) {
+      previousOutputText = outputText;
+      engineOutput.textContent = outputText;
+    }
   }
-  for (const [id, button] of materialButtons) {
-    const active = id === snapshot.material;
-    button.classList.toggle("is-active", active);
-    button.setAttribute("aria-pressed", String(active));
+  if (previousMaterial !== snapshot.material) {
+    previousMaterial = snapshot.material;
+    for (const [id, button] of materialButtons) {
+      const active = id === snapshot.material;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
   }
 
-  brushSlider.value = String(snapshot.brushRadius);
-  brushValue.textContent = `${snapshot.brushRadius} vx`;
+  if (previousBrushRadius !== snapshot.brushRadius) {
+    previousBrushRadius = snapshot.brushRadius;
+    brushSlider.value = String(snapshot.brushRadius);
+    brushValue.textContent = `${snapshot.brushRadius} vx`;
+  }
 
-  pauseButton.textContent = snapshot.paused ? "Resume" : "Pause";
-  pauseButton.classList.toggle("is-active", snapshot.paused);
-  pauseButton.setAttribute("aria-pressed", String(snapshot.paused));
+  if (previousPaused !== snapshot.paused) {
+    previousPaused = snapshot.paused;
+    pauseButton.textContent = snapshot.paused ? "Resume" : "Pause";
+    pauseButton.classList.toggle("is-active", snapshot.paused);
+    pauseButton.setAttribute("aria-pressed", String(snapshot.paused));
+  }
 
-  if (snapshot.rendererFallback !== null) {
-    showRendererFallback(snapshot.rendererFallback);
-  } else {
-    hideRendererFallback();
+  if (previousTerrainStyle !== snapshot.terrainStyle) {
+    previousTerrainStyle = snapshot.terrainStyle;
+    const isSmooth = snapshot.terrainStyle === "smooth";
+    terrainStyleButton.textContent = isSmooth ? "Smooth" : "Blocky";
+    terrainStyleButton.classList.toggle("is-active", isSmooth);
+    terrainStyleButton.setAttribute("aria-pressed", String(isSmooth));
+  }
+
+  if (previousFallback !== snapshot.rendererFallback) {
+    previousFallback = snapshot.rendererFallback;
+    if (snapshot.rendererFallback !== null) {
+      showRendererFallback(snapshot.rendererFallback);
+    } else {
+      hideRendererFallback();
+    }
   }
 
   const fpsDisplay = snapshot.paused
@@ -156,21 +268,28 @@ function updateHud(snapshot: GameHudSnapshot): void {
     : snapshot.fps > 0
       ? `${Math.round(snapshot.fps)} FPS`
       : "-- FPS";
-  statsText.textContent = hud.formatStats(snapshot, fpsDisplay);
+  const nextStatsText = hud.formatStats(snapshot, fpsDisplay);
+  if (nextStatsText !== previousStatsText) {
+    previousStatsText = nextStatsText;
+    statsText.textContent = nextStatsText;
+  }
 }
 
 const game = new EarthyGame({
   canvas,
+  initialMode: "drive",
   onHudUpdate: updateHud,
   onRendererFallback: showRendererFallback,
 });
 
 sceneButton.addEventListener("click", () => game.toggleDrive(), { signal });
+vehicleButton.addEventListener("click", () => game.toggleVehicle(), { signal });
 
 function updateSoundButton(): void {
   const enabled = game.engineSoundEnabled;
   soundButton.setAttribute("aria-pressed", String(enabled));
   soundButton.textContent = enabled ? "Sound on" : "Sound off";
+  soundButton.removeAttribute("title");
 }
 
 soundButton.hidden = typeof AudioContext === "undefined";
@@ -255,6 +374,14 @@ viewButton.addEventListener(
   { signal },
 );
 
+terrainStyleButton.addEventListener(
+  "click",
+  () => {
+    game.toggleTerrainStyle();
+  },
+  { signal },
+);
+
 window.addEventListener(
   "keydown",
   (event) => {
@@ -269,11 +396,14 @@ window.addEventListener(
     if (
       event.key === " " &&
       event.target instanceof Element &&
-      event.target.closest("input, #buggy-hud")
+      event.target.closest("input, button, #buggy-hud")
     ) {
       return;
     }
-    if (game.handleShortcut(event.key, event.repeat) && event.key === " ") {
+    if (
+      game.handleShortcut(event.key, event.repeat) &&
+      (event.key === " " || event.key === "Tab")
+    ) {
       event.preventDefault();
     }
   },
@@ -281,6 +411,13 @@ window.addEventListener(
 );
 
 game.start();
+const params = new URLSearchParams(window.location.search);
+if (params.get("vehicle") === "skidsteer") {
+  game.setVehicle("skidsteer");
+}
+if (params.get("style") === "blocky") {
+  game.setTerrainStyle("blocky");
+}
 
 if (import.meta.hot) {
   import.meta.hot.accept();

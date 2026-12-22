@@ -14,8 +14,10 @@ import { VoxelDebrisOverlay } from "./debrisInstancer.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import { BrushPreviewOverlay, BuildPlateOverlay } from "./sceneOverlays.ts";
 import { StudioEnvironment } from "./studioEnvironment.ts";
-import { VoxelChunkGpuStore } from "./voxelChunkGpuStore.ts";
+import { type TerrainStyle, VoxelChunkGpuStore } from "./voxelChunkGpuStore.ts";
 import { renderWebGLFallbackNotice, tryAcquireWebGLContext } from "./webglFallback.ts";
+
+export type { TerrainStyle };
 
 export interface Vec3Like {
   readonly x: number;
@@ -47,18 +49,6 @@ export interface BrushPreviewState {
   readonly material: MaterialId;
 }
 
-export interface VoxelRendererStats {
-  readonly totalChunks: number;
-  readonly activeOpaqueChunks: number;
-  readonly activeWaterChunks: number;
-  readonly lastRebuiltChunks: number;
-  readonly totalRebuiltChunks: number;
-  readonly boulderVisible: boolean;
-  readonly activeClodInstances: number;
-  readonly activeEjectaInstances: number;
-  readonly activeDustInstances: number;
-}
-
 export interface MutableVoxelRendererStats {
   totalChunks: number;
   activeOpaqueChunks: number;
@@ -70,6 +60,8 @@ export interface MutableVoxelRendererStats {
   activeEjectaInstances: number;
   activeDustInstances: number;
 }
+
+export type VoxelRendererStats = Readonly<MutableVoxelRendererStats>;
 
 /**
  * Shared Three.js scene hooks exposed to dynamic 3D overlays (such as the 3D boulder,
@@ -85,6 +77,7 @@ export interface VoxelSceneContext {
 export interface VoxelSceneOverlay {
   attach?(context: VoxelSceneContext): void;
   update(world: VoxelWorld, alpha: number, elapsedSeconds: number): void;
+  setTerrainStyle?(style: TerrainStyle): void;
   collectStats?(stats: MutableVoxelRendererStats): void;
   dispose(): void;
 }
@@ -104,6 +97,8 @@ export interface VoxelRendererOptions {
   maxDpr?: number;
   /** Optional custom material palette LUT. */
   palette?: MaterialRenderPalette;
+  /** Initial terrain meshing/shading style (`"smooth"` Surface Nets + organic shader, or `"blocky"`). */
+  terrainStyle?: TerrainStyle;
   /** Called if WebGL context creation fails and fallback mode is activated. */
   onFallback?: (reason: string) => void;
 }
@@ -140,6 +135,10 @@ export interface VoxelWorldRenderer {
   getSceneContext(): VoxelSceneContext | null;
   /** Position and style the 3D brush preview gizmo, or pass `null` to hide it. */
   setBrushPreview?(preview: BrushPreviewState | null): void;
+  /** Switch terrain presentation between smooth Surface Nets and classic blocky voxels. */
+  setTerrainStyle?(style: TerrainStyle): void;
+  /** Query the active terrain presentation style. */
+  getTerrainStyle?(): TerrainStyle;
 }
 
 const DEFAULT_FOV = 38;
@@ -185,6 +184,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
   private sceneContext: VoxelSceneContext | null = null;
   private environment: StudioEnvironment | null = null;
   private chunkStore: VoxelChunkGpuStore | null = null;
+  private terrainStyle: TerrainStyle;
 
   private readonly overlays = new Set<VoxelSceneOverlay>();
   private brushPreview: BrushPreviewOverlay | null = null;
@@ -192,9 +192,17 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
   private viewportWidth: number;
   private viewportHeight: number;
   private viewportDpr: number;
-  private framedWorldKey = "";
+  private framedWidth = 0;
+  private framedHeight = 0;
+  private framedDepth = 0;
   private elapsedSeconds = 0;
   private lastRenderMs = 0;
+  private readonly rebuildSyncScratch = {
+    maxRebuilds: 6,
+    focusX: 0,
+    focusY: 0,
+    focusZ: 0,
+  };
 
   private fallbackActive = false;
   private fallbackMessage: string | null = null;
@@ -214,6 +222,7 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
   constructor(canvas: HTMLCanvasElement, options: VoxelRendererOptions = {}) {
     this.canvas = canvas;
     this.palette = options.palette ?? DEFAULT_MATERIAL_PALETTE;
+    this.terrainStyle = options.terrainStyle ?? "smooth";
     this.maxDpr = Math.max(1, options.maxDpr ?? DEFAULT_MAX_DPR);
     if (options.onFallback) {
       this.onFallback = options.onFallback;
@@ -231,15 +240,16 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       1200,
     );
 
+    this.initWebGL(options.shadowMapSize ?? DEFAULT_SHADOW_MAP_SIZE);
     this.frameWorld({
       width: DEFAULT_VOXEL_WORLD_WIDTH,
       height: DEFAULT_VOXEL_WORLD_HEIGHT,
       depth: DEFAULT_VOXEL_WORLD_DEPTH,
     });
-    // Reset key so the first real world passed to `render()` frames and fits shadows to its exact size.
-    this.framedWorldKey = "";
-
-    this.initWebGL(options.shadowMapSize ?? DEFAULT_SHADOW_MAP_SIZE);
+    // Clear framed dimensions so the first real world passed to `render()` fits its exact size.
+    this.framedWidth = 0;
+    this.framedHeight = 0;
+    this.framedDepth = 0;
   }
 
   get isFallback(): boolean {
@@ -281,7 +291,9 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
       z: cz,
     });
     this.fitSceneToWorld(world);
-    this.framedWorldKey = `${world.width}x${world.height}x${world.depth}`;
+    this.framedWidth = world.width;
+    this.framedHeight = world.height;
+    this.framedDepth = world.depth;
   }
 
   setCameraPose(pose: CameraPose): void {
@@ -371,11 +383,15 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     if (this.sceneContext && overlay.attach) {
       overlay.attach(this.sceneContext);
     }
+    overlay.setTerrainStyle?.(this.terrainStyle);
   }
 
   removeOverlay(overlay: VoxelSceneOverlay): void {
     if (!this.overlays.delete(overlay)) {
       return;
+    }
+    if (overlay === this.brushPreview) {
+      this.brushPreview = null;
     }
     overlay.dispose();
   }
@@ -391,6 +407,21 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     this.brushPreview?.setPreview(preview);
   }
 
+  getTerrainStyle(): TerrainStyle {
+    return this.terrainStyle;
+  }
+
+  setTerrainStyle(style: TerrainStyle): void {
+    if (this.disposed || this.terrainStyle === style) {
+      return;
+    }
+    this.terrainStyle = style;
+    this.chunkStore?.setTerrainStyle(style);
+    for (const overlay of this.overlays) {
+      overlay.setTerrainStyle?.(style);
+    }
+  }
+
   resize(width: number, height: number, dpr?: number): void {
     if (this.disposed) {
       return;
@@ -398,6 +429,13 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     const safeWidth = Math.max(1, Math.round(width));
     const safeHeight = Math.max(1, Math.round(height));
     const safeDpr = clamp(dpr ?? this.viewportDpr, 1, this.maxDpr);
+    if (
+      safeWidth === this.viewportWidth &&
+      safeHeight === this.viewportHeight &&
+      safeDpr === this.viewportDpr
+    ) {
+      return;
+    }
 
     this.viewportWidth = safeWidth;
     this.viewportHeight = safeHeight;
@@ -426,19 +464,34 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     }
     this.lastRenderMs = nowMs;
 
-    const worldKey = `${world.width}x${world.height}x${world.depth}`;
-    if (this.framedWorldKey === "") {
+    if (this.framedWidth === 0) {
       this.frameWorld(world);
-    } else if (this.framedWorldKey !== worldKey) {
+    } else if (
+      this.framedWidth !== world.width ||
+      this.framedHeight !== world.height ||
+      this.framedDepth !== world.depth
+    ) {
       this.fitSceneToWorld(world);
-      this.framedWorldKey = worldKey;
+      this.framedWidth = world.width;
+      this.framedHeight = world.height;
+      this.framedDepth = world.depth;
     }
 
     if (this.fallbackActive || this.contextLost || !this.webglRenderer || !this.scene) {
       return;
     }
 
-    this.chunkStore?.sync(world, this.elapsedSeconds);
+    this.environment?.updateShadowFocus(
+      this.cameraTarget.x,
+      this.cameraTarget.y,
+      this.cameraTarget.z,
+    );
+    const syncOpts = this.rebuildSyncScratch;
+    syncOpts.maxRebuilds = world.chunkSize >= 32 ? 6 : 16;
+    syncOpts.focusX = this.cameraTarget.x;
+    syncOpts.focusY = this.cameraTarget.y;
+    syncOpts.focusZ = this.cameraTarget.z;
+    this.chunkStore?.sync(world, this.elapsedSeconds, syncOpts);
 
     const clampedAlpha = clampAlpha(alpha);
     for (const overlay of this.overlays) {
@@ -526,8 +579,8 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     this.scene = scene;
     this.sceneContext = { scene, overlayRoot, camera: this.camera };
 
-    this.environment = new StudioEnvironment(scene, shadowMapSize);
-    this.chunkStore = new VoxelChunkGpuStore(scene, this.palette);
+    this.environment = new StudioEnvironment(scene, shadowMapSize, renderer);
+    this.chunkStore = new VoxelChunkGpuStore(scene, this.palette, this.terrainStyle);
 
     // Mount all built-in scene overlays through the uniform VoxelSceneOverlay lifecycle.
     this.addOverlay(new BuildPlateOverlay(DEFAULT_VOXEL_WORLD_WIDTH, DEFAULT_VOXEL_WORLD_DEPTH));
@@ -536,12 +589,6 @@ export class ThreeVoxelWorldRenderer implements VoxelWorldRenderer {
     const brushPreview = new BrushPreviewOverlay();
     this.brushPreview = brushPreview;
     this.addOverlay(brushPreview);
-
-    this.fitSceneToWorld({
-      width: DEFAULT_VOXEL_WORLD_WIDTH,
-      height: DEFAULT_VOXEL_WORLD_HEIGHT,
-      depth: DEFAULT_VOXEL_WORLD_DEPTH,
-    });
   }
 
   private fitSceneToWorld(world: WorldDimensions): void {

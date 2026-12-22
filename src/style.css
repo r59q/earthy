@@ -185,10 +185,9 @@ body {
   bottom: 12px;
   pointer-events: none;
   font-size: 0.75rem;
-  color: rgba(238, 242, 246, 0.62);
-  background: rgba(12, 15, 19, 0.64);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: rgba(238, 242, 246, 0.72);
+  background: rgba(15, 20, 27, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 999px;
   padding: 4px 10px;
 }
@@ -349,32 +348,6 @@ body {
   font: 600 0.78rem var(--font-mono);
 }
 
-@media (max-width: 720px) {
-  .top-bar {
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .app-shell {
-    padding: 10px 12px 12px;
-    gap: 10px;
-  }
-
-  .brand-subtitle,
-  .dock-divider {
-    display: none;
-  }
-
-  .stage-hint {
-    display: none;
-  }
-
-  .stats-pill {
-    font-size: 0.7rem;
-    padding: 5px 10px;
-  }
-}
-
 #sim-canvas:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
@@ -398,6 +371,37 @@ body {
   padding: 10px 14px;
   pointer-events: none;
   font: 600 0.8rem var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.drive-speed {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  min-width: 3.1ch;
+  line-height: 1;
+}
+
+#drive-speed {
+  color: var(--text-primary);
+  font-size: 1.95rem;
+  letter-spacing: -0.02em;
+}
+
+.drive-speed-unit {
+  margin-top: 3px;
+  color: var(--text-secondary);
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.drive-gauge-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 0;
+  background: var(--border-subtle);
 }
 
 #drive-gear {
@@ -420,10 +424,11 @@ body {
 }
 
 #rpm-bar {
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, var(--accent), #ff9538 78%, #ff5851 90%);
-  background-size: 124px;
-  transition: width 110ms linear;
+  clip-path: inset(0 100% 0 0);
+  transition: clip-path 110ms linear;
 }
 
 .drive-setup {
@@ -516,6 +521,27 @@ body {
 }
 
 @media (max-width: 720px) {
+  .top-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .app-shell {
+    padding: 10px 12px 12px;
+    gap: 10px;
+  }
+
+  .brand-subtitle,
+  .dock-divider,
+  .stage-hint {
+    display: none;
+  }
+
+  .stats-pill {
+    font-size: 0.7rem;
+    padding: 5px 10px;
+  }
+
   .drive-gauge,
   .drive-setup {
     top: 8px;
@@ -544,6 +570,10 @@ body {
     display: none;
   }
 
+  #drive-speed {
+    font-size: 1.45rem;
+  }
+
   #drive-gear {
     font-size: 1.5rem;
   }
@@ -551,10 +581,6 @@ body {
   .tachometer {
     width: 76px;
     margin-bottom: 0;
-  }
-
-  #rpm-bar {
-    background-size: 76px;
   }
 }
 

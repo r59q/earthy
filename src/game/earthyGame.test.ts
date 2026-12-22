@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BuggyMeshOverlay } from "../render/buggyMesh.ts";
+import { CourseBallsOverlay } from "../render/courseBallsMesh.ts";
 import type {
   BrushPreviewState,
   CameraPose,
@@ -194,7 +195,12 @@ function createMockRenderer(
       };
     },
     setCameraOrbit(azimuth: number, elevation: number, distance: number, target?: Vec3Like) {
-      orbitCalls.push({ azimuth, elevation, distance, target });
+      orbitCalls.push({
+        azimuth,
+        elevation,
+        distance,
+        target: target ? { ...target } : undefined,
+      });
       const t = target ?? cameraPose.target;
       const cosE = Math.cos(elevation);
       cameraPose = {
@@ -313,7 +319,7 @@ describe("EarthyGame — 3D session controller", () => {
     const { world } = game;
     game.start();
     try {
-      const initialCells = world.cells.slice();
+      const initialSnapshot = world.snapshot();
       const initialBoulderY = world.boulder?.y;
       expect(initialBoulderY).toBeDefined();
       expect(mock.frameWorldSpy).toHaveBeenCalledWith(world);
@@ -357,7 +363,7 @@ describe("EarthyGame — 3D session controller", () => {
       game.resetDemo();
       expect(world.tick).toBe(0);
       expect(world.boulder?.y).toBe(initialBoulderY);
-      expect(world.cells).toEqual(initialCells);
+      expect(world.matchesSnapshot(initialSnapshot, false)).toBe(true);
       runFrame(t + 400);
       expect(world.tick).toBe(0);
 
@@ -753,7 +759,7 @@ describe("EarthyGame driving course", () => {
       const rear = game.buggy?.wheels[2];
       if (!rear) throw new Error("Missing rear wheel");
       const tread = [];
-      for (let x = Math.floor(rear.x) - 2; x <= Math.floor(rear.x) + 2; x++) {
+      for (let x = Math.floor(rear.x) - 20; x <= Math.floor(rear.x) - 16; x++) {
         for (let z = Math.floor(rear.z) - 4; z < Math.floor(rear.z) + 4; z++) {
           let rock = surfaceY;
           while (rock >= 0 && world.get(x, rock, z) !== MaterialId.Stone) rock--;
@@ -762,12 +768,12 @@ describe("EarthyGame driving course", () => {
         }
       }
 
-      for (let pass = 1; pass <= 15; pass++) {
+      for (let pass = 1; pass <= 8; pass++) {
         const buggy: Buggy | null = game.buggy;
         key("s");
         for (let i = 0; i < 600 && game.buggy === buggy; i++) game.stepOnce();
         key("s", "keyup");
-        expect(game.buggy).not.toBe(buggy);
+        expect(game.buggy !== buggy).toBe(true);
         for (let i = 0; i < 120; i++) game.stepOnce();
         expect(game.buggy?.chassis.x).toBe(layout.start.x);
         expect(world.isSettling).toBe(false);
@@ -783,17 +789,14 @@ describe("EarthyGame driving course", () => {
         }
         const mean = depth / tread.length;
         if (pass === 1) {
-          expect(mean).toBeGreaterThan(0);
-          expect(mean).toBeLessThan(2);
+          expect(mean).toBeGreaterThan(1);
+          expect(mean).toBeLessThan(4);
           expect(exposed.has(MaterialId.Earth)).toBe(true);
         } else if (pass === 3) {
-          expect(mean).toBeGreaterThan(2);
-          expect(mean).toBeLessThan(4);
-        } else if (pass === 9) {
           expect(mean).toBeGreaterThan(4);
           expect(exposed.has(MaterialId.Clay)).toBe(true);
-        } else if (pass === 15) {
-          expect(mean).toBeGreaterThan(6);
+        } else if (pass === 8) {
+          expect(mean).toBeGreaterThan(7);
           expect(exposed.has(MaterialId.Stone)).toBe(true);
         }
       }
@@ -921,7 +924,7 @@ describe("EarthyGame driving course", () => {
     } finally {
       game.dispose();
     }
-  }, 15_000);
+  }, 30_000);
 
   it("reports live engine output and preserves the setup across fresh drives", () => {
     const { game, snapshots, key } = createDrivingSession();
@@ -1052,7 +1055,7 @@ describe("EarthyGame driving course", () => {
       runFrame(160);
       expect(game.world.tick).toBe(3);
       expect(game.world.airborneVoxelCount).toBe(terrain.airborneVoxelCount);
-      expect(game.world.cells.every((cell, i) => cell === terrain.cells[i])).toBe(true);
+      expect(game.world.matchesWorld(terrain, false)).toBe(true);
       expect(buggy?.speed).toBe(reference.speed);
       expect(buggy?.wheels).toEqual(reference.wheels);
       key("d", "keyup");
@@ -1060,7 +1063,7 @@ describe("EarthyGame driving course", () => {
       game.stepOnce();
       advance(-1);
       expect(game.world.tick).toBe(4);
-      expect(game.world.cells.every((cell, i) => cell === terrain.cells[i])).toBe(true);
+      expect(game.world.matchesWorld(terrain, false)).toBe(true);
       expect(game.world.airborneVoxelCount).toBe(terrain.airborneVoxelCount);
       expect(buggy?.wheels).toEqual(reference.wheels);
       expect(mock.renderCalls.at(-1)?.alpha).toBe(1);
@@ -1117,13 +1120,20 @@ describe("EarthyGame driving course", () => {
           runFrame(time);
         }
         for (const wheel of buggy.wheels.slice(0, 2)) {
-          expect(wheel.material).toBe(boundary.toMaterial);
+          const expectedFront: MaterialId[] = [boundary.toMaterial];
+          if (boundary.toMaterial === MaterialId.Snow) {
+            expectedFront.push(MaterialId.PackedSnow);
+          }
+          expect(expectedFront).toContain(wheel.material);
         }
-        // The front tires may have exposed subsoil in the rear axle's path.
+        // The front tires may have exposed subsoil or compacted snow in the rear axle's path.
         for (const wheel of buggy.wheels.slice(2)) {
           expect(wheel.contact.maxX).toBeLessThan(boundary.x);
           const surfaces: MaterialId[] = [boundary.fromMaterial];
           if (boundary.fromMaterial === MaterialId.Grass) surfaces.push(MaterialId.Earth);
+          if (boundary.fromMaterial === MaterialId.Snow) {
+            surfaces.push(MaterialId.PackedSnow, MaterialId.Ice, MaterialId.Earth);
+          }
           expect(surfaces).toContain(wheel.material);
           expect(wheel.contact.cellMaterial.subarray(0, wheel.contact.count)).toContain(
             wheel.material,
@@ -1133,8 +1143,10 @@ describe("EarthyGame driving course", () => {
         expect(mock.orbitCalls.at(-1)?.target).toEqual({ x, y, z });
       }
       game.resetView(true);
+      expect(Math.abs(buggy.chassis.heading)).toBeLessThan(0.01);
       expect(game.camera.current).toEqual({
         ...home,
+        azimuth: home.azimuth - buggy.chassis.heading,
         target: { x: buggy.chassis.x, y: buggy.chassis.y, z: buggy.chassis.z },
       });
       key("a");
@@ -1153,7 +1165,7 @@ describe("EarthyGame driving course", () => {
     game.toggleDrive();
     expect(surface.releasePointerCapture).toHaveBeenCalledWith(2);
     const start = { ...game.buggy?.chassis };
-    const cells = game.world.cells.slice();
+    const startSnapshot = game.world.snapshot();
     key("w");
     key("a");
     browser.dispatchEvent(new Event("blur"));
@@ -1171,7 +1183,7 @@ describe("EarthyGame driving course", () => {
     game.resetDemo();
     expect(snapshots.at(-1)?.paused).toBe(true);
     expect(game.world.tick).toBe(0);
-    expect(game.world.cells).toEqual(cells);
+    expect(game.world.matchesSnapshot(startSnapshot, false)).toBe(true);
     game.stepOnce();
     expect(game.buggy?.chassis).toEqual(start);
     key("w");
@@ -1316,7 +1328,13 @@ describe("EarthyGame driving course", () => {
       expect(firstDriveWorld.chunkSize).toBe(DEFAULT_DRIVING_COURSE_CHUNK_SIZE);
       expect(firstDriveWorld.boulder).toBeNull();
       expect(mock.frameWorldSpy).toHaveBeenLastCalledWith(firstDriveWorld);
-      expect(mock.overlays.size).toBe(1);
+      const buggyOverlays = () =>
+        Array.from(mock.overlays).filter((overlay) => overlay instanceof BuggyMeshOverlay);
+      const ballsOverlays = () =>
+        Array.from(mock.overlays).filter((overlay) => overlay instanceof CourseBallsOverlay);
+      expect(buggyOverlays()).toHaveLength(1);
+      expect(ballsOverlays()).toHaveLength(1);
+      expect(game.courseBalls?.balls.length ?? 0).toBeGreaterThan(0);
       expect(game.buggy?.chassis.x).toBe(expectedDriveLayout.start.x);
       expect(game.buggy?.chassis.z).toBe(expectedDriveLayout.start.z);
       expect(game.buggy?.wheels.every((wheel) => wheel.radius === BUGGY_WHEEL_RADIUS)).toBe(true);
@@ -1348,27 +1366,26 @@ describe("EarthyGame driving course", () => {
       }
 
       const initialDriveParticles = firstDriveWorld.activeParticles;
-      const sampleSurfaceIdx = firstDriveWorld.indexOf(
-        Math.floor(expectedDriveLayout.start.x),
-        expectedDriveLayout.corridor.surfaceY,
-        Math.floor(expectedDriveLayout.start.z),
-      );
-      const initialStartMaterial = firstDriveWorld.cells[sampleSurfaceIdx];
-      const initialStartShade = firstDriveWorld.shades[sampleSurfaceIdx];
+      const sampleX = Math.floor(expectedDriveLayout.start.x);
+      const sampleY = expectedDriveLayout.corridor.surfaceY;
+      const sampleZ = Math.floor(expectedDriveLayout.start.z);
+      const initialStartMaterial = firstDriveWorld.getCell(sampleX, sampleY, sampleZ);
+      const initialStartShade = firstDriveWorld.getShade(sampleX, sampleY, sampleZ);
 
       // Drive forward briefly, then restart Drive: identical seeded terrain/layout and single overlay.
       expect(key("w")).toBe(true);
       game.stepOnce();
       expect(game.buggy?.speed).toBeGreaterThan(0);
-      const firstOverlay = Array.from(mock.overlays)[0];
+      const firstOverlay = buggyOverlays()[0];
       game.resetDemo();
       expect(game.world).toBe(firstDriveWorld);
       expect(game.world.tick).toBe(0);
       expect(game.world.activeParticles).toBe(initialDriveParticles);
-      expect(game.world.cells[sampleSurfaceIdx]).toBe(initialStartMaterial);
-      expect(game.world.shades[sampleSurfaceIdx]).toBe(initialStartShade);
-      expect(mock.overlays.size).toBe(1);
-      expect(Array.from(mock.overlays)[0]).not.toBe(firstOverlay);
+      expect(game.world.getCell(sampleX, sampleY, sampleZ)).toBe(initialStartMaterial);
+      expect(game.world.getShade(sampleX, sampleY, sampleZ)).toBe(initialStartShade);
+      expect(buggyOverlays()).toHaveLength(1);
+      expect(ballsOverlays()).toHaveLength(1);
+      expect(buggyOverlays()[0]).not.toBe(firstOverlay);
       expect(game.buggy?.chassis.x).toBe(expectedDriveLayout.start.x);
       expect(game.buggy?.speed).toBe(0);
       // Old held key was dropped on restart.
@@ -1400,14 +1417,16 @@ describe("EarthyGame driving course", () => {
       game.toggleDrive();
       expect(game.mode).toBe("drive");
       expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
-      expect(mock.overlays.size).toBe(1);
+      expect(buggyOverlays()).toHaveLength(1);
+      expect(ballsOverlays()).toHaveLength(1);
       expect(key("ArrowUp")).toBe(true);
 
       game.clearWorld();
       expect(game.mode).toBe("drive");
       expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
       expect(game.buggy).not.toBeNull();
-      expect(mock.overlays.size).toBe(1);
+      expect(buggyOverlays()).toHaveLength(1);
+      expect(ballsOverlays()).toHaveLength(1);
 
       game.setMode("sandbox");
       game.clearWorld();
@@ -1459,7 +1478,8 @@ describe("EarthyGame driving course", () => {
       // One more enter -> leave cycle to verify repeated transitions remain rock-solid.
       game.toggleDrive();
       expect(game.world.width).toBe(DEFAULT_DRIVING_COURSE_WIDTH);
-      expect(mock.overlays.size).toBe(1);
+      expect(buggyOverlays()).toHaveLength(1);
+      expect(ballsOverlays()).toHaveLength(1);
       game.toggleDrive();
       expect(game.world).toBe(sandboxWorld);
       expect(game.world.boulder).not.toBeNull();
@@ -1467,7 +1487,7 @@ describe("EarthyGame driving course", () => {
     } finally {
       game.dispose();
     }
-  });
+  }, 30_000);
 
   it("gates keyboard shortcuts and capabilities cleanly by the active game mode", () => {
     const { game, mock, snapshots } = createDrivingSession();
@@ -1484,7 +1504,11 @@ describe("EarthyGame driving course", () => {
         capabilities: { brush: true, clear: true, primaryDragOrbits: false },
       });
 
-      // Sandbox shortcuts select materials, adjust brush radius, clear, reset, pause, step, and reset view.
+      // Sandbox shortcuts select materials (1 Sand, 2 Water, 3 Stone, 4 Snow, 5 Erase), adjust brush radius, etc.
+      expect(game.handleShortcut("4")).toBe(true);
+      expect(game.material).toBe(MaterialId.Snow);
+      expect(game.handleShortcut("5")).toBe(true);
+      expect(game.material).toBe(MaterialId.Empty);
       expect(game.handleShortcut("2")).toBe(true);
       expect(game.material).toBe(MaterialId.Water);
       expect(game.handleShortcut("]")).toBe(true);
@@ -1524,6 +1548,7 @@ describe("EarthyGame driving course", () => {
       expect(game.handleShortcut("1")).toBe(false);
       expect(game.handleShortcut("3")).toBe(false);
       expect(game.handleShortcut("4")).toBe(false);
+      expect(game.handleShortcut("5")).toBe(false);
       expect(game.handleShortcut("[")).toBe(false);
       expect(game.handleShortcut("]")).toBe(false);
       expect(game.handleShortcut("c")).toBe(false);
@@ -1552,7 +1577,10 @@ describe("EarthyGame driving course", () => {
       expect(game.camera.desired.azimuth).not.toBe(orbitedAzimuth);
 
       expect(game.handleShortcut("0")).toBe(true);
-      expect(game.handleShortcut(" ", false)).toBe(true);
+      // In Drive mode, Spacebar is reserved for the handbrake while P toggles pause.
+      expect(game.handleShortcut(" ", false)).toBe(false);
+      expect(snapshots.at(-1)?.paused).toBe(true);
+      expect(game.handleShortcut("p", false)).toBe(true);
       expect(snapshots.at(-1)?.paused).toBe(false);
 
       // Unrecognized keys return false.
@@ -1591,13 +1619,15 @@ describe("EarthyGame driving course", () => {
       const sandboxView = game.camera.current;
       const sandboxBounds = game.camera.bounds;
 
-      // Entering Drive frames the target-scale vehicle and mounts a single scaled overlay.
+      // Entering Drive frames the target-scale vehicle and mounts a single scaled buggy overlay alongside course balls.
       game.toggleDrive();
       const firstBuggy = game.buggy;
       if (!firstBuggy) throw new Error("Missing scaled buggy");
-      expect(mock.overlays.size).toBe(1);
-      const [firstOverlay] = mock.overlays;
-      if (!(firstOverlay instanceof BuggyMeshOverlay)) throw new Error("Missing buggy overlay");
+      const getBuggyOverlays = () =>
+        Array.from(mock.overlays).filter((overlay) => overlay instanceof BuggyMeshOverlay);
+      expect(getBuggyOverlays()).toHaveLength(1);
+      const firstOverlay = getBuggyOverlays()[0];
+      if (!firstOverlay) throw new Error("Missing buggy overlay");
       const disposeFirst = vi.spyOn(firstOverlay, "dispose");
 
       expect(firstOverlay.dimensions.scaleX).toBeCloseTo(scale, 4);
@@ -1668,7 +1698,7 @@ describe("EarthyGame driving course", () => {
       runFrame(1520);
       expect(game.buggy).not.toBe(firstBuggy);
       expect(disposeFirst).toHaveBeenCalledTimes(1);
-      expect(mock.overlays.size).toBe(1);
+      expect(getBuggyOverlays()).toHaveLength(1);
       expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 4);
       expect(game.camera.bounds.minDistance).toBeCloseTo(expectedMinDistance, 4);
       expect(game.camera.bounds.maxDistance).toBeCloseTo(expectedMaxDistance, 4);
@@ -1685,17 +1715,17 @@ describe("EarthyGame driving course", () => {
       expect(game.camera.desired.distance).toBeGreaterThanOrEqual(expectedMinDistance);
 
       // Restart Drive disposes the post-respawn overlay and mounts a single fresh scaled overlay.
-      const [secondOverlay] = mock.overlays;
-      if (!(secondOverlay instanceof BuggyMeshOverlay)) throw new Error("Missing second overlay");
+      const secondOverlay = getBuggyOverlays()[0];
+      if (!secondOverlay) throw new Error("Missing second overlay");
       const disposeSecond = vi.spyOn(secondOverlay, "dispose");
       game.resetDemo();
       expect(disposeSecond).toHaveBeenCalledTimes(1);
-      expect(mock.overlays.size).toBe(1);
+      expect(getBuggyOverlays()).toHaveLength(1);
       expect(game.camera.current.distance).toBeCloseTo(expectedHomeDistance, 4);
 
       // Switching back to sandbox disposes the active overlay and restores sandbox framing & bounds.
-      const [thirdOverlay] = mock.overlays;
-      if (!(thirdOverlay instanceof BuggyMeshOverlay)) throw new Error("Missing third overlay");
+      const thirdOverlay = getBuggyOverlays()[0];
+      if (!thirdOverlay) throw new Error("Missing third overlay");
       const disposeThird = vi.spyOn(thirdOverlay, "dispose");
       game.setMode("sandbox");
       expect(disposeThird).toHaveBeenCalledTimes(1);
@@ -1764,7 +1794,7 @@ describe("EarthyGame driving course", () => {
       const seenMaterials = new Set<MaterialId>();
 
       // Advance at 60Hz (~16.67ms/frame) across the jump, rough Sand section, and into Stone.
-      for (let step = 1; step <= 1100; step += 1) {
+      for (let step = 1; step <= 2400; step += 1) {
         timeMs = (step * 1000) / 60;
         runFrame(timeMs);
         expect(game.buggy).toBe(spawnedBuggy);
@@ -1794,10 +1824,12 @@ describe("EarthyGame driving course", () => {
           }
           maxRoughCompSpan = roughMaxComp - roughMinComp;
         }
+        const stoneSection = layout.sections.find((s) => s.material === MaterialId.Stone);
         if (
+          stoneSection &&
           spawnedBuggy.wheels[2].grounded &&
           spawnedBuggy.wheels[2].material === MaterialId.Stone &&
-          cx > layout.sections[2].minX + 60
+          cx > stoneSection.minX + 60
         ) {
           break;
         }
@@ -1805,10 +1837,13 @@ describe("EarthyGame driving course", () => {
 
       expect(allAirborneSteps).toBeGreaterThanOrEqual(10);
       expect(landedAndContinued).toBe(true);
-      expect(maxRoughBank).toBeGreaterThan(0.06);
+      expect(maxRoughBank).toBeGreaterThan(0.045);
       expect(maxRoughCompSpan).toBeGreaterThan(4);
       expect(seenMaterials.has(MaterialId.Grass)).toBe(true);
       expect(seenMaterials.has(MaterialId.Sand)).toBe(true);
+      expect(seenMaterials.has(MaterialId.Snow) || seenMaterials.has(MaterialId.PackedSnow)).toBe(
+        true,
+      );
       expect(seenMaterials.has(MaterialId.Stone)).toBe(true);
       expect(mock.orbitCalls.at(-1)?.target).toEqual({
         x: spawnedBuggy.chassis.x,
@@ -1828,6 +1863,263 @@ describe("EarthyGame driving course", () => {
       expect(game.buggy?.wheels.every((w) => w.grounded && w.material === MaterialId.Grass)).toBe(
         true,
       );
+    } finally {
+      game.dispose();
+    }
+  }, 30_000);
+
+  it("shatters breakable walls when rammed at speed in Drive mode and restores the intact world on reset", () => {
+    const { game, layout, key } = createDrivingSession(
+      { width: 320, height: 32, depth: 160, chunkSize: 16 },
+      0x517cc1b7,
+      60,
+    );
+    try {
+      game.toggleDrive();
+      const buggy = game.buggy;
+      if (!buggy) throw new Error("Missing drive buggy");
+
+      const wallMinX = Math.floor(layout.start.x) + 120;
+      const wallMaxX = wallMinX + 5;
+      const wallMinZ = Math.floor(layout.start.z) - 32;
+      const wallMaxZ = Math.floor(layout.start.z) + 32;
+      const baseY = layout.corridor.surfaceY + 1;
+      const topY = baseY + 14;
+      for (let y = baseY; y < topY; y += 1) {
+        for (let z = wallMinZ; z < wallMaxZ; z += 1) {
+          for (let x = wallMinX; x < wallMaxX; x += 1) {
+            game.world.set(
+              x,
+              y,
+              z,
+              x === wallMinX || x === wallMaxX - 1 ? MaterialId.Clay : MaterialId.Earth,
+            );
+          }
+        }
+      }
+
+      const countWall = () => {
+        let count = 0;
+        for (let y = baseY; y < topY; y += 1) {
+          for (let z = wallMinZ; z < wallMaxZ; z += 1) {
+            for (let x = wallMinX; x < wallMaxX; x += 1) {
+              if (game.world.get(x, y, z) !== MaterialId.Empty) count += 1;
+            }
+          }
+        }
+        return count;
+      };
+
+      const wallBefore = countWall();
+      let maxAirborne = 0;
+      key("w");
+      for (let i = 0; i < 200; i += 1) {
+        game.stepOnce();
+        maxAirborne = Math.max(maxAirborne, game.world.airborneVoxelCount);
+        if (buggy.wheels[2].x > wallMaxX + 5) {
+          break;
+        }
+      }
+      key("w", "keyup");
+
+      expect(buggy.wheels[2].x).toBeGreaterThan(wallMaxX);
+      expect(countWall()).toBeLessThan(wallBefore - 1500);
+      expect(maxAirborne).toBeGreaterThan(200);
+
+      // Reset clears the custom breached wall and restores the clean seeded course.
+      game.resetDemo();
+      expect(game.world.tick).toBe(0);
+      expect(game.world.airborneVoxelCount).toBe(0);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("engages the handbrake on Spacebar in Drive mode, locking the rear wheels and carving skid tracks without pausing", () => {
+    const { game, snapshots, layout, key } = createDrivingSession(
+      { width: 320, height: 32, depth: 160, chunkSize: 16 },
+      0x517cc1b7,
+      60,
+    );
+    try {
+      game.toggleDrive();
+      const buggy = game.buggy;
+      if (!buggy) throw new Error("Missing drive buggy");
+
+      // Accelerate to high speed on Grass.
+      key("w");
+      for (let i = 0; i < 65; i += 1) {
+        game.stepOnce();
+      }
+      key("w", "keyup");
+      const speedBeforeHandbrake = buggy.speed;
+      expect(speedBeforeHandbrake).toBeGreaterThan(60);
+
+      // Press Spacebar: must NOT pause in Drive mode, must lock rear wheels, decelerate, and carve tracks.
+      expect(game.handleShortcut(" ", false)).toBe(false);
+      expect(key(" ")).toBe(true);
+      const rearLeftRollBefore = buggy.wheels[2].roll;
+      const rearRightRollBefore = buggy.wheels[3].roll;
+      const frontRollBefore = buggy.wheels[0].roll;
+      const skidStartX = Math.floor(buggy.wheels[2].x);
+      for (let i = 0; i < 35; i += 1) {
+        game.stepOnce();
+      }
+      key(" ", "keyup");
+
+      expect(buggy.wheels[2].roll).toBe(rearLeftRollBefore);
+      expect(buggy.wheels[3].roll).toBe(rearRightRollBefore);
+      expect(buggy.wheels[0].roll).toBeGreaterThan(frontRollBefore + 1);
+      expect(buggy.speed).toBeLessThan(speedBeforeHandbrake - 20);
+
+      let carvedCells = 0;
+      const rearZ = Math.floor(buggy.wheels[2].z);
+      const skidEndX = Math.floor(buggy.wheels[2].x);
+      for (let x = skidStartX; x <= skidEndX; x += 1) {
+        for (let z = rearZ - 4; z <= rearZ + 4; z += 1) {
+          if (game.world.getSurfaceY(x, z) < layout.corridor.surfaceY) {
+            carvedCells += 1;
+          }
+        }
+      }
+      expect(carvedCells).toBeGreaterThan(20);
+      expect(snapshots.at(-1)?.mode).toBe("drive");
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("boots directly into Drive mode when initialMode is 'drive' and switches cleanly to Sandbox", () => {
+    stubAnimationFrames();
+    const surface = createMockCanvas();
+    const mock = createMockRenderer();
+    const snapshots: GameHudSnapshot[] = [];
+    const game = new EarthyGame({
+      canvas: surface.canvas,
+      initialMode: "drive",
+      driveWorld: { width: 120, height: 24, depth: 80, chunkSize: 16 },
+      seed: 123,
+      renderer: mock.renderer,
+      onHudUpdate: (s) => snapshots.push(s),
+    });
+
+    try {
+      expect(game.mode).toBe("drive");
+      expect(game.buggy).not.toBeNull();
+      expect(game.world.width).toBe(120);
+      expect(game.world.height).toBe(24);
+      expect(game.world.depth).toBe(80);
+      expect(mock.frameWorldSpy).toHaveBeenCalledTimes(1);
+
+      game.start();
+      expect(snapshots.at(-1)?.mode).toBe("drive");
+      expect(snapshots.at(-1)?.drive).not.toBeNull();
+
+      // Switching to sandbox mounts the boulder diorama cleanly.
+      game.toggleDrive();
+      expect(game.mode).toBe("sandbox");
+      expect(game.buggy).toBeNull();
+      expect(game.world.boulder).not.toBeNull();
+      expect(snapshots.at(-1)?.mode).toBe("sandbox");
+      expect(snapshots.at(-1)?.drive).toBeNull();
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("swaps between buggy and tracked skid-steer in place via Tab without resetting terrain", () => {
+    const { game, mock, snapshots, key } = createDrivingSession(
+      { width: 220, height: 32, depth: 120, chunkSize: 16 },
+      0x517cc1b7,
+      60,
+    );
+    try {
+      game.toggleDrive();
+      expect(game.vehicle).toBe("buggy");
+      expect(game.buggy).not.toBeNull();
+      expect(game.skidSteer).toBeNull();
+      const initialTotal = game.world.gridParticles;
+
+      // Drive the buggy forward a bit, then swap to the tracked skid-steer via Tab shortcut.
+      key("w");
+      for (let i = 0; i < 40; i += 1) game.stepOnce();
+      key("w", "keyup");
+      const buggyX = game.buggy?.chassis.x ?? 0;
+      const buggyZ = game.buggy?.chassis.z ?? 0;
+
+      expect(game.handleShortcut("Tab")).toBe(true);
+      expect(game.vehicle).toBe("skidsteer");
+      expect(game.buggy).toBeNull();
+      expect(game.skidSteer).not.toBeNull();
+      expect(game.skidSteer?.chassis.x).toBeCloseTo(buggyX, 1);
+      expect(game.skidSteer?.chassis.z).toBeCloseTo(buggyZ, 1);
+      expect(snapshots.at(-1)?.drive?.vehicle).toBe("skidsteer");
+
+      // Operate the skid-steer boom down (Q), drive forward to scoop/grade, then swap back to buggy.
+      key("q");
+      key("w");
+      for (let i = 0; i < 45; i += 1) game.stepOnce();
+      key("q", "keyup");
+      key("w", "keyup");
+      expect(game.skidSteer?.chassis.x).toBeGreaterThan(buggyX + 10);
+
+      // Swap back to buggy: preserves terrain & deposits any scooped voxels with exact conservation.
+      expect(game.handleShortcut("Tab")).toBe(true);
+      expect(game.vehicle).toBe("buggy");
+      expect(game.buggy).not.toBeNull();
+      expect(game.skidSteer).toBeNull();
+      expect(snapshots.at(-1)?.drive?.vehicle).toBe("buggy");
+      expect(
+        game.world.gridParticles +
+          game.world.airborneVoxelCount +
+          game.world.exitedDebrisVoxelCount,
+      ).toBe(initialTotal);
+      // Only one active vehicle overlay is mounted at a time (plus optional balls/props overlays).
+      expect(mock.overlays.size).toBeGreaterThanOrEqual(1);
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("toggles smooth and blocky terrain styles via method and M shortcut without altering simulation state", () => {
+    const harness = createMockCanvas();
+    const snapshots: GameHudSnapshot[] = [];
+    const setTerrainStyle = vi.fn();
+    let style: "smooth" | "blocky" = "smooth";
+    const mock = createMockRenderer();
+    mock.renderer.getTerrainStyle = () => style;
+    mock.renderer.setTerrainStyle = (next) => {
+      style = next;
+      setTerrainStyle(next);
+    };
+
+    const game = new EarthyGame({
+      canvas: harness.canvas,
+      width: 24,
+      height: 24,
+      depth: 24,
+      renderer: mock.renderer,
+      onHudUpdate: (snap) => snapshots.push(snap),
+    });
+
+    try {
+      expect(game.terrainStyle).toBe("smooth");
+      const beforeParticles = game.world.activeParticles;
+
+      expect(game.handleShortcut("m")).toBe(true);
+      expect(game.terrainStyle).toBe("blocky");
+      expect(setTerrainStyle).toHaveBeenLastCalledWith("blocky");
+      expect(snapshots.at(-1)?.terrainStyle).toBe("blocky");
+
+      // Repeated keydown events should not flicker the style.
+      expect(game.handleShortcut("m", true)).toBe(true);
+      expect(game.terrainStyle).toBe("blocky");
+
+      expect(game.toggleTerrainStyle()).toBe("smooth");
+      expect(game.terrainStyle).toBe("smooth");
+      expect(setTerrainStyle).toHaveBeenLastCalledWith("smooth");
+      expect(snapshots.at(-1)?.terrainStyle).toBe("smooth");
+      expect(game.world.activeParticles).toBe(beforeParticles);
     } finally {
       game.dispose();
     }

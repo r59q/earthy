@@ -21,6 +21,7 @@ import { createDynamicInstancedAttribute, markAttributeUploadRange } from "./buf
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import type {
   MutableVoxelRendererStats,
+  TerrainStyle,
   VoxelSceneContext,
   VoxelSceneOverlay,
 } from "./voxelRenderer.ts";
@@ -350,7 +351,7 @@ export function packDustInstances(
 interface InstancedDebrisLayer {
   readonly mesh: THREE.InstancedMesh;
   readonly geometry: THREE.BufferGeometry;
-  readonly material: THREE.MeshStandardMaterial;
+  readonly material: THREE.Material;
   readonly colorAttr: THREE.InstancedBufferAttribute;
   readonly capacity: number;
   activeCount: number;
@@ -359,7 +360,7 @@ interface InstancedDebrisLayer {
 function createDebrisLayer(
   name: string,
   geometry: THREE.BufferGeometry,
-  material: THREE.MeshStandardMaterial,
+  material: THREE.Material,
   capacity: number,
   castShadow: boolean,
   receiveShadow: boolean,
@@ -403,14 +404,48 @@ function syncDebrisLayer(layer: InstancedDebrisLayer, instanceCount: number): vo
   markAttributeUploadRange(layer.colorAttr, instanceCount * 3);
 }
 
-function disposeDebrisLayer(layer: InstancedDebrisLayer): void {
+function disposeDebrisLayer(layer: InstancedDebrisLayer, disposeSharedResources = true): void {
   layer.activeCount = 0;
   layer.mesh.count = 0;
   layer.mesh.visible = false;
   layer.mesh.parent?.remove(layer.mesh);
   layer.mesh.dispose();
-  layer.geometry.dispose();
-  layer.material.dispose();
+  if (disposeSharedResources) {
+    layer.geometry.dispose();
+    layer.material.dispose();
+  }
+}
+
+/**
+ * Create a smooth, organically sculpted rounded dirt-clod / pebble geometry (`~unit voxel volume`)
+ * used for airborne clods and ejecta sprays in `"smooth"` terrain mode so particles visually match
+ * the smoothed terrain and scooped bucket mounds instead of sharp cubes.
+ */
+function createOrganicClodGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.IcosahedronGeometry(0.62, 1);
+  const pos = geo.getAttribute("position") as THREE.BufferAttribute;
+  const arr = pos.array as Float32Array;
+  for (let i = 0; i < pos.count; i += 1) {
+    const o = i * 3;
+    const x = arr[o] ?? 0;
+    const y = arr[o + 1] ?? 0;
+    const z = arr[o + 2] ?? 0;
+    const invLen = 1 / Math.max(1e-6, Math.hypot(x, y, z));
+    const nx = x * invLen;
+    const ny = y * invLen;
+    const nz = z * invLen;
+    // Gentle deterministic lumpiness so clods look like natural soil/snow/gravel chunks.
+    const lump =
+      1.0 +
+      Math.sin(nx * 3.7 + ny * 2.9) * Math.cos(nz * 3.3 - nx * 2.1) * 0.1 +
+      Math.sin(ny * 5.1 - nz * 4.3) * 0.05;
+    arr[o] = x * lump * 1.04;
+    arr[o + 1] = y * lump * 0.96;
+    arr[o + 2] = z * lump * 1.01;
+  }
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
 }
 
 /**
@@ -420,21 +455,36 @@ function disposeDebrisLayer(layer: InstancedDebrisLayer): void {
  */
 export class VoxelDebrisOverlay implements VoxelSceneOverlay {
   private readonly palette: MaterialRenderPalette;
+  private readonly sharedBoxGeometry: THREE.BoxGeometry;
+  private readonly sharedSmoothGeometry: THREE.BufferGeometry;
+  private readonly ejectaSmoothGeometry: THREE.BufferGeometry;
+  private readonly sharedBoxMaterial: THREE.MeshStandardMaterial;
   private readonly clodLayer: InstancedDebrisLayer;
   private readonly ejectaLayer: InstancedDebrisLayer;
   private readonly dustLayer: InstancedDebrisLayer;
+  private terrainStyle: TerrainStyle = "smooth";
+  private lastWorld: VoxelWorld | null = null;
+  private lastTick = -1;
+  private lastAlpha = -1;
+  private lastClodCount = -1;
+  private lastEjectaCount = -1;
+  private lastDustCount = -1;
   private disposed = false;
 
   constructor(palette: MaterialRenderPalette = DEFAULT_MATERIAL_PALETTE) {
     this.palette = palette;
+    this.sharedBoxGeometry = new THREE.BoxGeometry(1, 1, 1);
+    this.sharedSmoothGeometry = createOrganicClodGeometry();
+    this.ejectaSmoothGeometry = new THREE.IcosahedronGeometry(0.6, 0);
+    this.sharedBoxMaterial = new THREE.MeshStandardMaterial({
+      roughness: 0.89,
+      metalness: 0.0,
+    });
 
     this.clodLayer = createDebrisLayer(
       "voxel-clods",
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({
-        roughness: 0.91,
-        metalness: 0.0,
-      }),
+      this.sharedSmoothGeometry,
+      this.sharedBoxMaterial,
       MAX_CLOD_VOXEL_INSTANCES,
       true,
       true,
@@ -443,13 +493,10 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
 
     this.ejectaLayer = createDebrisLayer(
       "voxel-ejecta",
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({
-        roughness: 0.91,
-        metalness: 0.0,
-      }),
+      this.ejectaSmoothGeometry,
+      this.sharedBoxMaterial,
       MAX_VOXEL_EJECTA,
-      true,
+      false,
       true,
       0,
     );
@@ -457,16 +504,14 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
     this.dustLayer = createDebrisLayer(
       "voxel-dust",
       new THREE.IcosahedronGeometry(0.55, 0),
-      new THREE.MeshStandardMaterial({
-        roughness: 0.98,
-        metalness: 0.0,
+      new THREE.MeshLambertMaterial({
         transparent: true,
         opacity: 0.65,
         depthWrite: false,
       }),
       MAX_VOXEL_DUST,
       false,
-      true,
+      false,
       2,
     );
   }
@@ -511,14 +556,44 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
     }
   }
 
+  setTerrainStyle(style: TerrainStyle): void {
+    if (this.disposed || this.terrainStyle === style) {
+      return;
+    }
+    this.terrainStyle = style;
+    this.clodLayer.mesh.geometry =
+      style === "smooth" ? this.sharedSmoothGeometry : this.sharedBoxGeometry;
+    this.ejectaLayer.mesh.geometry =
+      style === "smooth" ? this.ejectaSmoothGeometry : this.sharedBoxGeometry;
+  }
+
   update(world: VoxelWorld, alpha: number, _elapsedSeconds = 0): void {
     if (this.disposed) {
       return;
     }
 
     const t = clampAlpha(alpha);
-
     const clods = world.clods;
+    const ejecta = world.ejecta;
+    const dust = world.dust;
+
+    if (
+      world === this.lastWorld &&
+      world.tick === this.lastTick &&
+      t === this.lastAlpha &&
+      clods.count === this.lastClodCount &&
+      ejecta.count === this.lastEjectaCount &&
+      dust.count === this.lastDustCount
+    ) {
+      return;
+    }
+    this.lastWorld = world;
+    this.lastTick = world.tick;
+    this.lastAlpha = t;
+    this.lastClodCount = clods.count;
+    this.lastEjectaCount = ejecta.count;
+    this.lastDustCount = dust.count;
+
     const clodInstances =
       clods.count > 0
         ? packClodInstances(
@@ -532,7 +607,6 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
         : 0;
     syncDebrisLayer(this.clodLayer, clodInstances);
 
-    const ejecta = world.ejecta;
     const ejectaInstances =
       ejecta.count > 0
         ? packEjectaInstances(
@@ -546,7 +620,6 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
         : 0;
     syncDebrisLayer(this.ejectaLayer, ejectaInstances);
 
-    const dust = world.dust;
     const dustInstances =
       dust.count > 0
         ? packDustInstances(
@@ -572,8 +645,12 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
       return;
     }
     this.disposed = true;
-    disposeDebrisLayer(this.clodLayer);
-    disposeDebrisLayer(this.ejectaLayer);
+    disposeDebrisLayer(this.clodLayer, false);
+    disposeDebrisLayer(this.ejectaLayer, false);
+    this.sharedBoxGeometry.dispose();
+    this.sharedSmoothGeometry.dispose();
+    this.ejectaSmoothGeometry.dispose();
+    this.sharedBoxMaterial.dispose();
     disposeDebrisLayer(this.dustLayer);
   }
 }

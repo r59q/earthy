@@ -24,7 +24,8 @@ describe("buggy drivetrain", () => {
       expect(engine.power).toBeCloseTo((engine.torque * engine.rpm) / 7121);
       expect(engine.power).toBeLessThanOrEqual(buggy.tuning.horsepower + 1e-6);
     }
-    expect([...gears]).toEqual([1, 2, 3, 4]);
+    expect([...gears]).toEqual([1, 2, 3, 4, 5]);
+    expect(buggy.speed).toBeGreaterThan(150);
     for (let tick = 0; tick < 90; tick++) buggy.step({ ...drive, brake: 1 });
     expect(engine.gear).toBe(1);
     expect(engine.rpm).toBeCloseTo(950);
@@ -89,5 +90,80 @@ describe("buggy drivetrain", () => {
     expect(buggy.wheels[0].rollingSpeed).toBeGreaterThan(buggy.wheels[1].rollingSpeed);
     expect(durations.length).toBeGreaterThan(1);
     expect(durations.reduce((sum, dt) => sum + dt, 0)).toBeCloseTo(0.25);
+  });
+
+  it("keeps airborne wheel momentum and ties driven wheels to engine, brakes, 2WD/4WD, and clutch", () => {
+    const airborne = { getSurfaceY: () => -1, get: () => MaterialId.Empty };
+
+    // 1. 4WD airborne buggy keeps takeoff momentum, accelerates under throttle, slows under engine braking, and stops under brakes.
+    const awd = new Buggy(airborne, { x: 0, y: 80, z: 0, heading: 0 });
+    awd.drivetrain.gear = 3;
+    for (const wheel of awd.wheels) {
+      wheel.spin = 8;
+    }
+    const rollBefore = awd.wheels[0].roll;
+    awd.step({ throttle: 0, brake: 0, steer: 0 });
+    expect(awd.wheels.every((w) => !w.grounded)).toBe(true);
+    expect(awd.wheels[0].spin).toBeGreaterThan(7);
+    expect(awd.wheels[0].roll).toBeGreaterThan(rollBefore);
+
+    // Flooring throttle in midair spins up all four driven wheels toward 3rd-gear redline and revs the engine.
+    const spinBeforeThrottle = awd.wheels[0].spin;
+    for (let t = 0; t < 20; t += 1) {
+      awd.step({ throttle: 1, brake: 0, steer: 0 });
+    }
+    expect(awd.wheels.every((w) => w.spin > spinBeforeThrottle + 2)).toBe(true);
+    expect(awd.drivetrain.rpm).toBeGreaterThan(4500);
+
+    // Hydraulic braking in midair stops all spinning wheels cleanly.
+    for (let t = 0; t < 35; t += 1) {
+      awd.step({ throttle: 0, brake: 1, steer: 0 });
+    }
+    expect(awd.wheels.every((w) => w.spin === 0)).toBe(true);
+
+    // 2. RWD (2WD rear) only drives and engine-brakes rear wheels in the air; front wheels coast freely on inertia.
+    const rwd = new Buggy(airborne, { x: 0, y: 80, z: 0, heading: 0 });
+    rwd.drivetrain.driveLayout = "rwd";
+    rwd.drivetrain.gear = 3;
+    for (const wheel of rwd.wheels) {
+      wheel.spin = 8;
+    }
+    for (let t = 0; t < 20; t += 1) {
+      rwd.step({ throttle: 1, brake: 0, steer: 0 });
+    }
+    expect(rwd.wheels[2].spin).toBeGreaterThan(11);
+    expect(rwd.wheels[3].spin).toBeGreaterThan(11);
+    // Undriven front wheels were NOT sped up by throttle; they coast gently under bearing drag.
+    expect(rwd.wheels[0].spin).toBeLessThan(8);
+    expect(rwd.wheels[0].spin).toBeGreaterThan(6.5);
+
+    // Off-throttle engine braking slows driven rear wheels faster than free-coasting front wheels.
+    for (const wheel of rwd.wheels) {
+      wheel.spin = 12;
+    }
+    for (let t = 0; t < 30; t += 1) {
+      rwd.step({ throttle: 0, brake: 0, steer: 0 });
+    }
+    expect(rwd.wheels[2].spin).toBeLessThan(rwd.wheels[0].spin - 2);
+
+    // 3. Disengaging the clutch (`clutch: 0`) decouples the engine from driven wheels both in air and on ground.
+    const clutched = new Buggy(airborne, { x: 0, y: 80, z: 0, heading: 0 });
+    clutched.drivetrain.gear = 3;
+    for (const wheel of clutched.wheels) {
+      wheel.spin = 8;
+    }
+    for (let t = 0; t < 20; t += 1) {
+      clutched.step({ throttle: 1, brake: 0, steer: 0, clutch: 0 });
+    }
+    // Engine revs freely toward redline while wheels coast purely on inertia.
+    expect(clutched.drivetrain.rpm).toBeGreaterThan(5500);
+    expect(clutched.wheels[0].spin).toBeLessThan(8);
+    expect(clutched.wheels[0].spin).toBeGreaterThan(6.5);
+
+    // Grounded with clutch disengaged delivers zero drive thrust to the chassis.
+    const groundedClutched = onSurface();
+    groundedClutched.step({ throttle: 1, brake: 0, steer: 0, clutch: 0 });
+    expect(groundedClutched.speed).toBe(0);
+    expect(groundedClutched.drivetrain.rpm).toBeGreaterThan(1200);
   });
 });

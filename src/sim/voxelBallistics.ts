@@ -11,8 +11,7 @@ export interface BallisticRng {
 
 /** Minimal voxel grid contract used by substep ballistic sweeps. */
 export interface BallisticSweepGrid extends WorldDimensions {
-  readonly cells: Readonly<Uint8Array>;
-  indexOf(x: number, y: number, z: number): number;
+  getCell(x: number, y: number, z: number): MaterialId;
 }
 
 /** Mutable scratch target for {@link computeRadialDirection}. */
@@ -437,7 +436,7 @@ export function sweepBallisticParticle(
         return "out_of_bounds";
       }
 
-      const hitSolid = grid.cells[grid.indexOf(cellX, cellY, cellZ)] !== MaterialId.Empty;
+      const hitSolid = grid.getCell(cellX, cellY, cellZ) !== MaterialId.Empty;
       if (hitSolid) {
         out.outcome = "hit_solid";
         out.x = prevX;

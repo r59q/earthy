@@ -17,6 +17,31 @@ const EJECTA_POWDER_BASE_SCALE = 0.64;
 const EJECTA_POWDER_SHADE_STEP = 0.03;
 const EJECTA_LIQUID_BASE_SCALE = 0.58;
 const EJECTA_LIQUID_SHADE_STEP = 0.03;
+const DEFAULT_OPAQUE_ROUGHNESS = 0.91;
+
+/**
+ * Renderer-side physical surface roughness per material key (0 = mirror glossy, 1 = matte).
+ * Kept strictly in `src/render/` so simulation specs remain renderer-agnostic.
+ */
+const MATERIAL_ROUGHNESS_BY_KEY: Readonly<Record<string, number>> = {
+  grass: 0.94,
+  earth: 0.92,
+  sand: 0.88,
+  stone: 0.83,
+  clay: 0.8,
+  snow: 0.82,
+  packed_snow: 0.68,
+  ice: 0.18,
+  water: 0.08,
+};
+
+function roughnessForSpec(spec: MaterialSpec): number {
+  const mapped = MATERIAL_ROUGHNESS_BY_KEY[spec.key];
+  if (mapped !== undefined) {
+    return mapped;
+  }
+  return spec.phase === "liquid" ? 0.08 : DEFAULT_OPAQUE_ROUGHNESS;
+}
 
 function ejectaScaleForPhase(phase: MaterialPhase, shade: number): number {
   if (phase === "liquid") {
@@ -44,14 +69,22 @@ export function srgbChannelToLinear(channel255: number): number {
 export class MaterialRenderPalette {
   /** Packed linear RGB floats indexed by `((materialId << 2) | (shade & 3)) * 3`. */
   readonly linearRgbLut: Float32Array;
-  private readonly opaqueMask: Uint8Array;
-  private readonly liquidMask: Uint8Array;
+  /** Byte mask (`1` for opaque solid/powder voxels, `0` otherwise) for zero-overhead meshing lookups. */
+  readonly opaqueMask: Uint8Array;
+  /** Byte mask (`1` for translucent liquid voxels, `0` otherwise) for zero-overhead meshing lookups. */
+  readonly liquidMask: Uint8Array;
+  /** Compact material optical class (`0` = empty, `1` = opaque, `2` = liquid) indexed by `materialId`. */
+  readonly classLut: Uint8Array;
+  /** Per-material PBR surface roughness in `[0, 1]` indexed by `materialId`. */
+  readonly roughnessLut: Float32Array;
   private readonly ejectaScaleLut: Float64Array;
 
   constructor(materials: Readonly<Record<number, MaterialSpec>> = MATERIALS) {
     this.linearRgbLut = new Float32Array(MAX_MATERIALS * MAX_SHADES * RGB_STRIDE);
     this.opaqueMask = new Uint8Array(MAX_MATERIALS);
     this.liquidMask = new Uint8Array(MAX_MATERIALS);
+    this.classLut = new Uint8Array(MAX_MATERIALS);
+    this.roughnessLut = new Float32Array(MAX_MATERIALS).fill(DEFAULT_OPAQUE_ROUGHNESS);
     this.ejectaScaleLut = new Float64Array(MAX_MATERIALS * MAX_SHADES);
 
     for (let id = 0; id < MAX_MATERIALS; id += 1) {
@@ -68,9 +101,12 @@ export class MaterialRenderPalette {
 
       if (spec.phase === "liquid") {
         this.liquidMask[id] = 1;
+        this.classLut[id] = 2;
       } else if (spec.phase !== "empty") {
         this.opaqueMask[id] = 1;
+        this.classLut[id] = 1;
       }
+      this.roughnessLut[id] = roughnessForSpec(spec);
 
       const palette = spec.palette;
       const paletteLen = Math.max(1, palette.length);
@@ -109,6 +145,11 @@ export class MaterialRenderPalette {
   /** Return the base offset into `linearRgbLut` for `(material, shade)`. */
   colorOffset(material: MaterialId | number, shade: number): number {
     return ((material << 2) | (shade & 3)) * RGB_STRIDE;
+  }
+
+  /** Return the PBR surface roughness in `[0, 1]` for `material`. */
+  roughnessOf(material: MaterialId | number): number {
+    return this.roughnessLut[material] ?? DEFAULT_OPAQUE_ROUGHNESS;
   }
 }
 
