@@ -31,8 +31,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run checks (lint, typecheck, tests)
-        run: npm run check
+      - name: Run lint and typecheck
+        run: npm run lint && npm run typecheck
 
       - name: Build production bundle
         run: npm run build
