@@ -104,52 +104,29 @@ export interface DirectionalDebrisFlushStats {
   dustEmitted: number;
 }
 
-interface MutableDirectionalBatchConfig {
-  contactX: number;
-  contactY: number;
-  contactZ: number;
-  dirX: number;
-  dirZ: number;
-  backSpeedMin: number;
-  backSpeedMax: number;
-  liftSpeedMin: number;
-  liftSpeedMax: number;
-  lateralSpread: number;
-  rearOffsetMin: number;
-  rearOffsetMax: number;
-  liftOffsetMin: number;
-  liftOffsetMax: number;
-  escapeRadius: number;
-  dustSizeMin: number;
-  dustSizeMax: number;
-  dustAgeMin: number;
-  dustAgeMax: number;
-  maxDustCount: number;
-  clodBounceChance: number;
-  ejectaBounceChance: number;
+type MutableDirectionalBatchConfig = {
+  -readonly [K in keyof DirectionalDebrisBatchConfig]: DirectionalDebrisBatchConfig[K];
+};
+
+interface ClodCentroidScratch {
+  cx: number;
+  cy: number;
+  cz: number;
+  avgHardness: number;
+  maxRadius: number;
 }
 
 /** Host grid contract implemented by {@link VoxelWorld} so debris updates stay chunk-synchronized. */
 export interface VoxelDebrisHost extends VoxelGridReadonly {
   readonly size: number;
-  readonly shades: Uint8Array;
   readonly boulder: Boulder3D | null;
   nextBit(): number;
   nextInt(maxExclusive: number): number;
   nextFloat(): number;
   placeDebrisVoxel(x: number, y: number, z: number, material: MaterialId, shade: number): boolean;
-  moveDebrisVoxel(
-    sx: number,
-    sy: number,
-    sz: number,
-    sourceIdx: number,
-    tx: number,
-    ty: number,
-    tz: number,
-    targetIdx: number,
-  ): void;
-  clearDebrisVoxel(x: number, y: number, z: number, idx: number): void;
-  wasUpdatedThisTick(idx: number): boolean;
+  moveDebrisVoxel(sx: number, sy: number, sz: number, tx: number, ty: number, tz: number): void;
+  clearDebrisVoxel(x: number, y: number, z: number): void;
+  wasUpdatedThisTick(x: number, y: number, z: number): boolean;
 }
 
 /**
@@ -190,6 +167,53 @@ const DEPOSIT_OFFSETS_3D = buildDepositOffsets3D();
  * - Short-lived fine dust/splash bursts (`MAX_VOXEL_DUST`)
  * - 3D angle-of-repose rim slumping with guaranteed zero floating disconnected voxels
  */
+/**
+ * Lazy 4096-entry paged byte flag store so huge Drive worlds allocate 0 bytes when
+ * no rim-slumping debris is active, while keeping O(1) bit lookups and fast reset.
+ */
+class PagedByteFlags {
+  private static readonly PAGE_SHIFT = 12;
+  private static readonly PAGE_SIZE = 1 << PagedByteFlags.PAGE_SHIFT;
+  private static readonly PAGE_MASK = PagedByteFlags.PAGE_SIZE - 1;
+
+  private readonly pages: (Uint8Array | undefined)[];
+  private readonly dirtyPages: number[] = [];
+
+  constructor(size: number) {
+    const pageCount = Math.ceil(Math.max(1, size) / PagedByteFlags.PAGE_SIZE);
+    this.pages = new Array<Uint8Array | undefined>(pageCount);
+  }
+
+  get(idx: number): number {
+    const page = this.pages[idx >>> PagedByteFlags.PAGE_SHIFT];
+    return page ? (page[idx & PagedByteFlags.PAGE_MASK] ?? 0) : 0;
+  }
+
+  set(idx: number, value: number): void {
+    const pageIdx = idx >>> PagedByteFlags.PAGE_SHIFT;
+    let page = this.pages[pageIdx];
+    if (!page) {
+      if (value === 0) {
+        return;
+      }
+      page = new Uint8Array(PagedByteFlags.PAGE_SIZE);
+      this.pages[pageIdx] = page;
+      this.dirtyPages.push(pageIdx);
+    }
+    page[idx & PagedByteFlags.PAGE_MASK] = value;
+  }
+
+  clear(): void {
+    for (let i = 0; i < this.dirtyPages.length; i += 1) {
+      const pageIdx = this.dirtyPages[i];
+      if (pageIdx !== undefined) {
+        this.pages[pageIdx] = undefined;
+      }
+    }
+    this.dirtyPages.length = 0;
+  }
+}
+
 export class VoxelDebrisSystem {
   private readonly ejectaPool: EjectaPool;
   private readonly clodPool: ClodPool;
@@ -241,6 +265,13 @@ export class VoxelDebrisSystem {
 
   // Pre-allocated scratch holders for zero-allocation ballistic and quaternion math.
   private readonly radialScratch: RadialDirectionResult = { x: 1, z: 0, horizDist: 0 };
+  private readonly centroidScratch: ClodCentroidScratch = {
+    cx: 0,
+    cy: 0,
+    cz: 0,
+    avgHardness: 0,
+    maxRadius: 0.75,
+  };
   private readonly launchScratch: BallisticLaunchResult = {
     spawnX: 0,
     spawnY: 0,
@@ -266,9 +297,9 @@ export class VoxelDebrisSystem {
   private readonly rotatedOffsetScratch: MutableVec3 = { x: 0, y: 0, z: 0 };
   private readonly clodQuatScratch: MutableQuat = createIdentityQuat();
 
-  // Bounded queue + per-voxel flags for 3D rim settling and overhang slumping.
+  // Bounded queue + lazy paged per-voxel flags for 3D rim settling and overhang slumping.
   private readonly debrisQueue = new Uint32Array(MAX_DEBRIS_QUEUE);
-  private readonly debrisFlags: Uint8Array;
+  private readonly debrisFlags: PagedByteFlags;
   private debrisCount = 0;
   private settlingSteps = 0;
   private boundedImpactX = 0;
@@ -291,7 +322,7 @@ export class VoxelDebrisSystem {
     this.ejectaPool = new EjectaPool(ejectaCapacity);
     this.clodPool = new ClodPool(clodCapacity, CLOD_MAX_VOXELS);
     this.dustPool = new DustPool(dustCapacity);
-    this.debrisFlags = new Uint8Array(worldSize);
+    this.debrisFlags = new PagedByteFlags(worldSize);
     this.ejectaView = this.ejectaPool.view;
     this.clodView = this.clodPool.view;
     this.dustView = this.dustPool.view;
@@ -305,20 +336,12 @@ export class VoxelDebrisSystem {
     return this.clodPool.count;
   }
 
-  get clodVoxelCountTotal(): number {
-    return this.clodPool.totalVoxels;
-  }
-
   get airborneVoxelCount(): number {
     return this.ejectaPool.count + this.clodPool.totalVoxels;
   }
 
   get dustCount(): number {
     return this.dustPool.count;
-  }
-
-  get queuedDebrisCount(): number {
-    return this.debrisCount;
   }
 
   /** Total airborne debris voxels deposited back onto the grid since the last reset. */
@@ -350,7 +373,7 @@ export class VoxelDebrisSystem {
     this.boundedMinY = 0;
     this.depositedVoxels = 0;
     this.exitedVoxels = 0;
-    this.debrisFlags.fill(0);
+    this.debrisFlags.clear();
   }
 
   configureBoundedImpact(
@@ -372,14 +395,14 @@ export class VoxelDebrisSystem {
   }
 
   enqueueDebrisCell(idx: number, markAsDebris = true): void {
-    const existing = this.debrisFlags[idx] ?? 0;
+    const existing = this.debrisFlags.get(idx);
     if (markAsDebris) {
-      this.debrisFlags[idx] = existing | FLAG_DEBRIS;
+      this.debrisFlags.set(idx, existing | FLAG_DEBRIS);
     }
     if ((existing & FLAG_QUEUED) !== 0 || this.debrisCount >= MAX_DEBRIS_QUEUE) {
       return;
     }
-    this.debrisFlags[idx] = (this.debrisFlags[idx] ?? 0) | FLAG_QUEUED;
+    this.debrisFlags.set(idx, this.debrisFlags.get(idx) | FLAG_QUEUED);
     this.debrisQueue[this.debrisCount++] = idx;
   }
 
@@ -657,14 +680,13 @@ export class VoxelDebrisSystem {
       for (let z = minZ; z <= maxZ; z += 1) {
         const rowOffset = yOffset + z * host.strideZ;
         for (let x = minX; x <= maxX; x += 1) {
-          const idx = rowOffset + x;
-          const mat = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
+          const mat = host.getCell(x, y, z);
           const spec = MATERIALS[mat];
           if (spec.phase !== "solid" || spec.hardness >= UNYIELDING_HARDNESS) {
             continue;
           }
-          if (host.cells[idx - host.strideY] === MaterialId.Empty) {
-            this.enqueueDebrisCell(idx, true);
+          if (host.getCell(x, y - 1, z) === MaterialId.Empty) {
+            this.enqueueDebrisCell(rowOffset + x, true);
           }
         }
       }
@@ -678,11 +700,11 @@ export class VoxelDebrisSystem {
     material: MaterialId,
     shade: number,
   ): boolean {
-    // Group neighboring voxels into 2x2x2 spatial cells.
+    // Group neighboring voxels into 2x2x2 spatial cells (12-bit bx/bz, 8-bit by -> up to 8192x512x8192).
     const bx = x >> 1;
     const by = y >> 1;
     const bz = z >> 1;
-    const key = ((by & 0x3ff) << 20) | ((bz & 0x3ff) << 10) | (bx & 0x3ff);
+    const key = ((by & 0xff) << 24) | ((bz & 0xfff) << 12) | (bx & 0xfff);
     let slot =
       ((Math.imul(bx, 73856093) ^ Math.imul(by, 19349663) ^ Math.imul(bz, 83492791)) >>> 0) &
       CLOD_BUCKET_MASK;
@@ -722,12 +744,8 @@ export class VoxelDebrisSystem {
     return false;
   }
 
-  private finalizeAndLaunchClod(host: VoxelDebrisHost, c: number): void {
-    const clodData = this.clodPool.data;
+  private recenterClodVoxels(base: number, count: number): ClodCentroidScratch {
     const clodVoxels = this.clodPool.voxels;
-    const count = clodData.voxelCount[c] ?? 0;
-    const base = c * CLOD_MAX_VOXELS;
-
     let sumX = 0;
     let sumY = 0;
     let sumZ = 0;
@@ -759,6 +777,22 @@ export class VoxelDebrisSystem {
         maxRadius = dist;
       }
     }
+
+    const out = this.centroidScratch;
+    out.cx = cx;
+    out.cy = cy;
+    out.cz = cz;
+    out.avgHardness = avgHardness;
+    out.maxRadius = maxRadius;
+    return out;
+  }
+
+  private finalizeAndLaunchClod(host: VoxelDebrisHost, c: number): void {
+    const clodData = this.clodPool.data;
+    const clodVoxels = this.clodPool.voxels;
+    const count = clodData.voxelCount[c] ?? 0;
+    const base = c * CLOD_MAX_VOXELS;
+    const { cx, cy, cz, avgHardness, maxRadius } = this.recenterClodVoxels(base, count);
 
     const massFactor = Math.max(0.68, 1 - (count - 2) * 0.045);
     const mobility = Math.max(0.58, 1 - avgHardness * 0.32) * massFactor;
@@ -902,38 +936,7 @@ export class VoxelDebrisSystem {
     const count = clodData.voxelCount[c] ?? 0;
     const base = c * CLOD_MAX_VOXELS;
     const cfg = this.dirBatch;
-
-    let sumX = 0;
-    let sumY = 0;
-    let sumZ = 0;
-    let avgHardness = 0;
-    for (let k = 0; k < count; k += 1) {
-      sumX += clodVoxels.voxelOffsetX[base + k] ?? 0;
-      sumY += clodVoxels.voxelOffsetY[base + k] ?? 0;
-      sumZ += clodVoxels.voxelOffsetZ[base + k] ?? 0;
-      const mat = (clodVoxels.voxelMaterial[base + k] ?? MaterialId.Earth) as MaterialId;
-      avgHardness += MATERIALS[mat].hardness;
-    }
-
-    const invCount = 1 / count;
-    const cx = sumX * invCount;
-    const cy = sumY * invCount;
-    const cz = sumZ * invCount;
-    avgHardness *= invCount;
-
-    let maxRadius = 0.75;
-    for (let k = 0; k < count; k += 1) {
-      const lx = (clodVoxels.voxelOffsetX[base + k] ?? 0) - cx;
-      const ly = (clodVoxels.voxelOffsetY[base + k] ?? 0) - cy;
-      const lz = (clodVoxels.voxelOffsetZ[base + k] ?? 0) - cz;
-      clodVoxels.voxelOffsetX[base + k] = lx;
-      clodVoxels.voxelOffsetY[base + k] = ly;
-      clodVoxels.voxelOffsetZ[base + k] = lz;
-      const dist = Math.hypot(lx, ly, lz) + 0.45;
-      if (dist > maxRadius) {
-        maxRadius = dist;
-      }
-    }
+    const { cx, cy, cz, avgHardness, maxRadius } = this.recenterClodVoxels(base, count);
 
     const dirX = cfg.dirX;
     const dirZ = cfg.dirZ;
@@ -1608,8 +1611,7 @@ export class VoxelDebrisSystem {
         return false;
       }
     }
-    const idx = host.indexOf(tx, ty, tz);
-    if (host.cells[idx] !== MaterialId.Empty) {
+    if (host.getCell(tx, ty, tz) !== MaterialId.Empty) {
       return false;
     }
     if (this.isBlockedByBoulder(host, tx, ty, tz)) {
@@ -1619,8 +1621,12 @@ export class VoxelDebrisSystem {
     if (!host.placeDebrisVoxel(tx, ty, tz, material, shade)) {
       return false;
     }
-    this.enqueueDebrisCell(idx, true);
-    this.settlingSteps = Math.max(this.settlingSteps, 120);
+    // Only immobile solids need the solid-debris slumping queue; powders and liquids settle
+    // directly through the cellular automata stepper.
+    if (MATERIALS[material].phase === "solid") {
+      this.enqueueDebrisCell(host.indexOf(tx, ty, tz), true);
+      this.settlingSteps = Math.max(this.settlingSteps, 120);
+    }
     return true;
   }
 
@@ -1644,24 +1650,24 @@ export class VoxelDebrisSystem {
     let writeCount = 0;
     for (let i = 0; i < initialCount; i += 1) {
       const idx = this.debrisQueue[i] ?? 0;
-      this.debrisFlags[idx] = (this.debrisFlags[idx] ?? 0) & ~FLAG_QUEUED;
-
-      const mat = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
-      if (MATERIALS[mat].phase !== "solid") {
-        this.debrisFlags[idx] = 0;
-        continue;
-      }
-
-      if (host.wasUpdatedThisTick(idx)) {
-        this.keepInQueue(idx, writeCount);
-        writeCount += 1;
-        continue;
-      }
+      this.debrisFlags.set(idx, this.debrisFlags.get(idx) & ~FLAG_QUEUED);
 
       const y = Math.floor(idx / strideY);
       const rem = idx - y * strideY;
       const z = Math.floor(rem / strideZ);
       const x = rem - z * strideZ;
+
+      const mat = host.getCell(x, y, z);
+      if (MATERIALS[mat].phase !== "solid") {
+        this.debrisFlags.set(idx, 0);
+        continue;
+      }
+
+      if (host.wasUpdatedThisTick(x, y, z)) {
+        this.keepInQueue(idx, writeCount);
+        writeCount += 1;
+        continue;
+      }
 
       if (y === 0) {
         // Seated on bedrock floor y = 0: fully supported.
@@ -1670,14 +1676,14 @@ export class VoxelDebrisSystem {
 
       const belowY = y - 1;
       const belowIdx = idx - strideY;
-      const belowEmpty = host.cells[belowIdx] === MaterialId.Empty;
+      const belowEmpty = host.getCell(x, belowY, z) === MaterialId.Empty;
 
       // 1. Unsupported voxel: ALWAYS fall straight down (or roll off the boulder shoulder).
       if (belowEmpty) {
         if (this.boundedMaxRange > 0 && y <= this.boundedMinY) {
-          host.clearDebrisVoxel(x, y, z, idx);
+          host.clearDebrisVoxel(x, y, z);
           this.exitedVoxels += 1;
-          this.debrisFlags[idx] = 0;
+          this.debrisFlags.set(idx, 0);
           this.wakeAboveAfterMove(host, x, y, z);
           moved = true;
           continue;
@@ -1731,8 +1737,13 @@ export class VoxelDebrisSystem {
       const idx = this.debrisQueue[i] ?? 0;
       this.debrisQueue[writeCount++] = idx;
       const y = Math.floor(idx / strideY);
-      if (y > 0 && host.cells[idx - strideY] === MaterialId.Empty) {
-        unsupportedRemaining += 1;
+      if (y > 0) {
+        const rem = idx - y * strideY;
+        const z = Math.floor(rem / strideZ);
+        const x = rem - z * strideZ;
+        if (host.getCell(x, y - 1, z) === MaterialId.Empty) {
+          unsupportedRemaining += 1;
+        }
       }
     }
 
@@ -1746,7 +1757,7 @@ export class VoxelDebrisSystem {
       // Clear queued bits cleanly when going quiescent.
       for (let i = 0; i < writeCount; i += 1) {
         const idx = this.debrisQueue[i] ?? 0;
-        this.debrisFlags[idx] = (this.debrisFlags[idx] ?? 0) & ~FLAG_QUEUED;
+        this.debrisFlags.set(idx, this.debrisFlags.get(idx) & ~FLAG_QUEUED);
       }
       this.debrisCount = 0;
     }
@@ -1754,7 +1765,7 @@ export class VoxelDebrisSystem {
 
   private keepInQueue(idx: number, writePos: number): void {
     this.debrisQueue[writePos] = idx;
-    this.debrisFlags[idx] = (this.debrisFlags[idx] ?? 0) | FLAG_QUEUED;
+    this.debrisFlags.set(idx, this.debrisFlags.get(idx) | FLAG_QUEUED);
   }
 
   private relocateDebris(
@@ -1768,9 +1779,9 @@ export class VoxelDebrisSystem {
     tz: number,
     targetIdx: number,
   ): void {
-    host.moveDebrisVoxel(sx, sy, sz, sourceIdx, tx, ty, tz, targetIdx);
-    this.debrisFlags[sourceIdx] = 0;
-    this.debrisFlags[targetIdx] = (this.debrisFlags[targetIdx] ?? 0) | FLAG_DEBRIS;
+    host.moveDebrisVoxel(sx, sy, sz, tx, ty, tz);
+    this.debrisFlags.set(sourceIdx, 0);
+    this.debrisFlags.set(targetIdx, this.debrisFlags.get(targetIdx) | FLAG_DEBRIS);
     this.wakeAboveAfterMove(host, sx, sy, sz);
   }
 
@@ -1781,11 +1792,10 @@ export class VoxelDebrisSystem {
     }
 
     // Directly above the vacated cell: ANY yieldable solid is now unsupported and MUST wake!
-    const directIdx = host.indexOf(x, aboveY, z);
-    const directMat = (host.cells[directIdx] ?? MaterialId.Empty) as MaterialId;
+    const directMat = host.getCell(x, aboveY, z);
     const directSpec = MATERIALS[directMat];
     if (directSpec.phase === "solid" && directSpec.hardness < UNYIELDING_HARDNESS) {
-      this.enqueueDebrisCell(directIdx, true);
+      this.enqueueDebrisCell(host.indexOf(x, aboveY, z), true);
     }
 
     // Upper cardinal neighbors: wake if they are already rim debris so mounds slump cohesively.
@@ -1800,7 +1810,7 @@ export class VoxelDebrisSystem {
       return;
     }
     const nIdx = host.indexOf(x, y, z);
-    if (((this.debrisFlags[nIdx] ?? 0) & FLAG_DEBRIS) !== 0) {
+    if ((this.debrisFlags.get(nIdx) & FLAG_DEBRIS) !== 0) {
       this.enqueueDebrisCell(nIdx, true);
     }
   }
@@ -1861,13 +1871,13 @@ export class VoxelDebrisSystem {
     if (!host.inBounds(tx, ty, tz)) {
       return false;
     }
-    const targetIdx = host.indexOf(tx, ty, tz);
-    if (host.cells[targetIdx] !== MaterialId.Empty) {
+    if (host.getCell(tx, ty, tz) !== MaterialId.Empty) {
       return false;
     }
     if (this.isBlockedByBoulder(host, tx, ty, tz)) {
       return false;
     }
+    const targetIdx = host.indexOf(tx, ty, tz);
     this.relocateDebris(host, sx, sy, sz, sourceIdx, tx, ty, tz, targetIdx);
     this.keepInQueue(targetIdx, writePos);
     return true;
@@ -1896,7 +1906,7 @@ export class VoxelDebrisSystem {
         continue;
       }
       const targetIdx = host.indexOf(tx, belowY, tz);
-      const steepDrop = belowY > 0 && host.cells[targetIdx - host.strideY] === MaterialId.Empty;
+      const steepDrop = belowY > 0 && host.getCell(tx, belowY - 1, tz) === MaterialId.Empty;
       if (steepDrop || host.nextFloat() < baseChance) {
         this.relocateDebris(host, x, y, z, idx, tx, belowY, tz, targetIdx);
         this.keepInQueue(targetIdx, writePos);
@@ -1915,15 +1925,13 @@ export class VoxelDebrisSystem {
         continue;
       }
       // Avoid squeezing diagonally through two solid adjacent walls at the same height.
-      const sideAOpen =
-        host.inBounds(tx, y, z) && host.cells[host.indexOf(tx, y, z)] === MaterialId.Empty;
-      const sideBOpen =
-        host.inBounds(x, y, tz) && host.cells[host.indexOf(x, y, tz)] === MaterialId.Empty;
+      const sideAOpen = host.inBounds(tx, y, z) && host.getCell(tx, y, z) === MaterialId.Empty;
+      const sideBOpen = host.inBounds(x, y, tz) && host.getCell(x, y, tz) === MaterialId.Empty;
       if (!sideAOpen && !sideBOpen) {
         continue;
       }
       const targetIdx = host.indexOf(tx, belowY, tz);
-      const steepDrop = belowY > 0 && host.cells[targetIdx - host.strideY] === MaterialId.Empty;
+      const steepDrop = belowY > 0 && host.getCell(tx, belowY - 1, tz) === MaterialId.Empty;
       if (steepDrop || host.nextFloat() < baseChance * 0.72) {
         this.relocateDebris(host, x, y, z, idx, tx, belowY, tz, targetIdx);
         this.keepInQueue(targetIdx, writePos);
@@ -1944,7 +1952,7 @@ export class VoxelDebrisSystem {
         return false;
       }
     }
-    if (host.cells[host.indexOf(tx, ty, tz)] !== MaterialId.Empty) {
+    if (host.getCell(tx, ty, tz) !== MaterialId.Empty) {
       return false;
     }
     return !this.isBlockedByBoulder(host, tx, ty, tz);

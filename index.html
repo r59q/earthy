@@ -18,7 +18,7 @@
             <span class="brand-dot" aria-hidden="true"></span>
             Earthy
           </span>
-          <button id="btn-scene" class="action-btn" type="button">Drive buggy</button>
+          <button id="btn-scene" class="action-btn" type="button">Boulder demo</button>
           <span class="brand-subtitle">Press R to reset</span>
         </div>
         <span id="hud-stats" class="stats-pill" aria-live="off">-- FPS</span>
@@ -31,8 +31,13 @@
             tabindex="0"
             aria-label="Earthy interactive 3D voxel simulation canvas"
           ></canvas>
-          <div id="buggy-hud" hidden>
+          <div id="buggy-hud">
             <div class="drive-gauge" aria-live="off">
+              <div class="drive-speed">
+                <strong id="drive-speed">0</strong>
+                <span class="drive-speed-unit">km/h</span>
+              </div>
+              <span class="drive-gauge-divider" aria-hidden="true"></span>
               <span class="sr-only">Gear</span>
               <strong id="drive-gear">1</strong>
               <div>
@@ -43,6 +48,9 @@
             </div>
             <div class="drive-setup">
               <div class="setup-actions">
+                <button id="btn-vehicle" class="action-btn" type="button" title="Swap vehicle (Tab)">
+                  Skid-steer
+                </button>
                 <button id="btn-tune" class="action-btn" type="button" aria-expanded="false" aria-controls="tuning-panel">
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                     <path d="M1 4h3m4 0h7M1 12h7m4 0h3" />
@@ -71,7 +79,7 @@
       </main>
 
       <div class="dock" role="toolbar" aria-label="Simulation controls">
-        <div id="sandbox-tools" class="dock-group">
+        <div id="sandbox-tools" class="dock-group" hidden>
           <fieldset id="material-group" class="dock-group">
             <legend class="sr-only">Materials</legend>
           </fieldset>
@@ -92,18 +100,28 @@
             <span id="brush-size-value" class="brush-value">3 vx</span>
           </label>
         </div>
-        <div id="drive-controls" class="dock-group" hidden>
+        <div id="drive-controls" class="dock-group">
           <span><kbd>W</kbd> Accelerate</span>
           <span><kbd>B</kbd> Brake</span>
+          <span><kbd>Space</kbd> Handbrake</span>
           <span><kbd>S</kbd> Reverse</span>
-          <span><kbd>A</kbd> <kbd>D</kbd> Steer left / right</span>
+          <span><kbd>A</kbd> <kbd>D</kbd> Steer</span>
+          <span><kbd>Tab</kbd> Skid-steer</span>
+        </div>
+        <div id="skidsteer-controls" class="dock-group" hidden>
+          <span><kbd>W</kbd> <kbd>S</kbd> Drive</span>
+          <span><kbd>A</kbd> <kbd>D</kbd> Skid-turn</span>
+          <span><kbd>E</kbd> <kbd>Q</kbd> Scoop up / down</span>
+          <span><kbd>F</kbd> <kbd>G</kbd> Curl / Dump</span>
+          <span><kbd>C</kbd> Level</span>
+          <span><kbd>Tab</kbd> Buggy</span>
         </div>
 
         <span class="dock-divider" aria-hidden="true"></span>
 
         <fieldset class="dock-group">
           <legend class="sr-only">Playback &amp; Camera</legend>
-          <button id="btn-pause" class="action-btn" type="button" title="Pause or resume (Space)">
+          <button id="btn-pause" class="action-btn" type="button" title="Pause or resume (Space in sandbox, P in drive)">
             Pause
           </button>
           <button id="btn-step" class="action-btn" type="button" title="Step one tick (.)">
@@ -112,7 +130,7 @@
           <button id="btn-reset" class="action-btn" type="button" title="Reset current scene (R)">
             Reset
           </button>
-          <button id="btn-clear" class="action-btn" type="button" title="Clear world (C)">
+          <button id="btn-clear" class="action-btn" type="button" title="Clear world (C)" hidden>
             Clear
           </button>
           <button
@@ -122,6 +140,15 @@
             title="Reset 3D camera view (V or 0)"
           >
             Reset View
+          </button>
+          <button
+            id="btn-terrain-style"
+            class="action-btn is-active"
+            type="button"
+            aria-pressed="true"
+            title="Toggle smooth or blocky voxel terrain (M)"
+          >
+            Smooth
           </button>
         </fieldset>
       </div>

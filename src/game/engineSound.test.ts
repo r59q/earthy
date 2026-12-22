@@ -59,6 +59,8 @@ describe("buggy engine sound", () => {
     page.dispatchEvent(new Event("visibilitychange"));
     expect(gain.mock.lastCall?.[0]).toBe(0);
     sound.dispose();
+    // Repeated dispose calls must be idempotent and never double-close or throw.
+    expect(() => sound.dispose()).not.toThrow();
     expect(stop).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledOnce();
     expect(disconnect).toHaveBeenCalledTimes(3);

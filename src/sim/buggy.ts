@@ -2,37 +2,20 @@ import { BuggyDrivetrain } from "./buggyDrivetrain.ts";
 import { BuggySteering } from "./buggySteering.ts";
 import {
   BuggySuspension,
+  HULL_CONTACT_POINTS,
+  type HullContactPoint,
   MAX_BUMP,
   MAX_DROOP,
   PATCH_FLAT_HALF_LENGTH,
-  SUSPENSION_GRAVITY,
+  ROLL_WHEEL_GROUND_MIN_COS,
 } from "./buggySuspension.ts";
 import { BuggyTuning } from "./buggyTuning.ts";
-import { MATERIALS, MaterialId } from "./materials.ts";
+import { isLoosePowder, MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import type { CoursePose } from "./voxelCourse.ts";
-import type { TerrainReadTarget } from "./voxelTypes.ts";
-import type { VoxelWorld } from "./voxelWorld.ts";
+import { findSupportSurfaceY, type TerrainReadTarget } from "./voxelTypes.ts";
 
-export {
-  createTireDirtWheelState,
-  type DisplacedSoilVoxel,
-  isSoilMaterial,
-  launchTireDirt,
-  MAX_TIRE_DIRT_DUST_PER_CALL,
-  MAX_TIRE_DIRT_VOXELS_PER_CALL,
-  type TireDirtBuggyLike,
-  type TireDirtLaunchRequest,
-  type TireDirtLaunchResult,
-  type TireDirtSuppressionReason,
-  type TireDirtTarget,
-  type TireDirtWheelLike,
-  type TireDirtWheelState,
-  type UnlaunchedSoilVoxel,
-  type UnlaunchedVoxelReason,
-} from "./tireDirt.ts";
-
-export type TireSprayTarget = Pick<VoxelWorld, "spawnDust" | "nextFloat" | "nextInt">;
+export { emitBuggyTireSpray, type TireSprayTarget } from "./tireSpray.ts";
 
 /** As for CoursePose, y is the initial ground plane under the chassis center. */
 export type BuggyStart = Pick<CoursePose, "x" | "y" | "z" | "heading">;
@@ -44,6 +27,10 @@ export interface DrivingCommand {
   readonly steer: number;
   /** Brake demand in [0, 1], opposing either direction of travel. */
   readonly brake: number;
+  /** Optional rear-axle handbrake demand in [0, 1] that locks the rear tires for skid braking and handbrake turns. */
+  readonly handbrake?: number;
+  /** Optional clutch engagement in [0, 1] (`1` = engaged, `0` = disengaged). Leaves `drivetrain.clutch` unchanged when omitted. */
+  readonly clutch?: number;
 }
 
 /** Return true when the supporting terrain changed and contacts need refreshing. */
@@ -54,6 +41,24 @@ export type RollingContactHandler = (
   /** Time spent in this part of the swept footprint, in seconds. */
   sampleDt: number,
 ) => boolean;
+
+export interface WallImpactResult {
+  /** Number of blocking wall voxels shattered on this impact step. */
+  readonly shatteredCount: number;
+  /** Signed buggy speed (voxels/s) remaining after absorbing fracture work. */
+  readonly remainingSpeed: number;
+}
+
+/**
+ * Optional handler invoked when a horizontal micro-step collides with a steep voxel wall.
+ * May fracture blocking voxels using the buggy's kinetic energy and return the post-impact speed.
+ */
+export type WallImpactHandler = (
+  buggy: Buggy,
+  nextBodyX: number,
+  nextBodyZ: number,
+  nextHeading: number,
+) => WallImpactResult;
 
 const BASE_WHEEL_RADIUS = 0.6;
 const VEHICLE_SCALE = 20 / (BASE_WHEEL_RADIUS * 2);
@@ -80,21 +85,73 @@ const MAX_PATCH_CELLS = 256;
 // Covers even an outside tire at full lock and top speed in a 250 ms tick.
 const MAX_SWEEP_SAMPLES = 48;
 
-const BRAKE_DECELERATION = 205;
-const ROLLING_RESISTANCE = 4.5;
-const DRAG = 0.6;
+const BRAKE_DECELERATION = 310;
+/** Rear-axle handbrake braking deceleration scale (2 locked rear tires on the friction circle). */
+const HANDBRAKE_DECELERATION = 185;
+/** Extra plowing shear multiplier for locked rear tires sliding across soil and sand. */
+const HANDBRAKE_SKID_SHEAR_SCALE = 1.65;
+const ROLLING_RESISTANCE = 3.8;
+/** Base plowing rolling resistance (vx/s²) in deep loose powder (e.g. dry Sand) at speed. */
+const LOOSE_POWDER_ROLLING_DRAG = 11.5;
+/** Linear speed-proportional plowing drag (1/s) while pushing tires through loose powder. */
+const LOOSE_POWDER_SPEED_DRAG = 0.12;
+/** Extra deceleration per voxel of positive bump compression while plowing into a loose sand mound. */
+const LOOSE_POWDER_BUMP_PLOW_DRAG = 7.5;
+const DRAG = 0.042;
+const REVERSE_DRAG = 0.1;
+const QUAD_DRAG = 0.00026;
+const REVERSE_QUAD_DRAG = 0.021;
 /** Nominal ground clearance under the chassis belly and axle housings on level terrain, in voxels. */
 export const BUGGY_UNDERBODY_CLEARANCE = 5.5;
+/** Effective radius of the solid front/rear axle differential housings below axle centerline, in voxels. */
+const AXLE_HOUSING_RADIUS = 3.6;
 const UNDERBODY_DROP = BUGGY_RIDE_HEIGHT - BUGGY_UNDERBODY_CLEARANCE;
+
+/** Physical dimensions and drive style for a 4-corner rigid-body voxel vehicle. */
+export interface VehicleSpec {
+  readonly wheelbase: number;
+  readonly track: number;
+  readonly wheelRadius: number;
+  readonly wheelWidth: number;
+  readonly rideHeight: number;
+  readonly underbodyDrop: number;
+  readonly hullPoints: readonly HullContactPoint[];
+  readonly driveMode: "steered" | "skid";
+  readonly skidMaxSpeed: number;
+  readonly skidMaxYawRate: number;
+}
+
+export const DEFAULT_BUGGY_SPEC: VehicleSpec = {
+  wheelbase: BUGGY_WHEELBASE,
+  track: BUGGY_TRACK,
+  wheelRadius: BUGGY_WHEEL_RADIUS,
+  wheelWidth: BUGGY_WHEEL_WIDTH,
+  rideHeight: BUGGY_RIDE_HEIGHT,
+  underbodyDrop: UNDERBODY_DROP,
+  hullPoints: HULL_CONTACT_POINTS,
+  driveMode: "steered",
+  skidMaxSpeed: 0,
+  skidMaxYawRate: 0,
+};
 const UNDERBODY_FORWARD_NORMS = [-0.75, -0.375, 0, 0.375, 0.75] as const;
-const UNDERBODY_RIGHT_NORMS = [-0.36, 0, 0.36] as const;
+const UNDERBODY_RIGHT_NORMS = [-0.33, 0, 0.33] as const;
 const UNDERBODY_SAMPLE_COUNT = UNDERBODY_FORWARD_NORMS.length * UNDERBODY_RIGHT_NORMS.length;
+const MAX_UNDERBODY_CELLS = 256;
 const BELLY_FRICTION = 0.85;
-const BELLY_PLOW_DRAG = 36;
+const BELLY_PLOW_DRAG = 32;
+const HULL_FRICTION = 0.65;
+const NOMINAL_WEIGHT_GRAVITY = 180;
+const AIR_DROOP_RATE = 10;
+const ROLL_HUB_BLEND_START = 0.25;
+const ROLL_HUB_BLEND_END = 0.65;
 const WALL_LATERAL_BINS = 8;
 const WALL_DEADBAND = 0.4;
 const WALL_CLIMB_SCALE = 0.55;
 const WALL_LIMIT_RADIUS_RATIO = 0.65;
+/** Maximum vertical step height (in voxels) a tire can climb without being blocked as a wall. */
+export const BUGGY_MAX_CLIMB_STEP = 5;
+const WALL_MICRO_STEP = 1;
+const WALL_TREAD_INSET = 0.5;
 
 /**
  * Oriented tire contact patch and exact supporting terrain columns for one wheel,
@@ -129,6 +186,8 @@ export interface WheelContactFootprint {
   readonly maxZ: number;
   /** Average tire traction/grip factor across active supporting columns in `[0, 1]`. */
   readonly grip: number;
+  /** Fraction of active supporting columns made of loose non-compactable powder (e.g. Sand) in `[0, 1]`. */
+  readonly looseFraction: number;
   /** Integer X coordinates of the `count` active supporting terrain columns. */
   readonly cellX: Int32Array;
   /** Integer Y coordinates of the top supporting solid/powder voxel in each column. */
@@ -143,28 +202,9 @@ export interface WheelContactFootprint {
   readonly cellV: Float32Array;
 }
 
-interface MutableWheelContactFootprint {
-  count: number;
-  contactY: number;
-  heading: number;
-  forwardX: number;
-  forwardZ: number;
-  rightX: number;
-  rightZ: number;
-  halfLength: number;
-  halfWidth: number;
-  minX: number;
-  maxX: number;
-  minZ: number;
-  maxZ: number;
-  grip: number;
-  readonly cellX: Int32Array;
-  readonly cellY: Int32Array;
-  readonly cellZ: Int32Array;
-  readonly cellMaterial: Uint8Array;
-  readonly cellU: Float32Array;
-  readonly cellV: Float32Array;
-}
+type MutableWheelContactFootprint = {
+  -readonly [K in keyof WheelContactFootprint]: WheelContactFootprint[K];
+};
 
 function createWheelContactFootprint(): MutableWheelContactFootprint {
   return {
@@ -182,6 +222,7 @@ function createWheelContactFootprint(): MutableWheelContactFootprint {
     minZ: 0,
     maxZ: 0,
     grip: 0,
+    looseFraction: 0,
     cellX: new Int32Array(MAX_PATCH_CELLS),
     cellY: new Int32Array(MAX_PATCH_CELLS),
     cellZ: new Int32Array(MAX_PATCH_CELLS),
@@ -191,13 +232,50 @@ function createWheelContactFootprint(): MutableWheelContactFootprint {
   };
 }
 
+/**
+ * Live terrain columns contacting the chassis skidplate/belly pan and front/rear axle housings,
+ * updated in place on every contact resolution with zero per-tick allocations.
+ */
+export interface UnderbodyContactFootprint {
+  /** Number of active contacting terrain columns (`0 .. count - 1`). */
+  readonly count: number;
+  /** Mean material hardness across contacting columns in `[0, 1]`. */
+  readonly meanHardness: number;
+  /** Integer X coordinates of the `count` contacting terrain columns. */
+  readonly cellX: Int32Array;
+  /** Integer Y coordinates of the top solid/powder voxel in each contacting column. */
+  readonly cellY: Int32Array;
+  /** Integer Z coordinates of the `count` contacting terrain columns. */
+  readonly cellZ: Int32Array;
+  /** `MaterialId` of the top voxel in each contacting column. */
+  readonly cellMaterial: Uint8Array;
+  /** Vertical intrusion above the local underbody or axle clearance plane, in voxels. */
+  readonly cellIntrusion: Float32Array;
+}
+
+type MutableUnderbodyContactFootprint = {
+  -readonly [K in keyof UnderbodyContactFootprint]: UnderbodyContactFootprint[K];
+};
+
+function createUnderbodyContactFootprint(): MutableUnderbodyContactFootprint {
+  return {
+    count: 0,
+    meanHardness: 0,
+    cellX: new Int32Array(MAX_UNDERBODY_CELLS),
+    cellY: new Int32Array(MAX_UNDERBODY_CELLS),
+    cellZ: new Int32Array(MAX_UNDERBODY_CELLS),
+    cellMaterial: new Uint8Array(MAX_UNDERBODY_CELLS),
+    cellIntrusion: new Float32Array(MAX_UNDERBODY_CELLS),
+  };
+}
+
 /** World-space hub center and tire state. Angles are in radians. */
 export class BuggyWheel {
   x = 0;
   y = 0;
   z = 0;
-  readonly radius = BUGGY_WHEEL_RADIUS;
-  readonly width = BUGGY_WHEEL_WIDTH;
+  readonly radius: number;
+  readonly width: number;
   /** Relative to chassis heading, positive toward the right. */
   steering = 0;
   /** Accumulated spin, positive forward (about the steered wheel's local -Z). */
@@ -211,6 +289,8 @@ export class BuggyWheel {
   driveForce = 0;
   /** Magnitude of applied braking shear force at the tire patch, in acceleration units. */
   brakeForce = 0;
+  /** True when the wheel is rotationally locked (e.g. rear axle under handbrake) and sliding rather than rolling. */
+  locked = false;
   /** Spring travel relative to ride height (+ compressed), in voxels. */
   compression = 0;
   /** Normal force relative to a quarter of the static vehicle weight. */
@@ -225,9 +305,16 @@ export class BuggyWheel {
   readonly forward: number;
   readonly right: number;
 
-  constructor(forward: number, right: number) {
+  constructor(
+    forward: number,
+    right: number,
+    radius = BUGGY_WHEEL_RADIUS,
+    width = BUGGY_WHEEL_WIDTH,
+  ) {
     this.forward = forward;
     this.right = right;
+    this.radius = radius;
+    this.width = width;
   }
 
   get grounded(): boolean {
@@ -250,30 +337,42 @@ export class BuggyWheel {
  * The buggy only reads terrain. An optional rolling contact handler can edit it.
  */
 export class Buggy {
+  readonly spec: VehicleSpec;
+  readonly hullPoints: readonly HullContactPoint[];
   readonly chassis;
   /** Front left, front right, rear left, rear right. */
-  readonly wheels = [
-    new BuggyWheel(BUGGY_WHEELBASE / 2, -BUGGY_TRACK / 2),
-    new BuggyWheel(BUGGY_WHEELBASE / 2, BUGGY_TRACK / 2),
-    new BuggyWheel(-BUGGY_WHEELBASE / 2, -BUGGY_TRACK / 2),
-    new BuggyWheel(-BUGGY_WHEELBASE / 2, BUGGY_TRACK / 2),
-  ] as const;
+  readonly wheels: readonly [BuggyWheel, BuggyWheel, BuggyWheel, BuggyWheel];
 
   readonly tuning: BuggyTuning;
-  readonly drivetrain = new BuggyDrivetrain(this.wheels);
+  readonly drivetrain: BuggyDrivetrain;
   readonly steering = new BuggySteering();
 
   readonly suspension = new BuggySuspension();
 
-  /** Signed longitudinal speed at the rear axle, in voxels per second. */
-  speed = 0;
+  private _speed = 0;
+  /** Signed longitudinal speed along the chassis heading, in voxels per second. */
+  get speed(): number {
+    return this._speed;
+  }
+
+  set speed(value: number) {
+    const next = Number.isFinite(value) ? value : 0;
+    this._speed = next;
+    this.suspension.setForwardSpeed(next, this.chassis.heading);
+  }
   /** World-space chassis Y floor imposed by terrain contacting the underbody, or `-Infinity` when clear. */
   underbodyFloor = Number.NEGATIVE_INFINITY;
   /** Fraction of the underbody sample grid currently contacting terrain in `[0, 1]`. */
   underbodyContact = 0;
   /** Mean terrain intrusion above the underbody clearance plane, in voxels. */
   underbodyDepth = 0;
-  private readonly terrain: TerrainReadTarget;
+  /** Mean material hardness of terrain currently contacting the underbody/axles in `[0, 1]`. */
+  underbodyHardness = 0;
+  /** Live terrain columns contacting the chassis underbody and axle housings. */
+  readonly underbody: UnderbodyContactFootprint = createUnderbodyContactFootprint();
+  /** World-space terrain surface top Y under each chassis hull/roll-cage contact point, or `-Infinity`. */
+  readonly hullGroundY: Float32Array;
+  protected readonly terrain: TerrainReadTarget;
 
   // Reusable per-instance scratch buffers so contact resolution allocates nothing per tick.
   private readonly candX = new Int32Array(MAX_PATCH_CELLS);
@@ -288,32 +387,87 @@ export class Buggy {
   private readonly seenMaterials = new Uint8Array(256);
   private readonly wheelMeanU = new Float32Array(4);
   private readonly wheelHubFloorY = new Float32Array(4);
+  private readonly wheelDynamicFloor = new Float32Array(4);
   private readonly wallBins = new Float32Array(WALL_LATERAL_BINS);
+  private readonly hullVecScratch = { x: 0, y: 0, z: 0 };
 
-  constructor(terrain: TerrainReadTarget, start: BuggyStart, tuning = new BuggyTuning()) {
+  constructor(
+    terrain: TerrainReadTarget,
+    start: BuggyStart,
+    tuning = new BuggyTuning(),
+    specOverrides?: Partial<VehicleSpec>,
+  ) {
+    this.spec = specOverrides ? { ...DEFAULT_BUGGY_SPEC, ...specOverrides } : DEFAULT_BUGGY_SPEC;
+    this.hullPoints = this.spec.hullPoints;
+    this.hullGroundY = new Float32Array(this.hullPoints.length);
+    const halfWb = this.spec.wheelbase * 0.5;
+    const halfTrk = this.spec.track * 0.5;
+    this.wheels = [
+      new BuggyWheel(halfWb, -halfTrk, this.spec.wheelRadius, this.spec.wheelWidth),
+      new BuggyWheel(halfWb, halfTrk, this.spec.wheelRadius, this.spec.wheelWidth),
+      new BuggyWheel(-halfWb, -halfTrk, this.spec.wheelRadius, this.spec.wheelWidth),
+      new BuggyWheel(-halfWb, halfTrk, this.spec.wheelRadius, this.spec.wheelWidth),
+    ];
+    this.drivetrain = new BuggyDrivetrain(this.wheels);
     this.terrain = terrain;
     this.tuning = tuning;
     this.chassis = {
       x: start.x,
-      y: start.y + BUGGY_RIDE_HEIGHT,
+      y: start.y + this.spec.rideHeight,
       z: start.z,
       heading: start.heading,
       pitch: 0,
       bank: 0,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+      qw: 1,
     };
     this.materialMinDistSq.fill(Number.POSITIVE_INFINITY);
-    this.updateContacts();
-    this.suspension.place(this, BUGGY_RIDE_HEIGHT);
-    this.updateContacts();
+    this.wheelDynamicFloor.fill(Number.NEGATIVE_INFINITY);
+    this.hullGroundY.fill(Number.NEGATIVE_INFINITY);
+    for (const wheel of this.wheels) {
+      wheel.y = start.y + wheel.radius;
+    }
+    this.updateContacts(false);
+    this.suspension.place(this, this.spec.rideHeight);
+    this.updateContacts(false);
+  }
+
+  /** Half overall body length (including tires/tracks) for solid prop/ball collision. */
+  get halfLength(): number {
+    return this.spec.wheelbase * 0.5 + this.spec.wheelRadius;
+  }
+
+  /** Half overall body width (outer tire/track edge) for solid prop/ball collision. */
+  get halfWidth(): number {
+    return this.spec.track * 0.5 + this.spec.wheelWidth * 0.5;
+  }
+
+  /** Set an external dynamic support surface (e.g. a roll-over ball) under `wheelIndex`, or `-Infinity` to clear. */
+  setWheelDynamicFloor(wheelIndex: number, floorY: number): void {
+    if (wheelIndex >= 0 && wheelIndex < 4) {
+      this.wheelDynamicFloor[wheelIndex] = floorY;
+    }
   }
 
   /** Advance once per fixed update, using the same step duration as VoxelWorld. */
-  step(command: DrivingCommand, dtSeconds = 1 / 60, onRoll?: RollingContactHandler): void {
+  step(
+    command: DrivingCommand,
+    dtSeconds = 1 / 60,
+    onRoll?: RollingContactHandler,
+    onWallImpact?: WallImpactHandler,
+  ): void {
     const dt = Number.isFinite(dtSeconds) ? clamp(dtSeconds, 0, 0.25) : 0;
     const throttle = Number.isFinite(command.throttle) ? clamp(command.throttle, -1, 1) : 0;
     const brake = Number.isFinite(command.brake) ? clamp(command.brake, 0, 1) : 0;
+    const handbrake = Number.isFinite(command.handbrake) ? clamp(command.handbrake ?? 0, 0, 1) : 0;
+    if (command.clutch !== undefined && Number.isFinite(command.clutch)) {
+      this.drivetrain.clutch = clamp(command.clutch, 0, 1);
+    }
     const steerInput = Number.isFinite(command.steer) ? clamp(command.steer, -1, 1) : 0;
-    const steering = this.steering.step(steerInput, this.tuning, dt);
+    const isSkid = this.spec.driveMode === "skid";
+    const steering = isSkid ? 0 : this.steering.step(steerInput, this.tuning, dt);
 
     const [fl, fr, rl, rr] = this.wheels;
     fl.steering = steering;
@@ -322,105 +476,277 @@ export class Buggy {
     // Edits, cellular motion, and steering angle can change wheel support even while parked.
     this.updateContacts();
 
-    const grip = (fl.grip + fr.grip + rl.grip + rr.grip) / 4;
+    const frontGrip = (fl.grip + fr.grip) / 2;
+    const rearGrip = (rl.grip + rr.grip) / 2;
+    const grip = (frontGrip + rearGrip) / 2;
     if (dt === 0) return;
     const previousSpeed = this.speed;
-    const thrust = this.drivetrain.step(
-      throttle * (1 - brake),
-      previousSpeed / BUGGY_WHEEL_RADIUS,
-      this.tuning,
-      dt,
-      this.suspension.bellyLoad,
-    );
-    const drivenSpeed = previousSpeed + thrust * dt;
-    const travelDir = Math.sign(drivenSpeed);
-    const wallResistance = travelDir !== 0 ? this.computeWallResistance(travelDir) : 0;
-    const bellyResistance =
-      this.suspension.bellyLoad * SUSPENSION_GRAVITY * BELLY_FRICTION +
-      this.underbodyDepth * BELLY_PLOW_DRAG;
-    const brakeDecel = grip * brake * BRAKE_DECELERATION * this.tuning.friction;
-    const resistance = grip * ROLLING_RESISTANCE + brakeDecel + bellyResistance + wallResistance;
-    const appliedBrake =
-      brakeDecel > 0 && Math.abs(drivenSpeed) > 0
-        ? clamp(Math.abs(drivenSpeed) / (resistance * dt), 0, 1) *
-          brake *
-          BRAKE_DECELERATION *
-          this.tuning.friction
-        : 0;
-    for (const wheel of this.wheels) {
-      wheel.brakeForce = wheel.grounded ? wheel.grip * appliedBrake : 0;
-    }
-    const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dt);
-    this.speed =
-      magnitude === 0
+    const stopDemand = Math.max(brake, handbrake);
+    const skidYawRateTarget = isSkid
+      ? stopDemand > 0.5
         ? 0
-        : (Math.sign(drivenSpeed) * magnitude) / (1 + (DRAG + 0.0015 * magnitude) * dt);
+        : steerInput * this.spec.skidMaxYawRate
+      : undefined;
 
-    // Bicycle model. Move the rear axle along its tangent at the midpoint
-    // of the turn, then recover the chassis center from the new heading.
-    const distance = this.speed * dt;
-    const frontSupport = (Number(fl.grounded) + Number(fr.grounded)) / 2;
-    const turn = (distance * Math.tan(steering) * frontSupport) / BUGGY_WHEELBASE;
-    const body = this.chassis;
-    const mid = body.heading + turn / 2;
-    const lateral = BUGGY_WHEELBASE * Math.sin(turn / 2);
-    const dx = distance * Math.cos(mid) - lateral * Math.sin(mid);
-    const dz = distance * Math.sin(mid) + lateral * Math.cos(mid);
-
-    // Project each hub's travel onto its own rolling direction. Outside
-    // wheels cover more distance and reversing unwinds the roll.
+    let looseSum = 0;
+    let looseBumpSum = 0;
     for (const wheel of this.wheels) {
-      if (wheel.grounded) {
-        const along = distance - wheel.right * turn;
-        const across = (wheel.forward + BUGGY_WHEELBASE / 2) * turn;
-        const travel = along * Math.cos(wheel.steering) + across * Math.sin(wheel.steering);
-        wheel.rollingSpeed = travel / dt;
-        wheel.spin = wheel.rollingSpeed / wheel.radius + Math.sign(throttle) * wheel.slip;
-        wheel.roll += wheel.spin * dt;
-      } else {
-        wheel.rollingSpeed = 0;
-        wheel.spin = 0;
+      if (!wheel.grounded) continue;
+      const loose = wheel.contact.looseFraction;
+      if (loose > 0) {
+        looseSum += loose;
+        if (wheel.compression > 0) {
+          looseBumpSum += loose * wheel.compression;
+        }
       }
     }
+    const meanLoose = looseSum * 0.25;
+    const meanLooseBump = looseBumpSum * 0.25;
 
-    const acceleration = (this.speed - previousSpeed) / dt;
-    // At low tick rates even the outside front tire must sample overlapping
-    // patches. Integrate drive forces just once and resolve real support along the way.
-    const travel = Math.abs(distance) + Math.abs(turn) * (BUGGY_WHEELBASE + BUGGY_TRACK / 2);
+    let targetSpeed = 0;
+    if (isSkid) {
+      // Heavy hydrostatic crawler drive: crisp high-torque throttle and automatic braking when released.
+      const desired =
+        stopDemand > 0.5 ? 0 : throttle * this.spec.skidMaxSpeed * (1 - meanLoose * 0.14);
+      const wallRes =
+        Math.sign(desired || previousSpeed) !== 0
+          ? this.computeWallResistance(Math.sign(desired || previousSpeed))
+          : 0;
+      const crawlRate =
+        (Math.abs(desired) > Math.abs(previousSpeed) ? 185 : 260) * Math.max(0.35, grip);
+      const speedStep = clamp(desired - previousSpeed, -crawlRate * dt, crawlRate * dt);
+      const cand = previousSpeed + speedStep;
+      const sandSkidDrag = meanLoose * (4.5 + Math.abs(previousSpeed) * 0.06);
+      const mag = Math.max(0, Math.abs(cand) - (wallRes + sandSkidDrag) * dt);
+      targetSpeed = Math.abs(desired) < 1e-4 && mag < 0.25 ? 0 : Math.sign(cand) * mag;
+      const turnShear = Math.abs(skidYawRateTarget ?? 0);
+      const baseDriveForce =
+        Math.abs(throttle) > 0.05
+          ? 48 * Math.abs(throttle)
+          : turnShear > 0.05
+            ? 42 * Math.min(1, turnShear)
+            : 0;
+      const baseSlip = turnShear > 0.05 ? turnShear * 0.48 : 0;
+      for (const w of this.wheels) {
+        const trackLoose = w.contact.looseFraction;
+        w.driveForce = w.grounded
+          ? baseDriveForce * (Math.max(0.4, w.grip) + trackLoose * 0.45)
+          : 0;
+        w.brakeForce = w.grounded && stopDemand > 0.5 ? 90 * Math.max(w.grip, trackLoose * 0.8) : 0;
+        w.slip = w.grounded ? baseSlip * (1 + trackLoose * 0.6) : 0;
+        w.locked = stopDemand > 0.5;
+      }
+    } else {
+      const thrust = this.drivetrain.step(
+        throttle * (1 - stopDemand),
+        previousSpeed / this.spec.wheelRadius,
+        this.tuning,
+        dt,
+        this.suspension.bellyLoad,
+      );
+      const drivenSpeed = previousSpeed + thrust * dt;
+      const absDriven = Math.abs(drivenSpeed);
+      const travelDir = Math.sign(drivenSpeed);
+      const wallResistance = travelDir !== 0 ? this.computeWallResistance(travelDir) : 0;
+      const sandRollBlend = clamp(absDriven / 10, 0.25, 1);
+      const sandPlowResistance =
+        meanLoose *
+          (LOOSE_POWDER_ROLLING_DRAG * sandRollBlend + absDriven * LOOSE_POWDER_SPEED_DRAG) +
+        meanLooseBump * LOOSE_POWDER_BUMP_PLOW_DRAG * clamp(absDriven / 12, 0.2, 1);
+      const underbodyDragScale = 0.42 + 0.58 * this.underbodyHardness;
+      const bellyResistance =
+        this.suspension.bellyLoad *
+          NOMINAL_WEIGHT_GRAVITY *
+          this.tuning.gravity *
+          BELLY_FRICTION *
+          underbodyDragScale +
+        this.underbodyDepth * BELLY_PLOW_DRAG * underbodyDragScale;
+      // Upright hull touches already receive true 3D Coulomb friction in BuggySuspension;
+      // smoothly blend longitudinal hull drag as the body tilts onto its cage.
+      const hullTiltBlend = clamp((0.85 - this.suspension.upY) / 0.3, 0, 1);
+      const hullResistance =
+        hullTiltBlend *
+        this.suspension.hullLoad *
+        NOMINAL_WEIGHT_GRAVITY *
+        this.tuning.gravity *
+        HULL_FRICTION;
+      const frontBrakeDecel = frontGrip * brake * BRAKE_DECELERATION * this.tuning.friction * 0.5;
+      const rearBrakeRate = Math.max(
+        brake * BRAKE_DECELERATION,
+        handbrake * HANDBRAKE_DECELERATION,
+      );
+      const rearBrakeDecel = rearGrip * rearBrakeRate * this.tuning.friction * 0.5;
+      const brakeDecel = frontBrakeDecel + rearBrakeDecel;
+      const resistance =
+        grip * ROLLING_RESISTANCE +
+        sandPlowResistance +
+        brakeDecel +
+        bellyResistance +
+        hullResistance +
+        wallResistance;
+      const decelScale =
+        brakeDecel > 0 && Math.abs(drivenSpeed) > 0
+          ? clamp(Math.abs(drivenSpeed) / (resistance * dt), 0, 1)
+          : 0;
+      const appliedFrontBrake = decelScale * brake * BRAKE_DECELERATION * this.tuning.friction;
+      const rearShearBoost = 1 + handbrake * (HANDBRAKE_SKID_SHEAR_SCALE - 1);
+      const appliedRearBrake = decelScale * rearBrakeRate * this.tuning.friction * rearShearBoost;
+      fl.brakeForce = fl.grounded ? fl.grip * appliedFrontBrake : 0;
+      fr.brakeForce = fr.grounded ? fr.grip * appliedFrontBrake : 0;
+      rl.brakeForce = rl.grounded ? rl.grip * appliedRearBrake : 0;
+      rr.brakeForce = rr.grounded ? rr.grip * appliedRearBrake : 0;
+      const magnitude = Math.max(0, Math.abs(drivenSpeed) - resistance * dt);
+      const linearDrag = drivenSpeed < 0 ? REVERSE_DRAG : DRAG;
+      const quadDrag = drivenSpeed < 0 ? REVERSE_QUAD_DRAG : QUAD_DRAG;
+      targetSpeed =
+        magnitude === 0
+          ? 0
+          : (Math.sign(drivenSpeed) * magnitude) / (1 + (linearDrag + quadDrag * magnitude) * dt);
+
+      for (let i = 0; i < this.wheels.length; i += 1) {
+        const wheel = this.wheels[i];
+        if (!wheel) {
+          continue;
+        }
+        wheel.locked = i >= 2 && handbrake >= 0.5;
+      }
+    }
+    const longitudinalAccel = (targetSpeed - previousSpeed) / dt;
+    const body = this.chassis;
+
+    // Substep horizontal sweeps so fast tires/tracks sample overlapping terrain patches without gaps.
+    const horizSpeed = Math.hypot(this.suspension.vx, this.suspension.vz);
+    const maxSpeedEst = Math.max(Math.abs(targetSpeed), horizSpeed);
+    const travel =
+      maxSpeedEst * dt +
+      Math.max(Math.abs(this.suspension.wy), Math.abs(skidYawRateTarget ?? 0)) *
+        dt *
+        (this.spec.wheelbase + this.spec.track / 2);
     const samples = onRoll
       ? clamp(Math.ceil(travel / PATCH_FLAT_HALF_LENGTH), 1, MAX_SWEEP_SAMPLES)
       : 1;
     const sampleDt = dt / samples;
-    const rolling = distance !== 0 || fl.slip + fr.slip + rl.slip + rr.slip > 0;
+    const stepInput =
+      skidYawRateTarget !== undefined
+        ? {
+            rideHeight: this.spec.rideHeight,
+            longitudinalAccel,
+            pitchAccel: longitudinalAccel * 0.45,
+            steerInput,
+            handbrake,
+            skidYawRateTarget,
+          }
+        : {
+            rideHeight: this.spec.rideHeight,
+            longitudinalAccel,
+            pitchAccel: longitudinalAccel,
+            steerInput,
+            handbrake,
+          };
+
     for (let i = 0; i < samples; i++) {
-      this.suspension.step(
-        this,
-        BUGGY_RIDE_HEIGHT,
-        acceleration,
-        (this.speed * turn) / dt,
-        sampleDt,
-      );
-      body.x += dx / samples;
-      body.z += dz / samples;
-      body.heading += turn / samples;
-      this.updateContacts();
-      if (rolling && body.y >= 0 && onRoll?.(this, command, acceleration, sampleDt)) {
-        this.updateContacts();
+      const prevHeading = body.heading;
+      const move = this.suspension.step(this, stepInput, sampleDt);
+      const skidTurning = skidYawRateTarget !== undefined && Math.abs(skidYawRateTarget) > 0.02;
+      const stationaryHold =
+        !skidTurning &&
+        previousSpeed === 0 &&
+        targetSpeed === 0 &&
+        this.suspension.upY > 0.7 &&
+        (brake > 0 ||
+          (throttle === 0 &&
+            Math.hypot(this.suspension.vx, this.suspension.vz) < 0.05 &&
+            Math.abs(this.suspension.wy) < 0.05));
+      if (stationaryHold) {
+        this.suspension.stopHorizontalVelocity();
+        this._speed = 0;
+      } else if (
+        targetSpeed === 0 &&
+        this.suspension.hullLoad > 0.5 &&
+        this.suspension.upY <= 0.5 &&
+        Math.hypot(this.suspension.vx, this.suspension.vz) < 0.25
+      ) {
+        this.suspension.stopHorizontalVelocity();
+        this._speed = 0;
+      } else if (
+        targetSpeed === 0 &&
+        Math.abs(move.forwardSpeed) < 0.05 &&
+        this.suspension.upY > 0.5
+      ) {
+        const heading = body.heading;
+        const cosH = Math.cos(heading);
+        const sinH = Math.sin(heading);
+        const lat = this.suspension.vx * -sinH + this.suspension.vz * cosH;
+        this.suspension.vx = lat * -sinH;
+        this.suspension.vz = lat * cosH;
+        this._speed = 0;
+      } else {
+        this._speed = move.forwardSpeed;
       }
+      const beforeX = body.x;
+      const beforeZ = body.z;
+      if (!stationaryHold) {
+        this.advanceChassisHorizontally(move.dx, move.dz, 0, onWallImpact);
+      }
+      const actualDx = body.x - beforeX;
+      const actualDz = body.z - beforeZ;
+      this.updateContacts(true, sampleDt);
+
+      // Update each grounded wheel's rolling speed and spin from actual swept hub travel so
+      // `wheel.roll * wheel.radius` tracks true ground travel accurately.
+      const midHeading = prevHeading + move.dHeading * 0.5;
+      const cosMid = Math.cos(midHeading);
+      const sinMid = Math.sin(midHeading);
+      const avgVx = actualDx / sampleDt;
+      const avgVz = actualDz / sampleDt;
+      const avgWy = -move.dHeading / sampleDt;
+      let anyMotion =
+        Math.hypot(actualDx, actualDz) > 1e-6 ||
+        Math.abs(move.dHeading) > 1e-5 ||
+        Math.abs(this.suspension.vy) > 6;
+      for (let w = 0; w < this.wheels.length; w += 1) {
+        const wheel = this.wheels[w];
+        if (!wheel?.grounded) {
+          continue;
+        }
+        const rx = wheel.forward * cosMid - wheel.right * sinMid;
+        const rz = wheel.forward * sinMid + wheel.right * cosMid;
+        const vHubX = avgVx + avgWy * rz;
+        const vHubZ = avgVz - avgWy * rx;
+        const wheelHeading = midHeading + wheel.steering;
+        wheel.rollingSpeed = vHubX * Math.cos(wheelHeading) + vHubZ * Math.sin(wheelHeading);
+        if (wheel.locked) {
+          wheel.spin = 0;
+        } else {
+          const slipSign =
+            throttle !== 0 ? Math.sign(throttle) : Math.sign(wheel.rollingSpeed) || 1;
+          wheel.spin = wheel.rollingSpeed / wheel.radius + slipSign * wheel.slip;
+          wheel.roll += wheel.spin * sampleDt;
+        }
+        if (wheel.slip > 0 || Math.abs(wheel.rollingSpeed) > 1e-3) {
+          anyMotion = true;
+        }
+      }
+
+      // Let loose/soft ground deform under live tire contact BEFORE hard mechanical bump-stops
+      // project the chassis upward, so driving onto a sand bump crushes into it rather than bouncing.
+      if (anyMotion && body.y >= 0 && onRoll?.(this, command, longitudinalAccel, sampleDt)) {
+        this.updateContacts(true, 0);
+      }
+      if (this.suspension.enforceBumpStops(this, this.spec.rideHeight)) {
+        const cosPost = Math.cos(body.heading);
+        const sinPost = Math.sin(body.heading);
+        this.resolveUnderbody(cosPost, sinPost);
+        this.resolveHullContacts();
+      }
+    }
+    if (!isSkid) {
+      this.drivetrain.stepAirborneWheels(throttle, brake, dt, handbrake);
     }
   }
 
   private findSupportSurfaceY(ix: number, iz: number): number {
-    let cellY = this.terrain.getSurfaceY(ix, iz);
-    // A negative index means open air or out-of-bounds. Calling get there would return Stone.
-    while (cellY >= 0) {
-      const phase = MATERIALS[this.terrain.get(ix, cellY, iz)].phase;
-      if (phase !== "empty" && phase !== "liquid") {
-        return cellY;
-      }
-      cellY -= 1;
-    }
-    return -1;
+    return findSupportSurfaceY(this.terrain, ix, iz);
   }
 
   private computeWallResistance(dir: number): number {
@@ -437,7 +763,7 @@ export class Buggy {
       }
       const sinAngle = clamp(excess / (wheel.radius * WALL_LIMIT_RADIUS_RATIO), 0, 0.96);
       const tanAngle = sinAngle / Math.sqrt(1 - sinAngle * sinAngle);
-      totalDrag += SUSPENSION_GRAVITY * WALL_CLIMB_SCALE * tanAngle;
+      totalDrag += NOMINAL_WEIGHT_GRAVITY * this.tuning.gravity * WALL_CLIMB_SCALE * tanAngle;
     }
     return totalDrag / this.wheels.length;
   }
@@ -479,8 +805,12 @@ export class Buggy {
           continue;
         }
         const rimY = contact.contactY + (radius - Math.sqrt(Math.max(0, radiusSq - s * s)));
-        const protrusion = cellY + 1 - rimY;
+        let protrusion = cellY + 1 - rimY;
         if (protrusion > 0) {
+          // Loose sand mounds yield under the leading tread instead of acting like rigid ledges.
+          if (isLoosePowder(this.terrain.get(ix, cellY, iz))) {
+            protrusion *= 0.45;
+          }
           const bin = clamp(Math.floor((v + halfWidth) * binScale), 0, WALL_LATERAL_BINS - 1);
           if (protrusion > (this.wallBins[bin] ?? 0)) {
             this.wallBins[bin] = protrusion;
@@ -508,7 +838,249 @@ export class Buggy {
     return meanProtrusion + perchLift;
   }
 
-  private resolveWheelPatch(wheelIndex: number, wheel: BuggyWheel, heading: number): boolean {
+  private advanceChassisHorizontally(
+    dx: number,
+    dz: number,
+    turn: number,
+    onWallImpact?: WallImpactHandler,
+  ): void {
+    const body = this.chassis;
+    const linear = Math.hypot(dx, dz);
+    const angular = Math.abs(turn) * (this.spec.wheelbase * 0.5 + this.spec.track * 0.5);
+    const totalMove = linear + angular;
+    if (totalMove <= 1e-12) {
+      return;
+    }
+
+    const substeps = Math.max(1, Math.ceil(totalMove / WALL_MICRO_STEP));
+    let subDx = dx / substeps;
+    let subDz = dz / substeps;
+    let subTurn = turn / substeps;
+
+    for (let s = 0; s < substeps; s += 1) {
+      const nextX = body.x + subDx;
+      const nextZ = body.z + subDz;
+      const nextHeading = body.heading + subTurn;
+
+      if (!this.isMoveBlockedByWall(nextX, nextZ, nextHeading)) {
+        body.x = nextX;
+        body.z = nextZ;
+        body.heading = nextHeading;
+        continue;
+      }
+
+      if (onWallImpact && Math.abs(this.speed) > 1e-3) {
+        const preSpeed = this.speed;
+        const impact = onWallImpact(this, nextX, nextZ, nextHeading);
+        if (impact.shatteredCount > 0) {
+          this.speed = impact.remainingSpeed;
+          const speedRatio = clamp(Math.abs(this.speed) / Math.abs(preSpeed), 0, 1);
+          subDx *= speedRatio;
+          subDz *= speedRatio;
+          subTurn *= speedRatio;
+
+          if (!this.isMoveBlockedByWall(nextX, nextZ, nextHeading)) {
+            body.x = nextX;
+            body.z = nextZ;
+            body.heading = nextHeading;
+            if (Math.abs(this.speed) <= 1e-3) {
+              this.speed = 0;
+              break;
+            }
+            continue;
+          }
+          if (Math.abs(this.speed) <= 1e-3) {
+            this.speed = 0;
+            break;
+          }
+        }
+      }
+
+      // Blocked: try sliding along whichever world axis remains clear (without turning into the wall).
+      const canSlideX =
+        Math.abs(subDx) > 1e-6 && !this.isMoveBlockedByWall(nextX, body.z, body.heading);
+      const canSlideZ =
+        Math.abs(subDz) > 1e-6 && !this.isMoveBlockedByWall(body.x, nextZ, body.heading);
+
+      if (canSlideX && (!canSlideZ || Math.abs(subDx) >= Math.abs(subDz))) {
+        body.x = nextX;
+        this.suspension.projectHorizontalVelocity(1, 0);
+        this._speed =
+          this.suspension.vx * Math.cos(body.heading) + this.suspension.vz * Math.sin(body.heading);
+      } else if (canSlideZ) {
+        body.z = nextZ;
+        this.suspension.projectHorizontalVelocity(0, 1);
+        this._speed =
+          this.suspension.vx * Math.cos(body.heading) + this.suspension.vz * Math.sin(body.heading);
+      } else {
+        this.suspension.stopHorizontalVelocity();
+        this._speed = 0;
+        break;
+      }
+    }
+  }
+
+  private isMoveBlockedByWall(nextBodyX: number, nextBodyZ: number, nextHeading: number): boolean {
+    const body = this.chassis;
+    const curCos = Math.cos(body.heading);
+    const curSin = Math.sin(body.heading);
+    const nextCos = Math.cos(nextHeading);
+    const nextSin = Math.sin(nextHeading);
+
+    for (let i = 0; i < this.wheels.length; i += 1) {
+      const wheel = this.wheels[i];
+      if (!wheel) continue;
+
+      const curWX = body.x + wheel.forward * curCos - wheel.right * curSin;
+      const curWZ = body.z + wheel.forward * curSin + wheel.right * curCos;
+      const nextWX = nextBodyX + wheel.forward * nextCos - wheel.right * nextSin;
+      const nextWZ = nextBodyZ + wheel.forward * nextSin + wheel.right * nextCos;
+
+      const wdx = nextWX - curWX;
+      const wdz = nextWZ - curWZ;
+      if (wdx * wdx + wdz * wdz <= 1e-12) {
+        continue;
+      }
+
+      if (
+        this.isWheelBlockedByWall(
+          wheel,
+          curWX,
+          curWZ,
+          nextWX,
+          nextWZ,
+          nextHeading + wheel.steering,
+          wdx,
+          wdz,
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // Also probe the leading chassis nose/tail between the tires so narrow vertical pillars
+    // cannot pass through the hood or grille.
+    const moveDx = nextBodyX - body.x;
+    const moveDz = nextBodyZ - body.z;
+    const fwdDot = moveDx * nextCos + moveDz * nextSin;
+    if (Math.abs(fwdDot) > 1e-6) {
+      const leadSign = fwdDot >= 0 ? 1 : -1;
+      const leadFwd = leadSign * (this.spec.wheelbase * 0.5 + this.spec.wheelRadius * 0.65);
+      const rightX = -nextSin;
+      const rightZ = nextCos;
+      const leadWheelA = leadSign > 0 ? this.wheels[0] : this.wheels[2];
+      const leadWheelB = leadSign > 0 ? this.wheels[1] : this.wheels[3];
+      const avgWheelBottom =
+        0.5 * (leadWheelA.y - leadWheelA.radius + (leadWheelB.y - leadWheelB.radius));
+      const bumperClear = Math.max(7, this.spec.rideHeight - 7);
+      const chassisBumperY =
+        body.y + leadFwd * this.suspension.forwardY - (this.spec.rideHeight - bumperClear);
+      const bumperMinTop = Math.max(avgWheelBottom + bumperClear, chassisBumperY);
+      const bumperHalfW = this.spec.track * 0.36;
+      const baseX = nextBodyX + leadFwd * nextCos;
+      const baseZ = nextBodyZ + leadFwd * nextSin;
+
+      for (let r = -bumperHalfW; r <= bumperHalfW; r += 3) {
+        const ix = Math.floor(baseX + r * rightX);
+        const iz = Math.floor(baseZ + r * rightZ);
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY >= 0 && cellY + 1 > bumperMinTop) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private isWheelBlockedByWall(
+    wheel: BuggyWheel,
+    curX: number,
+    curZ: number,
+    nextX: number,
+    nextZ: number,
+    wheelHeading: number,
+    wdx: number,
+    wdz: number,
+  ): boolean {
+    const radius = wheel.radius;
+    const radiusSq = radius * radius;
+    const halfWidth = Math.max(0.5, BUGGY_CONTACT_PATCH_HALF_WIDTH - WALL_TREAD_INSET);
+    const absBank = Math.abs(this.chassis.bank);
+    const sideBlend = clamp(
+      (absBank - ROLL_HUB_BLEND_START) / (Math.PI * 0.5 - ROLL_HUB_BLEND_START),
+      0,
+      1,
+    );
+    const verticalRadius = radius + (wheel.width * 0.5 - radius) * sideBlend;
+    const curBottom = wheel.y - verticalRadius;
+    const maxClimbTop = curBottom + BUGGY_MAX_CLIMB_STEP;
+
+    const fwdX = Math.cos(wheelHeading);
+    const fwdZ = Math.sin(wheelHeading);
+    const rightX = -fwdZ;
+    const rightZ = fwdX;
+
+    const extentX = Math.abs(fwdX) * radius + Math.abs(rightX) * halfWidth;
+    const extentZ = Math.abs(fwdZ) * radius + Math.abs(rightZ) * halfWidth;
+    const minX = Math.floor(nextX - extentX);
+    const maxX = Math.floor(nextX + extentX);
+    const minZ = Math.floor(nextZ - extentZ);
+    const maxZ = Math.floor(nextZ + extentZ);
+
+    for (let iz = minZ; iz <= maxZ; iz += 1) {
+      const colZ = iz + 0.5;
+      const dzNext = colZ - nextZ;
+      const dzCur = colZ - curZ;
+      for (let ix = minX; ix <= maxX; ix += 1) {
+        const colX = ix + 0.5;
+        const dxCur = colX - curX;
+        // Only columns ahead along the wheel's displacement can block this micro-step.
+        if (dxCur * wdx + dzCur * wdz <= 1e-6) {
+          continue;
+        }
+        const dxNext = colX - nextX;
+        const u = dxNext * fwdX + dzNext * fwdZ;
+        if (Math.abs(u) > radius) {
+          continue;
+        }
+        const v = dxNext * rightX + dzNext * rightZ;
+        if (Math.abs(v) > halfWidth) {
+          continue;
+        }
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY < 0) {
+          continue;
+        }
+        const surfaceTop = cellY + 1;
+        if (surfaceTop <= maxClimbTop) {
+          continue;
+        }
+        // Smooth continuous ramps ahead of the contact patch are climbable slopes, not sheer walls.
+        if (Math.abs(u) > BUGGY_CONTACT_PATCH_HALF_LENGTH) {
+          const prevIx = ix - Math.sign(dxCur);
+          const prevIz = iz - Math.sign(dzCur);
+          const prevY = this.findSupportSurfaceY(prevIx, prevIz);
+          if (prevY >= 0 && cellY - prevY <= 2) {
+            continue;
+          }
+        }
+        const rimY = curBottom + (radius - Math.sqrt(Math.max(0, radiusSq - u * u)));
+        if (surfaceTop > rimY) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private resolveWheelPatch(
+    wheelIndex: number,
+    wheel: BuggyWheel,
+    heading: number,
+    maxClimbTop: number,
+  ): boolean {
     const contact = wheel.contact as MutableWheelContactFootprint;
     const fwdX = Math.cos(heading);
     const fwdZ = Math.sin(heading);
@@ -543,6 +1115,8 @@ export class Buggy {
     let maxBottom = Number.NEGATIVE_INFINITY;
     let hubFloorSum = 0;
     let hubFloorCount = 0;
+    let hubCenterTotal = 0;
+    let hubCenterBuried = 0;
 
     for (let iz = minZ; iz <= maxZ; iz += 1) {
       const dz = iz + 0.5 - wheel.z;
@@ -562,10 +1136,20 @@ export class Buggy {
         if (cellY < 0 || candCount >= MAX_PATCH_CELLS) {
           continue;
         }
+        const surfaceTop = cellY + 1;
+        if (absU <= flat) {
+          hubCenterTotal += 1;
+        }
+        if (surfaceTop > maxClimbTop) {
+          if (absU <= flat) {
+            hubCenterBuried += 1;
+          }
+          continue;
+        }
         const foundMaterial = this.terrain.get(ix, cellY, iz);
 
         const rise = absU <= flat ? 0 : chordHeight - Math.sqrt(radiusSq - u * u);
-        const impliedBottom = cellY + 1 - rise;
+        const impliedBottom = surfaceTop - rise;
         this.candX[candCount] = ix;
         this.candY[candCount] = cellY;
         this.candZ[candCount] = iz;
@@ -576,7 +1160,7 @@ export class Buggy {
         candCount += 1;
 
         if (absU <= flat) {
-          hubFloorSum += cellY + 1;
+          hubFloorSum += surfaceTop;
           hubFloorCount += 1;
         }
 
@@ -587,8 +1171,18 @@ export class Buggy {
     }
 
     if (candCount === 0) {
+      // Only lift onto surfaces above `maxClimbTop` when the entire hub footprint is buried
+      // (e.g., terrain raised directly underneath a parked tire), never when grazing a wall edge.
+      if (
+        Number.isFinite(maxClimbTop) &&
+        hubCenterTotal > 0 &&
+        hubCenterBuried === hubCenterTotal
+      ) {
+        return this.resolveWheelPatch(wheelIndex, wheel, heading, Number.POSITIVE_INFINITY);
+      }
       contact.count = 0;
       contact.grip = 0;
+      contact.looseFraction = 0;
       wheel.material = MaterialId.Empty;
       this.wheelMeanU[wheelIndex] = 0;
       this.wheelHubFloorY[wheelIndex] = 0;
@@ -598,6 +1192,7 @@ export class Buggy {
     const minActiveBottom = maxBottom - CONTACT_HEIGHT_TOLERANCE;
     let activeCount = 0;
     let gripSum = 0;
+    let looseCount = 0;
     let uSum = 0;
     let seenCount = 0;
 
@@ -618,6 +1213,9 @@ export class Buggy {
       activeCount += 1;
 
       gripSum += MATERIALS[mat].tireGrip;
+      if (isLoosePowder(mat)) {
+        looseCount += 1;
+      }
       uSum += u;
 
       const prevCount = this.materialCounts[mat] ?? 0;
@@ -654,14 +1252,19 @@ export class Buggy {
       this.materialMinDistSq[mat] = Number.POSITIVE_INFINITY;
     }
 
+    const dynamicFloor = this.wheelDynamicFloor[wheelIndex] ?? Number.NEGATIVE_INFINITY;
+    const resolvedBottom =
+      dynamicFloor > maxBottom && dynamicFloor <= maxClimbTop + 2 ? dynamicFloor : maxBottom;
+
     contact.count = activeCount;
-    contact.contactY = maxBottom;
+    contact.contactY = resolvedBottom;
     contact.grip = activeCount > 0 ? gripSum / activeCount : 0;
+    contact.looseFraction = activeCount > 0 ? looseCount / activeCount : 0;
     wheel.material = dominantMaterial;
     this.wheelMeanU[wheelIndex] = activeCount > 0 ? uSum / activeCount : 0;
     this.wheelHubFloorY[wheelIndex] = hubFloorCount > 0 ? hubFloorSum / hubFloorCount : maxBottom;
     // Keep the resolved contact plane until suspension reach is settled across all four wheels.
-    wheel.y = maxBottom;
+    wheel.y = resolvedBottom;
     return activeCount > 0;
   }
 
@@ -673,22 +1276,29 @@ export class Buggy {
 
   private resolveUnderbody(cos: number, sin: number): void {
     const [fl, fr, rl, rr] = this.wheels;
-    // Only engage underbody high-centering while both axles remain over terrain,
-    // so driving off a world edge falls cleanly instead of snagging the belly on the lip.
+    const ub = this.underbody as MutableUnderbodyContactFootprint;
+    // Only engage underbody high-centering while upright and both axles remain over terrain,
+    // so tipped rollovers and driving off a world edge never snag the belly.
     if (
+      this.suspension.upY <= 0.35 ||
       (!this.wheelOverTerrain(fl) && !this.wheelOverTerrain(fr)) ||
       (!this.wheelOverTerrain(rl) && !this.wheelOverTerrain(rr))
     ) {
       this.underbodyContact = 0;
       this.underbodyDepth = 0;
+      this.underbodyHardness = 0;
       this.underbodyFloor = Number.NEGATIVE_INFINITY;
+      ub.count = 0;
+      ub.meanHardness = 0;
       return;
     }
 
     const body = this.chassis;
-    const halfWheelbase = BUGGY_WHEELBASE / 2;
-    const halfTrack = BUGGY_TRACK / 2;
+    const halfWheelbase = this.spec.wheelbase / 2;
+    const halfTrack = this.spec.track / 2;
+    const underbodyDrop = this.spec.underbodyDrop;
     let intrusionSum = 0;
+    let hardnessSum = 0;
     let hitCount = 0;
     let frontHits = 0;
     let rearHits = 0;
@@ -703,10 +1313,11 @@ export class Buggy {
         if (cellY < 0) {
           continue;
         }
-        const localBottom = body.y + this.suspension.planeRise(nf, nr) - UNDERBODY_DROP;
+        const localBottom = body.y + this.suspension.planeRise(nf, nr) - underbodyDrop;
         const intrusion = cellY + 1 - localBottom;
         if (intrusion > 0) {
           intrusionSum += intrusion;
+          hardnessSum += MATERIALS[this.terrain.get(ix, cellY, iz)].hardness;
           hitCount += 1;
           if (nf > 0) frontHits += 1;
           if (nf < 0) rearHits += 1;
@@ -714,231 +1325,254 @@ export class Buggy {
       }
     }
 
-    if (hitCount > 0 && frontHits > 0 && rearHits > 0) {
-      this.underbodyContact = hitCount / UNDERBODY_SAMPLE_COUNT;
-      this.underbodyDepth = intrusionSum / UNDERBODY_SAMPLE_COUNT;
-      this.underbodyFloor = body.y + intrusionSum / hitCount;
-    } else {
-      this.underbodyContact = 0;
-      this.underbodyDepth = 0;
-      this.underbodyFloor = Number.NEGATIVE_INFINITY;
-    }
-  }
-
-  private updateContacts(): void {
-    const body = this.chassis;
-    const cos = Math.cos(body.heading);
-    const sin = Math.sin(body.heading);
-    const restBottom = body.y - BUGGY_RIDE_HEIGHT;
-    let highest = restBottom;
-
-    for (let i = 0; i < this.wheels.length; i += 1) {
-      const wheel = this.wheels[i];
-      if (!wheel) continue;
-      wheel.x = body.x + wheel.forward * cos - wheel.right * sin;
-      wheel.z = body.z + wheel.forward * sin + wheel.right * cos;
-      if (this.resolveWheelPatch(i, wheel, body.heading + wheel.steering)) {
-        if (wheel.y > highest) {
-          highest = wheel.y;
+    // Also check front and rear axle differential housings between the inner tire sidewalls.
+    const frontAxleBottom = (fl.y + fr.y) * 0.5 - AXLE_HOUSING_RADIUS;
+    const rearAxleBottom = (rl.y + rr.y) * 0.5 - AXLE_HOUSING_RADIUS;
+    let axleHitCount = 0;
+    let axleIntrusionSum = 0;
+    let axleHardnessSum = 0;
+    for (let a = 0; a < 2; a += 1) {
+      const axleFwd = a === 0 ? halfWheelbase : -halfWheelbase;
+      const axleBottom = a === 0 ? frontAxleBottom : rearAxleBottom;
+      for (const nr of UNDERBODY_RIGHT_NORMS) {
+        const fz = nr * halfTrack;
+        const ix = Math.floor(body.x + axleFwd * cos - fz * sin);
+        const iz = Math.floor(body.z + axleFwd * sin + fz * cos);
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY < 0) continue;
+        const intrusion = cellY + 1 - axleBottom;
+        if (intrusion > 0) {
+          axleHitCount += 1;
+          axleIntrusionSum += intrusion;
+          axleHardnessSum += MATERIALS[this.terrain.get(ix, cellY, iz)].hardness;
         }
       }
     }
 
-    for (const wheel of this.wheels) {
-      const contact = wheel.contact as MutableWheelContactFootprint;
-      const extended = restBottom + this.suspension.mountRise(wheel) - MAX_DROOP;
-      if (!wheel.grounded || wheel.y < Math.max(highest - BUGGY_SUSPENSION_TRAVEL, extended)) {
+    if (hitCount > 0 && frontHits > 0 && rearHits > 0) {
+      this.underbodyContact = hitCount / UNDERBODY_SAMPLE_COUNT;
+      this.underbodyDepth = intrusionSum / UNDERBODY_SAMPLE_COUNT;
+      this.underbodyHardness = hardnessSum / hitCount;
+      this.underbodyFloor = body.y + intrusionSum / hitCount;
+    } else if (hitCount > 0 || axleHitCount > 0) {
+      // Partial belly or axle housing graze: report soft plowing depth without snapping the
+      // chassis upward onto a full high-centering floor.
+      const totalHits = hitCount + axleHitCount;
+      this.underbodyContact = 0;
+      this.underbodyDepth = (intrusionSum + axleIntrusionSum) / (UNDERBODY_SAMPLE_COUNT + 6);
+      this.underbodyHardness = (hardnessSum + axleHardnessSum) / totalHits;
+      this.underbodyFloor = Number.NEGATIVE_INFINITY;
+    } else {
+      this.underbodyContact = 0;
+      this.underbodyDepth = 0;
+      this.underbodyHardness = 0;
+      this.underbodyFloor = Number.NEGATIVE_INFINITY;
+      ub.count = 0;
+      ub.meanHardness = 0;
+      return;
+    }
+
+    // Fast path completed above when clear; now collect exact contacting voxel columns under the
+    // chassis belly and axle housings so terrain interaction (scraping/plowing) can deform soft soil.
+    const rightX = -sin;
+    const rightZ = cos;
+    const bellyHalfLen = halfWheelbase + 3;
+    const bellyHalfWid = halfTrack * 0.56;
+    const extentX = Math.abs(cos) * bellyHalfLen + Math.abs(rightX) * bellyHalfWid;
+    const extentZ = Math.abs(sin) * bellyHalfLen + Math.abs(rightZ) * bellyHalfWid;
+    const minX = Math.floor(body.x - extentX);
+    const maxX = Math.floor(body.x + extentX);
+    const minZ = Math.floor(body.z - extentZ);
+    const maxZ = Math.floor(body.z + extentZ);
+
+    let cellCount = 0;
+    let cellHardnessSum = 0;
+    for (let iz = minZ; iz <= maxZ; iz += 1) {
+      const dz = iz + 0.5 - body.z;
+      for (let ix = minX; ix <= maxX; ix += 1) {
+        if (cellCount >= MAX_UNDERBODY_CELLS) {
+          break;
+        }
+        const dx = ix + 0.5 - body.x;
+        const u = dx * cos + dz * sin;
+        const absU = Math.abs(u);
+        if (absU > bellyHalfLen) {
+          continue;
+        }
+        const v = dx * rightX + dz * rightZ;
+        const absV = Math.abs(v);
+        if (absV > bellyHalfWid) {
+          continue;
+        }
+
+        const inBelly = absU <= halfWheelbase * 0.82 && absV <= halfTrack * 0.42;
+        const inFrontAxle = Math.abs(u - halfWheelbase) <= 3 && absV <= bellyHalfWid;
+        const inRearAxle = Math.abs(u + halfWheelbase) <= 3 && absV <= bellyHalfWid;
+        if (!inBelly && !inFrontAxle && !inRearAxle) {
+          continue;
+        }
+
+        const cellY = this.findSupportSurfaceY(ix, iz);
+        if (cellY < 0) {
+          continue;
+        }
+        let localBottom = Number.POSITIVE_INFINITY;
+        if (inBelly) {
+          localBottom =
+            body.y + this.suspension.planeRise(u / halfWheelbase, v / halfTrack) - underbodyDrop;
+        }
+        if (inFrontAxle && frontAxleBottom < localBottom) {
+          localBottom = frontAxleBottom;
+        }
+        if (inRearAxle && rearAxleBottom < localBottom) {
+          localBottom = rearAxleBottom;
+        }
+
+        const intrusion = cellY + 1 - localBottom;
+        if (intrusion <= 0) {
+          continue;
+        }
+
+        const mat = this.terrain.get(ix, cellY, iz);
+        ub.cellX[cellCount] = ix;
+        ub.cellY[cellCount] = cellY;
+        ub.cellZ[cellCount] = iz;
+        ub.cellMaterial[cellCount] = mat;
+        ub.cellIntrusion[cellCount] = intrusion;
+        cellHardnessSum += MATERIALS[mat].hardness;
+        cellCount += 1;
+      }
+    }
+
+    ub.count = cellCount;
+    ub.meanHardness = cellCount > 0 ? cellHardnessSum / cellCount : this.underbodyHardness;
+  }
+
+  protected resolveHullContacts(): void {
+    const body = this.chassis;
+    const v = this.hullVecScratch;
+    for (let p = 0; p < this.hullPoints.length; p += 1) {
+      const pt = this.hullPoints[p];
+      if (!pt) {
+        this.hullGroundY[p] = Number.NEGATIVE_INFINITY;
+        continue;
+      }
+      this.suspension.rotateLocalToWorld(pt.localX, pt.localY, pt.localZ, v);
+      const cellY = this.findSupportSurfaceY(Math.floor(body.x + v.x), Math.floor(body.z + v.z));
+      this.hullGroundY[p] = cellY >= 0 ? cellY + 1 : Number.NEGATIVE_INFINITY;
+    }
+  }
+
+  protected updateContacts(constrainStep = true, dt = 0): void {
+    const body = this.chassis;
+    const cos = Math.cos(body.heading);
+    const sin = Math.sin(body.heading);
+    const upY = this.suspension.upY;
+    const absBank = Math.abs(body.bank);
+    const rideHeight = this.spec.rideHeight;
+    const restBottom = body.y - rideHeight;
+    const treadCanGround = upY > ROLL_WHEEL_GROUND_MIN_COS;
+
+    // Upright turns keep axles centered under the chassis via suspension links; once the body
+    // rolls past normal suspension articulation, wheel hubs follow the rigid 3D rotated frame.
+    const blendRaw = clamp(
+      (absBank - ROLL_HUB_BLEND_START) / (ROLL_HUB_BLEND_END - ROLL_HUB_BLEND_START),
+      0,
+      1,
+    );
+    const rollBlend = blendRaw * blendRaw * (3 - 2 * blendRaw);
+
+    if (!treadCanGround) {
+      const v = this.hullVecScratch;
+      for (const wheel of this.wheels) {
+        const contact = wheel.contact as MutableWheelContactFootprint;
         wheel.material = MaterialId.Empty;
         contact.count = 0;
         contact.grip = 0;
-        contact.contactY = extended;
+        contact.looseFraction = 0;
         wheel.load = 0;
         wheel.flatLength = 0;
-      } else if (wheel.flatLength === 0) {
-        wheel.flatLength = PATCH_FLAT_HALF_LENGTH;
+        const targetRest = upY < 0 ? 0 : -MAX_DROOP * 0.5;
+        const nextComp = constrainStep
+          ? clamp(
+              wheel.compression +
+                clamp(targetRest - wheel.compression, -AIR_DROOP_RATE * dt, AIR_DROOP_RATE * dt),
+              -MAX_DROOP,
+              MAX_BUMP,
+            )
+          : targetRest;
+        wheel.compression = nextComp;
+        const localHubY = -(rideHeight - wheel.radius) + nextComp;
+        this.suspension.rotateLocalToWorld(wheel.forward, localHubY, wheel.right, v);
+        wheel.x = body.x + v.x;
+        wheel.y = body.y + v.y;
+        wheel.z = body.z + v.z;
+        contact.contactY = wheel.y - wheel.radius;
       }
-      wheel.y = contact.contactY + wheel.radius;
-      wheel.compression = contact.contactY - (extended + MAX_DROOP);
+      this.resolveUnderbody(cos, sin);
+      this.resolveHullContacts();
+      return;
+    }
+
+    const v = this.hullVecScratch;
+    for (let i = 0; i < this.wheels.length; i += 1) {
+      const wheel = this.wheels[i];
+      if (!wheel) continue;
+      const flatX = body.x + wheel.forward * cos - wheel.right * sin;
+      const flatZ = body.z + wheel.forward * sin + wheel.right * cos;
+      if (rollBlend > 0) {
+        const localHubY = -(rideHeight - wheel.radius) + wheel.compression;
+        this.suspension.rotateLocalToWorld(wheel.forward, localHubY, wheel.right, v);
+        wheel.x = flatX + (body.x + v.x - flatX) * rollBlend;
+        wheel.z = flatZ + (body.z + v.z - flatZ) * rollBlend;
+      } else {
+        wheel.x = flatX;
+        wheel.z = flatZ;
+      }
+      const mountBottom = restBottom + this.suspension.mountRise(wheel);
+      const maxClimbTop = constrainStep
+        ? Math.max(wheel.y - wheel.radius, mountBottom) + BUGGY_MAX_CLIMB_STEP
+        : Number.POSITIVE_INFINITY;
+      this.resolveWheelPatch(i, wheel, body.heading + wheel.steering, maxClimbTop);
+    }
+
+    for (const wheel of this.wheels) {
+      const contact = wheel.contact as MutableWheelContactFootprint;
+      const mountBottom = restBottom + this.suspension.mountRise(wheel);
+      const extended = mountBottom - MAX_DROOP;
+      if (!wheel.grounded || wheel.y < extended) {
+        wheel.material = MaterialId.Empty;
+        contact.count = 0;
+        contact.grip = 0;
+        contact.looseFraction = 0;
+        // Extend airborne suspension smoothly rather than snapping instantly to full droop like stilts.
+        const targetCompression = constrainStep
+          ? clamp(wheel.compression - AIR_DROOP_RATE * dt, -MAX_DROOP, MAX_BUMP)
+          : -MAX_DROOP;
+        if (rollBlend > 0) {
+          const flatWheelY = mountBottom + targetCompression + wheel.radius;
+          const localHubY = -(rideHeight - wheel.radius) + targetCompression;
+          this.suspension.rotateLocalToWorld(wheel.forward, localHubY, wheel.right, v);
+          const blendedWheelY = flatWheelY + (body.y + v.y - flatWheelY) * rollBlend;
+          wheel.y = blendedWheelY;
+          contact.contactY = blendedWheelY - wheel.radius;
+        } else {
+          contact.contactY = mountBottom + targetCompression;
+          wheel.y = contact.contactY + wheel.radius;
+        }
+        wheel.compression = targetCompression;
+        wheel.load = 0;
+        wheel.flatLength = 0;
+      } else {
+        if (wheel.flatLength === 0) {
+          wheel.flatLength = PATCH_FLAT_HALF_LENGTH;
+        }
+        wheel.y = contact.contactY + wheel.radius;
+        wheel.compression = clamp(contact.contactY - mountBottom, -MAX_DROOP, MAX_BUMP);
+      }
     }
 
     this.resolveUnderbody(cos, sin);
-  }
-}
-
-interface TireSprayProfile {
-  readonly rollRate: number;
-  readonly slipRate: number;
-  readonly sizeMin: number;
-  readonly sizeMax: number;
-  readonly liftMin: number;
-  readonly liftMax: number;
-  readonly kickSpeed: number;
-  readonly ageMin: number;
-  readonly ageMax: number;
-  readonly fleckMaterial: MaterialId | null;
-  readonly fleckChance: number;
-}
-
-const TIRE_SPRAY: Readonly<Partial<Record<MaterialId, TireSprayProfile>>> = {
-  [MaterialId.Sand]: {
-    rollRate: 0.65,
-    slipRate: 0.75,
-    sizeMin: 0.22,
-    sizeMax: 0.34,
-    liftMin: 5.5,
-    liftMax: 9.0,
-    kickSpeed: 3.4,
-    ageMin: 18,
-    ageMax: 26,
-    fleckMaterial: null,
-    fleckChance: 0,
-  },
-  [MaterialId.Earth]: {
-    rollRate: 0.38,
-    slipRate: 0.55,
-    sizeMin: 0.18,
-    sizeMax: 0.28,
-    liftMin: 4.8,
-    liftMax: 7.5,
-    kickSpeed: 2.8,
-    ageMin: 15,
-    ageMax: 22,
-    fleckMaterial: null,
-    fleckChance: 0,
-  },
-  [MaterialId.Grass]: {
-    rollRate: 0.22,
-    slipRate: 0.42,
-    sizeMin: 0.15,
-    sizeMax: 0.24,
-    liftMin: 4.2,
-    liftMax: 6.6,
-    kickSpeed: 2.5,
-    ageMin: 13,
-    ageMax: 20,
-    fleckMaterial: MaterialId.Earth,
-    fleckChance: 0.35,
-  },
-  [MaterialId.Clay]: {
-    rollRate: 0.14,
-    slipRate: 0.35,
-    sizeMin: 0.14,
-    sizeMax: 0.22,
-    liftMin: 4.0,
-    liftMax: 6.0,
-    kickSpeed: 2.2,
-    ageMin: 12,
-    ageMax: 18,
-    fleckMaterial: null,
-    fleckChance: 0,
-  },
-  [MaterialId.Stone]: {
-    rollRate: 0,
-    slipRate: 0.45,
-    sizeMin: 0.12,
-    sizeMax: 0.19,
-    liftMin: 3.4,
-    liftMax: 5.2,
-    kickSpeed: 2.0,
-    ageMin: 10,
-    ageMax: 16,
-    fleckMaterial: null,
-    fleckChance: 0,
-  },
-};
-
-const MAX_SPRAY_PER_WHEEL_TICK = 2;
-
-/**
- * Deterministically emit short-lived surface spray/dust behind grounded buggy tires
- * using the world's seeded PRNG and pre-allocated dust pool (zero terrain mutation).
- */
-export function emitBuggyTireSpray(
-  target: TireSprayTarget,
-  buggy: Buggy,
-  command: DrivingCommand,
-  dtSeconds = 1 / 60,
-): void {
-  const absSpeed = Math.abs(buggy.speed);
-  const throttle = clamp(command.throttle, -1, 1);
-  const brake = clamp(command.brake, 0, 1);
-  const steer = clamp(buggy.steering.normalized, -1, 1);
-  if (absSpeed < 0.35 && Math.abs(throttle) < 0.05) {
-    return;
-  }
-
-  const dtScale = dtSeconds > 0 ? dtSeconds * 60 : 1;
-  const speedFactor = Math.min(1, absSpeed / 45);
-  const brakeSlip = brake * Math.min(1, absSpeed / 18);
-  const turnSlip = Math.abs(steer) * clamp((absSpeed - 14) / 32, 0, 1);
-  const travelSign = absSpeed >= 0.2 ? Math.sign(buggy.speed) : Math.sign(throttle) || 1;
-
-  for (const wheel of buggy.wheels) {
-    if (!wheel.grounded) {
-      continue;
-    }
-    const profile = TIRE_SPRAY[wheel.material];
-    if (!profile) {
-      continue;
-    }
-
-    const tractionSlip = Math.max(wheel.slip / 5, Math.abs(throttle) * clamp(1 - wheel.grip, 0, 1));
-    const slipFactor = Math.min(1.5, brakeSlip + turnSlip + tractionSlip);
-    const expected = (profile.rollRate * speedFactor + profile.slipRate * slipFactor) * dtScale;
-    if (expected <= 0) {
-      continue;
-    }
-
-    let count = Math.floor(expected);
-    if (target.nextFloat() < expected - count) {
-      count += 1;
-    }
-    if (count > MAX_SPRAY_PER_WHEEL_TICK) {
-      count = MAX_SPRAY_PER_WHEEL_TICK;
-    }
-    if (count <= 0) {
-      continue;
-    }
-
-    const wheelHeading = buggy.chassis.heading + wheel.steering;
-    const fwdX = Math.cos(wheelHeading) * travelSign;
-    const fwdZ = Math.sin(wheelHeading) * travelSign;
-    const rightX = -fwdZ;
-    const rightZ = fwdX;
-    const froudeScale = Math.sqrt(wheel.radius / BASE_WHEEL_RADIUS);
-    const sizeScale = clamp(wheel.radius / 2.2, 1, 5);
-    const contactOffset = wheel.radius * 0.65;
-    const contactY = wheel.y - wheel.radius + Math.min(1.2, wheel.radius * 0.1);
-    const treadSpan = wheel.width * 0.72;
-
-    for (let i = 0; i < count; i += 1) {
-      const lateral = (target.nextFloat() - 0.5) * treadSpan;
-      const px = wheel.x - fwdX * contactOffset + rightX * lateral;
-      const py = contactY + target.nextFloat() * Math.min(1.0, wheel.radius * 0.08);
-      const pz = wheel.z - fwdZ * contactOffset + rightZ * lateral;
-
-      const kick =
-        profile.kickSpeed * froudeScale * 0.65 +
-        absSpeed * 0.22 +
-        target.nextFloat() * (1.4 * froudeScale * 0.65);
-      const spread = (target.nextFloat() - 0.5) * (2.2 * froudeScale * 0.65);
-      const vx = -fwdX * kick + rightX * spread;
-      const vy =
-        (profile.liftMin + target.nextFloat() * (profile.liftMax - profile.liftMin)) *
-        froudeScale *
-        0.65;
-      const vz = -fwdZ * kick + rightZ * spread;
-
-      const mat =
-        profile.fleckMaterial !== null && target.nextFloat() < profile.fleckChance
-          ? profile.fleckMaterial
-          : wheel.material;
-      const shade = target.nextInt(4);
-      const size =
-        (profile.sizeMin + target.nextFloat() * (profile.sizeMax - profile.sizeMin)) * sizeScale;
-      const maxAge = profile.ageMin + target.nextInt(profile.ageMax - profile.ageMin + 1);
-
-      target.spawnDust(px, py, pz, vx, vy, vz, mat, shade, size, maxAge);
-    }
+    this.resolveHullContacts();
   }
 }

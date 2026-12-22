@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { Buggy } from "../sim/buggy.ts";
+import { MaterialId } from "../sim/materials.ts";
 import { BUGGY_PLANNING_ENVELOPE } from "../sim/voxelCourse.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
 import { BuggyMeshOverlay, type BuggyPoseSource, type BuggyWheelPose } from "./buggyMesh.ts";
@@ -169,7 +170,7 @@ describe("BuggyMeshOverlay", () => {
     overlay.dispose();
   });
 
-  it("applies chassis angles in local order and poses upright wheels at their live hubs", () => {
+  it("applies chassis angles in local order and cambers wheels by live axle slope and suspension travel", () => {
     const world = new VoxelWorld(300, 20, 120, 0x517cc1b7, 16);
     const buggy = new Buggy(world, world.seedDrivingCourse().start);
     const overlay = new BuggyMeshOverlay(buggy);
@@ -189,8 +190,8 @@ describe("BuggyMeshOverlay", () => {
       const mesh = overlay.wheels[i];
       expect(mesh?.position.toArray()).toEqual([wheel.x, wheel.y, wheel.z]);
       expect(mesh?.scale.x).toBe(wheel.radius);
-      reference.rotation.set(0, 0, 0);
-      reference.rotateY(-(body.heading + wheel.steering)).rotateZ(-wheel.roll);
+      const expectedCamber = -Math.sign(wheel.right) * wheel.compression * 0.022;
+      reference.rotation.set(expectedCamber, -(body.heading + wheel.steering), -wheel.roll, "YXZ");
       expect(mesh?.quaternion.angleTo(reference.quaternion)).toBeCloseTo(0);
     }
     overlay.dispose();
@@ -465,14 +466,24 @@ describe("BuggyMeshOverlay", () => {
           expectVec3Close(rearLeft, rl);
           expectVec3Close(rearRight, rr);
 
-          // Upright tire contact: lowest actual mesh vertex stays right on the supporting ground plane.
+          // Tire contact and camber: upright on level ground, cambered to follow side slopes on banked terrain.
           for (const [i, wheel] of initial.pose.wheels.entries()) {
             const mesh = overlay.wheels[i];
             if (!mesh) throw new Error(`Missing wheel mesh ${i}`);
             const minY = getMeshWorldMinY(mesh);
             const groundY = next.groundHeights[i] ?? 0;
-            // Tread lugs have outer radius ~0.995..1.0005 of wheel.radius across the 20-lug perimeter.
-            expect(Math.abs(minY - groundY)).toBeLessThan(radius * 0.02);
+            const hasSlope =
+              Math.abs(scenario.bankSlope) > 0 ||
+              (Math.abs(scenario.pitchSlope) > 0 && Math.abs(wheel.steering) > 0);
+            if (hasSlope) {
+              expect(Math.abs(mesh.rotation.x)).toBeGreaterThan(0.05);
+              // Cambered tire's downhill tread edge hugs the lower side of the slope within ~0.12*R.
+              expect(Math.abs(minY - groundY)).toBeLessThan(radius * 0.14);
+            } else {
+              expect(mesh.rotation.x).toBeCloseTo(0, 5);
+              // Tread lugs have outer radius ~0.995..1.0005 of wheel.radius across the 20-lug perimeter.
+              expect(Math.abs(minY - groundY)).toBeLessThan(radius * 0.02);
+            }
             expect(mesh.position.y - wheel.radius).toBeCloseTo(groundY, 5);
           }
         }
@@ -505,6 +516,57 @@ describe("BuggyMeshOverlay", () => {
       // Axles still span the full 28-voxel hub track exactly.
       const [frontLeft, frontRight] = getLinkEndpoints(overlay.axles[0]);
       expect(frontLeft.distanceTo(frontRight)).toBeCloseTo(28, 4);
+    } finally {
+      overlay.dispose();
+    }
+  });
+
+  it("keeps axles, shocks, steering links, and wheel orientations aligned through a full rollover", () => {
+    const flat = { getSurfaceY: () => 0, get: () => MaterialId.Stone };
+    const buggy = new Buggy(flat, { x: 0, y: 1, z: 0, heading: 0 });
+    const overlay = new BuggyMeshOverlay(buggy);
+    try {
+      const restTrack = overlay.dimensions.track;
+      buggy.tuning.set("friction", 1.4);
+      buggy.drivetrain.gear = 5;
+      buggy.speed = 175;
+      let checkedSide = false;
+      let checkedInverted = false;
+      for (let tick = 0; tick < 240; tick += 1) {
+        const steer = tick < 110 ? 1 : 0;
+        buggy.step({ throttle: steer, brake: 0, steer });
+        overlay.update();
+        const absBank = Math.abs(buggy.chassis.bank);
+        if (!checkedSide && absBank > (85 * Math.PI) / 180 && absBank < (115 * Math.PI) / 180) {
+          checkedSide = true;
+          const [fl, fr] = getLinkEndpoints(overlay.axles[0]);
+          const [rl, rr] = getLinkEndpoints(overlay.axles[1]);
+          expect(fl.distanceTo(fr)).toBeCloseTo(restTrack, 1);
+          expect(rl.distanceTo(rr)).toBeCloseTo(restTrack, 1);
+          // Wheel local +Z (axle axis) tilts with the rolled axle instead of staying clamped upright.
+          const wheelAxis = new THREE.Vector3(0, 0, 1).applyQuaternion(
+            overlay.wheels[0]?.quaternion ?? new THREE.Quaternion(),
+          );
+          expect(Math.abs(wheelAxis.y)).toBeGreaterThan(0.8);
+        }
+        if (!checkedInverted && absBank > (150 * Math.PI) / 180) {
+          checkedInverted = true;
+          const [fl, fr] = getLinkEndpoints(overlay.axles[0]);
+          expect(fl.distanceTo(fr)).toBeCloseTo(restTrack, 1);
+          // Wheel local +Z (axle axis) points opposite chassis-right once rolled past 150°.
+          const wheelAxis = new THREE.Vector3(0, 0, 1).applyQuaternion(
+            overlay.wheels[2]?.quaternion ?? new THREE.Quaternion(),
+          );
+          const chassisRight = new THREE.Vector3(
+            -Math.sin(buggy.chassis.heading),
+            0,
+            Math.cos(buggy.chassis.heading),
+          );
+          expect(wheelAxis.dot(chassisRight)).toBeLessThan(-0.85);
+        }
+      }
+      expect(checkedSide).toBe(true);
+      expect(checkedInverted).toBe(true);
     } finally {
       overlay.dispose();
     }

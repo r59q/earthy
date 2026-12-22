@@ -24,8 +24,8 @@ function assertZeroFloatingVoxels(world: VoxelWorld): void {
   // Seed flood fill from all occupied voxels resting on the bedrock floor (y = 0).
   for (let z = 0; z < world.depth; z += 1) {
     for (let x = 0; x < world.width; x += 1) {
-      const idx = world.indexOf(x, 0, z);
-      if (world.cells[idx] !== MaterialId.Empty) {
+      if (world.getCell(x, 0, z) !== MaterialId.Empty) {
+        const idx = world.indexOf(x, 0, z);
         visited[idx] = 1;
         queue[tail++] = idx;
       }
@@ -51,7 +51,7 @@ function assertZeroFloatingVoxels(world: VoxelWorld): void {
     for (const [nx, ny, nz] of neighbors) {
       if (!world.inBounds(nx, ny, nz)) continue;
       const nIdx = world.indexOf(nx, ny, nz);
-      if (visited[nIdx] === 0 && world.cells[nIdx] !== MaterialId.Empty) {
+      if (visited[nIdx] === 0 && world.getCell(nx, ny, nz) !== MaterialId.Empty) {
         visited[nIdx] = 1;
         queue[tail++] = nIdx;
       }
@@ -61,14 +61,14 @@ function assertZeroFloatingVoxels(world: VoxelWorld): void {
   for (let y = 1; y < world.height; y += 1) {
     for (let z = 0; z < world.depth; z += 1) {
       for (let x = 0; x < world.width; x += 1) {
+        if (world.getCell(x, y, z) === MaterialId.Empty) continue;
         const idx = world.indexOf(x, y, z);
-        if (world.cells[idx] === MaterialId.Empty) continue;
 
         // Every occupied voxel must be 6-connected to ground (zero disconnected islands).
         expect(visited[idx]).toBe(1);
 
         // And outside direct contact with the resting boulder flank, every voxel has solid support below.
-        const belowEmpty = world.cells[idx - world.strideY] === MaterialId.Empty;
+        const belowEmpty = world.getCell(x, y - 1, z) === MaterialId.Empty;
         if (belowEmpty) {
           const supportedByBoulder =
             rock !== null && rock.state === "landed" && rock.containsCell(x, y - 1, z, 0.25);
@@ -88,7 +88,7 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
     if (!rock) throw new Error("Expected seeded demo boulder");
     const initialY = rock.y;
     const initialQw = rock.qw;
-    const initialCells = world.cells.slice();
+    const initialSnapshot = world.snapshot();
 
     // Measure original strata at the impact center column before the drop.
     const cx = Math.floor(rock.x);
@@ -113,7 +113,7 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
     advance(world, 15);
     expect(rock.y).toBeLessThan(initialY);
     expect(rock.qw).not.toBe(initialQw);
-    expect(world.cells).toEqual(initialCells);
+    expect(world.matchesSnapshot(initialSnapshot, false)).toBe(true);
     expect(world.isSettling).toBe(false);
 
     // Advance until first contact with Grass.
@@ -212,11 +212,11 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
     assertZeroFloatingVoxels(world);
 
     // Settled world remains calm with zero drift, while staying live for player edits.
-    const settledCells = world.cells.slice();
+    const settledSnapshot = world.snapshot();
     const restY = rock.y;
     advance(world, 60);
     expect(rock.y).toBe(restY);
-    expect(world.cells).toEqual(settledCells);
+    expect(world.matchesSnapshot(settledSnapshot, false)).toBe(true);
     expect(world.activeParticles).toBe(world.gridParticles);
 
     // Player excavates the crater floor beneath the resting boulder: boulder wakes up and drops in!
@@ -327,12 +327,11 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
   it("replays bit-for-bit identical 3D boulder, crater, and shade state across resets", () => {
     const world = new VoxelWorld(40, 36, 40, 31415);
     world.seedDemoScene();
-    const startShades = world.shades.slice();
+    const startSnapshot = world.snapshot();
     const spawnY = world.boulder?.y;
 
     advance(world, 180);
-    const finalCells = world.cells.slice();
-    const finalShades = world.shades.slice();
+    const finalSnapshot = world.snapshot();
     const hit = world.boulder?.impact;
     const finalPos = {
       x: world.boulder?.x,
@@ -354,7 +353,7 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
       expect(world.dustCount).toBe(0);
       expect(world.boulder?.y).toBe(spawnY);
       expect(world.boulder?.impact).toBeNull();
-      expect(world.shades).toEqual(startShades);
+      expect(world.matchesSnapshot(startSnapshot, true)).toBe(true);
 
       advance(world, 180);
       expect(world.boulder?.impact).toEqual(hit);
@@ -362,8 +361,7 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
       expect(world.boulder?.y).toBe(finalPos.y);
       expect(world.boulder?.z).toBe(finalPos.z);
       expect(world.boulder?.qw).toBe(finalPos.qw);
-      expect(world.cells).toEqual(finalCells);
-      expect(world.shades).toEqual(finalShades);
+      expect(world.matchesSnapshot(finalSnapshot, true)).toBe(true);
     }
   });
 
@@ -382,9 +380,9 @@ describe("VoxelWorld 3D boulder demo & irregular layered cratering", () => {
       expect(world.isSettling).toBe(false);
 
       world.paintSphere(20, 18, 20, 3, MaterialId.Stone);
-      const painted = world.cells.slice();
+      const painted = world.snapshot();
       advance(world, 40);
-      expect(world.cells).toEqual(painted);
+      expect(world.matchesSnapshot(painted, false)).toBe(true);
     }
   });
 });

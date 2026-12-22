@@ -1,6 +1,10 @@
 import { MaterialId } from "../sim/materials.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
+import type { ChunkMeshScratch, LayerMeshBuffer } from "./voxelMeshBuffers.ts";
+
+export { ChunkRebuildQueue, type ChunkRebuildSyncOptions } from "./chunkRebuildQueue.ts";
+export { ChunkMeshScratch, LayerMeshBuffer } from "./voxelMeshBuffers.ts";
 
 export type VoxelAoCurve = readonly [number, number, number, number];
 
@@ -128,112 +132,40 @@ export function computeCornerAo(side1: boolean, side2: boolean, corner: boolean)
   return (3 - occluders) as 0 | 1 | 2 | 3;
 }
 
-/**
- * Reusable geometry buffer container for one render layer (opaque terrain or translucent water).
- * Buffers are grown only on demand and reused across chunk rebuilds to eliminate per-frame GC churn.
- */
-export class LayerMeshBuffer {
-  positions: Float32Array;
-  normals: Float32Array;
-  colors: Float32Array;
-  uvs: Float32Array | null;
-  indices: Uint32Array;
-
-  vertexCount = 0;
-  indexCount = 0;
-
-  private vertexCapacity: number;
-  private indexCapacity: number;
-  private readonly includeUvs: boolean;
-
-  constructor(initialQuadCapacity: number, includeUvs: boolean) {
-    const quads = Math.max(16, initialQuadCapacity);
-    this.includeUvs = includeUvs;
-    this.vertexCapacity = quads * 4;
-    this.indexCapacity = quads * 6;
-    this.positions = new Float32Array(this.vertexCapacity * 3);
-    this.normals = new Float32Array(this.vertexCapacity * 3);
-    this.colors = new Float32Array(this.vertexCapacity * 3);
-    this.uvs = includeUvs ? new Float32Array(this.vertexCapacity * 2) : null;
-    this.indices = new Uint32Array(this.indexCapacity);
-  }
-
-  reset(): void {
-    this.vertexCount = 0;
-    this.indexCount = 0;
-  }
-
-  ensureQuadCapacity(additionalQuads = 1): void {
-    const neededVerts = this.vertexCount + additionalQuads * 4;
-    const neededIndices = this.indexCount + additionalQuads * 6;
-    if (neededVerts <= this.vertexCapacity && neededIndices <= this.indexCapacity) {
-      return;
-    }
-
-    let nextVertCap = this.vertexCapacity;
-    while (nextVertCap < neededVerts) {
-      nextVertCap *= 2;
-    }
-    let nextIdxCap = this.indexCapacity;
-    while (nextIdxCap < neededIndices) {
-      nextIdxCap *= 2;
-    }
-
-    const nextPositions = new Float32Array(nextVertCap * 3);
-    nextPositions.set(this.positions.subarray(0, this.vertexCount * 3));
-    this.positions = nextPositions;
-
-    const nextNormals = new Float32Array(nextVertCap * 3);
-    nextNormals.set(this.normals.subarray(0, this.vertexCount * 3));
-    this.normals = nextNormals;
-
-    const nextColors = new Float32Array(nextVertCap * 3);
-    nextColors.set(this.colors.subarray(0, this.vertexCount * 3));
-    this.colors = nextColors;
-
-    if (this.includeUvs && this.uvs) {
-      const nextUvs = new Float32Array(nextVertCap * 2);
-      nextUvs.set(this.uvs.subarray(0, this.vertexCount * 2));
-      this.uvs = nextUvs;
-    }
-
-    const nextIndices = new Uint32Array(nextIdxCap);
-    nextIndices.set(this.indices.subarray(0, this.indexCount));
-    this.indices = nextIndices;
-
-    this.vertexCapacity = nextVertCap;
-    this.indexCapacity = nextIdxCap;
-  }
-}
-
-/**
- * Pre-allocated scratch buffers reused across all chunk remeshing passes.
- * Sizing for `chunkSize = 8` (default) covers even pathological checkerboard chunks without reallocating.
- */
-export class ChunkMeshScratch {
-  readonly opaque: LayerMeshBuffer;
-  readonly water: LayerMeshBuffer;
-
-  constructor(chunkSize = 8) {
-    const voxelsPerChunk = Math.max(1, chunkSize * chunkSize * chunkSize);
-    // Worst-case exposed faces in a chunk is bounded by ~3 * chunkSize^3 (3D checkerboard)
-    // plus outer boundary faces; allocating for 3 * voxels + 6 * chunkSize^2 guarantees zero growth.
-    const maxQuads = Math.max(24, voxelsPerChunk * 3 + chunkSize * chunkSize * 6);
-    this.opaque = new LayerMeshBuffer(maxQuads, false);
-    this.water = new LayerMeshBuffer(maxQuads, true);
-  }
-
-  reset(): void {
-    this.opaque.reset();
-    this.water.reset();
-  }
+export interface MeshChunkOptions {
+  /** Omit `-Y` faces on `y = 0` voxels resting flush against an opaque studio floor. */
+  readonly cullBottomBoundary?: boolean;
+  /** Merge coplanar opaque faces sharing material, shade, and uniform 4-corner AO into larger quads. */
+  readonly greedy?: boolean;
 }
 
 function readCellOrEmpty(world: VoxelWorld, x: number, y: number, z: number): number {
-  if (x < 0 || x >= world.width || y < 0 || y >= world.height || z < 0 || z >= world.depth) {
-    return MaterialId.Empty;
+  return world.getCell(x, y, z);
+}
+
+function readLocalOrWorldCell(
+  world: VoxelWorld,
+  chunkCells: Uint8Array | null | undefined,
+  uniformMat: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  minZ: number,
+  maxZ: number,
+  cs: number,
+  chunkArea: number,
+  x: number,
+  y: number,
+  z: number,
+): number {
+  if (x >= minX && x < maxX && y >= minY && y < maxY && z >= minZ && z < maxZ) {
+    if (!chunkCells) {
+      return uniformMat;
+    }
+    return chunkCells[(y - minY) * chunkArea + (z - minZ) * cs + (x - minX)] ?? MaterialId.Empty;
   }
-  return world.cells[y * world.strideY + z * world.strideZ + x] ?? MaterialId.Empty;
+  return world.getCell(x, y, z);
 }
 
 function axisCoord(axis: 0 | 1 | 2, x: number, y: number, z: number): number {
@@ -257,6 +189,7 @@ function emitFaceQuad(
   r: number,
   g: number,
   b: number,
+  roughness: number,
   aoCurve: VoxelAoCurve,
   uvScale: number,
 ): void {
@@ -265,6 +198,7 @@ function emitFaceQuad(
   const posOut = out.positions;
   const normOut = out.normals;
   const colOut = out.colors;
+  const roughOut = out.roughness;
   const uvOut = uvScale !== 0 ? out.uvs : null;
   const idxOut = out.indices;
 
@@ -312,6 +246,10 @@ function emitFaceQuad(
     colOut[vOff + 1] = Math.min(1, g * aoFactor);
     colOut[vOff + 2] = Math.min(1, b * aoFactor);
 
+    if (roughOut) {
+      roughOut[vStart + c] = roughness;
+    }
+
     if (uvOut) {
       const uvOff = (vStart + c) * 2;
       uvOut[uvOff] = axisCoord(uAxis, wx, wy, wz) * uvScale;
@@ -342,6 +280,492 @@ function emitFaceQuad(
 }
 
 /**
+ * Emit a merged axis-aligned opaque quad spanning `spanU × spanV` voxels along the face's
+ * right-handed `(U, V)` tangent axes with uniform corner AO and CCW winding.
+ */
+function emitGreedyOpaqueQuad(
+  out: LayerMeshBuffer,
+  faceIndex: number,
+  x: number,
+  y: number,
+  z: number,
+  spanU: number,
+  spanV: number,
+  r: number,
+  g: number,
+  b: number,
+  roughness: number,
+  ao0: number,
+  ao1: number,
+  ao2: number,
+  ao3: number,
+): void {
+  const face = FACES[faceIndex];
+  if (!face) {
+    return;
+  }
+  out.ensureQuadCapacity(1);
+  const vStart = out.vertexCount;
+  const posOut = out.positions;
+  const normOut = out.normals;
+  const colOut = out.colors;
+  const roughOut = out.roughness;
+  const idxOut = out.indices;
+
+  // Base corner (u0, v0) and tangent extents matching buildFaceDescriptor's CCW order.
+  // Corner order: c0=(-U,-V), c1=(+U,-V), c2=(+U,+V), c3=(-U,+V).
+  let p0x = x;
+  let p0y = y;
+  let p0z = z;
+  let ux = 0;
+  const uy = 0;
+  let uz = 0;
+  const vx = 0;
+  let vy = 0;
+  let vz = 0;
+  switch (faceIndex) {
+    case 0: // +X: plane x+1, U=(0,0,-1), V=(0,1,0) -> c0=(x+1, y, z+1)
+      p0x = x + 1;
+      p0y = y;
+      p0z = z + 1;
+      uz = -spanU;
+      vy = spanV;
+      break;
+    case 1: // -X: plane x, U=(0,0,+1), V=(0,1,0) -> c0=(x, y, z)
+      uz = spanU;
+      vy = spanV;
+      break;
+    case 2: // +Y: plane y+1, U=(+1,0,0), V=(0,0,-1) -> c0=(x, y+1, z+1)
+      p0y = y + 1;
+      p0z = z + 1;
+      ux = spanU;
+      vz = -spanV;
+      break;
+    case 3: // -Y: plane y, U=(+1,0,0), V=(0,0,+1) -> c0=(x, y, z)
+      ux = spanU;
+      vz = spanV;
+      break;
+    case 4: // +Z: plane z+1, U=(+1,0,0), V=(0,1,0) -> c0=(x, y, z+1)
+      p0z = z + 1;
+      ux = spanU;
+      vy = spanV;
+      break;
+    default: // -Z: plane z, U=(-1,0,0), V=(0,1,0) -> c0=(x+1, y, z)
+      p0x = x + 1;
+      ux = -spanU;
+      vy = spanV;
+      break;
+  }
+
+  const { nx, ny, nz } = face;
+  const f0 = VOXEL_AO_CURVE[ao0] ?? 1;
+  const f1 = VOXEL_AO_CURVE[ao1] ?? 1;
+  const f2 = VOXEL_AO_CURVE[ao2] ?? 1;
+  const f3 = VOXEL_AO_CURVE[ao3] ?? 1;
+
+  // c0 = p0, c1 = p0 + U, c2 = p0 + U + V, c3 = p0 + V
+  for (let c = 0; c < 4; c += 1) {
+    const hasU = c === 1 || c === 2 ? 1 : 0;
+    const hasV = c === 2 || c === 3 ? 1 : 0;
+    const vOff = (vStart + c) * 3;
+    posOut[vOff] = p0x + ux * hasU + vx * hasV;
+    posOut[vOff + 1] = p0y + uy * hasU + vy * hasV;
+    posOut[vOff + 2] = p0z + uz * hasU + vz * hasV;
+    normOut[vOff] = nx;
+    normOut[vOff + 1] = ny;
+    normOut[vOff + 2] = nz;
+    const f = c === 0 ? f0 : c === 1 ? f1 : c === 2 ? f2 : f3;
+    colOut[vOff] = Math.min(1, r * f);
+    colOut[vOff + 1] = Math.min(1, g * f);
+    colOut[vOff + 2] = Math.min(1, b * f);
+    if (roughOut) {
+      roughOut[vStart + c] = roughness;
+    }
+  }
+
+  const iStart = out.indexCount;
+  if (ao0 + ao2 >= ao1 + ao3) {
+    idxOut[iStart] = vStart;
+    idxOut[iStart + 1] = vStart + 1;
+    idxOut[iStart + 2] = vStart + 2;
+    idxOut[iStart + 3] = vStart;
+    idxOut[iStart + 4] = vStart + 2;
+    idxOut[iStart + 5] = vStart + 3;
+  } else {
+    idxOut[iStart] = vStart + 1;
+    idxOut[iStart + 1] = vStart + 2;
+    idxOut[iStart + 2] = vStart + 3;
+    idxOut[iStart + 3] = vStart + 1;
+    idxOut[iStart + 4] = vStart + 3;
+    idxOut[iStart + 5] = vStart;
+  }
+
+  out.vertexCount = vStart + 4;
+  out.indexCount = iStart + 6;
+}
+
+/**
+ * Mesh opaque faces of a chunk using 2D slice greedy merging for coplanar faces sharing
+ * identical `(material, shade, ao0..ao3)`. Only uniform-AO faces (`ao0 === ao1 === ao2 === ao3`)
+ * merge across multiple voxels so corner AO gradients remain 100% identical to per-voxel meshing.
+ */
+let greedySliceStateScratch = new Uint8Array(64);
+
+function ensureGreedySliceState(spanY: number): Uint8Array {
+  if (greedySliceStateScratch.length < spanY) {
+    greedySliceStateScratch = new Uint8Array(spanY);
+  }
+  return greedySliceStateScratch;
+}
+
+function meshOpaqueGreedy(
+  world: VoxelWorld,
+  cx: number,
+  cy: number,
+  cz: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  minZ: number,
+  maxZ: number,
+  scratch: ChunkMeshScratch,
+  palette: MaterialRenderPalette,
+  cullBottomBoundary: boolean,
+): void {
+  const storage = world.storage;
+  const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+  const chunkCells = storage.cells[chunkIdx];
+  const chunkShades = storage.shades[chunkIdx];
+  const uniformMat = storage.uniformMaterials[chunkIdx] ?? MaterialId.Empty;
+  const cs = storage.chunkSize;
+  const chunkArea = storage.chunkArea;
+  const opaqueMask = palette.opaqueMask;
+  const rgbLut = palette.linearRgbLut;
+  const opaqueBuf = scratch.opaque;
+
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const spanZ = maxZ - minZ;
+  const maxPlaneArea = Math.max(spanX * spanY, spanX * spanZ, spanY * spanZ);
+  const mask = scratch.ensureGreedyMaskSize(maxPlaneArea);
+
+  // Precompute per-Y-slice occupancy state (`0` = no opaque, `1` = mixed, `2` = full opaque)
+  // in a single linear pass so empty sky slices and buried solid slices are skipped across all 6 faces.
+  let minOpaqueLy = 0;
+  let maxOpaqueLy = spanY - 1;
+  let sliceState: Uint8Array | null = null;
+  if (chunkCells) {
+    sliceState = ensureGreedySliceState(spanY);
+    const sliceCells = spanX * spanZ;
+    minOpaqueLy = spanY;
+    maxOpaqueLy = -1;
+    for (let ly = 0; ly < spanY; ly += 1) {
+      const yOff = ly * chunkArea;
+      let opaqueCount = 0;
+      for (let lz = 0; lz < spanZ; lz += 1) {
+        const rowOff = yOff + lz * cs;
+        for (let lx = 0; lx < spanX; lx += 1) {
+          const mat = chunkCells[rowOff + lx] ?? MaterialId.Empty;
+          if (mat !== MaterialId.Empty && (opaqueMask[mat] ?? 0) !== 0) {
+            opaqueCount += 1;
+          }
+        }
+      }
+      if (opaqueCount === 0) {
+        sliceState[ly] = 0;
+      } else {
+        sliceState[ly] = opaqueCount === sliceCells ? 2 : 1;
+        if (ly < minOpaqueLy) minOpaqueLy = ly;
+        if (ly > maxOpaqueLy) maxOpaqueLy = ly;
+      }
+    }
+    if (maxOpaqueLy < minOpaqueLy) {
+      return;
+    }
+  }
+
+  // Face index order: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z.
+  // For each face, sweep slice axis D, and greedy-merge across (V outer, U inner) in positive local indices.
+  for (let faceIndex = 0; faceIndex < 6; faceIndex += 1) {
+    const face = FACES[faceIndex];
+    if (!face) continue;
+
+    let dMin = 0;
+    let dMax = 0;
+    let uLen = 0;
+    let vLen = 0;
+    if (faceIndex === 0 || faceIndex === 1) {
+      dMin = minX;
+      dMax = maxX;
+      uLen = spanZ;
+      vLen = spanY;
+    } else if (faceIndex === 2 || faceIndex === 3) {
+      dMin = minY;
+      dMax = maxY;
+      uLen = spanX;
+      vLen = spanZ;
+    } else {
+      dMin = minZ;
+      dMax = maxZ;
+      uLen = spanX;
+      vLen = spanY;
+    }
+
+    const { nx, ny, nz, corners } = face;
+    const neighborDelta = ny * chunkArea + nz * cs + nx;
+    const boundarySliceD = faceIndex === 0 || faceIndex === 2 || faceIndex === 4 ? dMax - 1 : dMin;
+    const adjCx = cx + nx;
+    const adjCy = cy + ny;
+    const adjCz = cz + nz;
+    const adjInBounds = world.inChunkBounds(adjCx, adjCy, adjCz);
+    const adjUniformOpaque =
+      adjInBounds && world.isChunkUniformOpaque(adjCx, adjCy, adjCz, opaqueMask);
+    const adjEmpty = !adjInBounds || world.isChunkEmpty(adjCx, adjCy, adjCz);
+
+    const sliceStart = chunkCells ? dMin : boundarySliceD;
+    const sliceEnd = chunkCells ? dMax : boundarySliceD + 1;
+    const isYFace = faceIndex === 2 || faceIndex === 3;
+    const viStart = !isYFace && sliceState ? minOpaqueLy : 0;
+    const viEnd = !isYFace && sliceState ? maxOpaqueLy + 1 : vLen;
+
+    for (let d = sliceStart; d < sliceEnd; d += 1) {
+      if (cullBottomBoundary && faceIndex === 3 && d === 0) {
+        continue;
+      }
+      const isBoundarySlice = d === boundarySliceD;
+      if (isBoundarySlice && adjUniformOpaque) {
+        continue;
+      }
+      if (isYFace && sliceState) {
+        const ly = d - minY;
+        if (sliceState[ly] === 0) {
+          continue;
+        }
+        if (!isBoundarySlice && sliceState[ly + ny] === 2) {
+          continue;
+        }
+      }
+
+      let hasAny = false;
+      const area = uLen * vLen;
+      mask.fill(0, 0, area);
+
+      // Pass 1: build face key mask on this slice.
+      for (let vi = viStart; vi < viEnd; vi += 1) {
+        if (!isYFace && sliceState) {
+          const st = sliceState[vi] ?? 0;
+          if (st === 0 || (!isBoundarySlice && st === 2)) {
+            continue;
+          }
+        }
+        const rowBase = vi * uLen;
+        for (let ui = 0; ui < uLen; ui += 1) {
+          let x: number;
+          let y: number;
+          let z: number;
+          if (faceIndex === 0 || faceIndex === 1) {
+            x = d;
+            y = minY + vi;
+            z = faceIndex === 0 ? maxZ - 1 - ui : minZ + ui;
+          } else if (faceIndex === 2 || faceIndex === 3) {
+            x = minX + ui;
+            y = d;
+            z = faceIndex === 2 ? maxZ - 1 - vi : minZ + vi;
+          } else {
+            x = faceIndex === 5 ? maxX - 1 - ui : minX + ui;
+            y = minY + vi;
+            z = d;
+          }
+
+          const localIdx = (y - minY) * chunkArea + (z - minZ) * cs + (x - minX);
+          const mat = chunkCells ? (chunkCells[localIdx] ?? MaterialId.Empty) : uniformMat;
+          if (mat === MaterialId.Empty || (opaqueMask[mat] ?? 0) === 0) {
+            continue;
+          }
+          let neighbor: number;
+          if (!isBoundarySlice && chunkCells) {
+            neighbor = chunkCells[localIdx + neighborDelta] ?? MaterialId.Empty;
+          } else if (adjEmpty) {
+            neighbor = MaterialId.Empty;
+          } else {
+            neighbor = readCellOrEmpty(world, x + nx, y + ny, z + nz);
+          }
+          if ((opaqueMask[neighbor] ?? 0) !== 0) {
+            continue;
+          }
+
+          let ao0 = 3;
+          let ao1 = 3;
+          let ao2 = 3;
+          let ao3 = 3;
+          for (let c = 0; c < 4; c += 1) {
+            const corner = corners[c];
+            if (!corner) continue;
+            const s1 =
+              (opaqueMask[
+                readLocalOrWorldCell(
+                  world,
+                  chunkCells,
+                  uniformMat,
+                  minX,
+                  maxX,
+                  minY,
+                  maxY,
+                  minZ,
+                  maxZ,
+                  cs,
+                  chunkArea,
+                  x + corner.s1x,
+                  y + corner.s1y,
+                  z + corner.s1z,
+                )
+              ] ?? 0) !== 0;
+            const s2 =
+              (opaqueMask[
+                readLocalOrWorldCell(
+                  world,
+                  chunkCells,
+                  uniformMat,
+                  minX,
+                  maxX,
+                  minY,
+                  maxY,
+                  minZ,
+                  maxZ,
+                  cs,
+                  chunkArea,
+                  x + corner.s2x,
+                  y + corner.s2y,
+                  z + corner.s2z,
+                )
+              ] ?? 0) !== 0;
+            const diag =
+              (opaqueMask[
+                readLocalOrWorldCell(
+                  world,
+                  chunkCells,
+                  uniformMat,
+                  minX,
+                  maxX,
+                  minY,
+                  maxY,
+                  minZ,
+                  maxZ,
+                  cs,
+                  chunkArea,
+                  x + corner.cx,
+                  y + corner.cy,
+                  z + corner.cz,
+                )
+              ] ?? 0) !== 0;
+            const ao = computeCornerAo(s1, s2, diag);
+            if (c === 0) ao0 = ao;
+            else if (c === 1) ao1 = ao;
+            else if (c === 2) ao2 = ao;
+            else ao3 = ao;
+          }
+
+          const shade = chunkShades ? (chunkShades[localIdx] ?? 0) & 3 : 0;
+          // Pack non-zero key: bit 0 = 1 (occupied), bits 1..2 = shade, bits 3..10 = mat, bits 11..18 = ao0..ao3.
+          const key =
+            1 | (shade << 1) | (mat << 3) | (ao0 << 11) | (ao1 << 13) | (ao2 << 15) | (ao3 << 17);
+          mask[rowBase + ui] = key;
+          hasAny = true;
+        }
+      }
+
+      if (!hasAny) {
+        continue;
+      }
+
+      // Pass 2: greedily expand rectangles across (ui, vi) for uniform-AO faces; emit non-uniform AO as 1x1.
+      for (let vi = 0; vi < vLen; vi += 1) {
+        const rowBase = vi * uLen;
+        for (let ui = 0; ui < uLen; ) {
+          const key = mask[rowBase + ui] ?? 0;
+          if (key === 0) {
+            ui += 1;
+            continue;
+          }
+
+          const shade = (key >>> 1) & 3;
+          const mat = (key >>> 3) & 0xff;
+          const ao0 = (key >>> 11) & 3;
+          const ao1 = (key >>> 13) & 3;
+          const ao2 = (key >>> 15) & 3;
+          const ao3 = (key >>> 17) & 3;
+          const uniformAo = ao0 === ao1 && ao1 === ao2 && ao2 === ao3;
+
+          let w = 1;
+          let h = 1;
+          if (uniformAo) {
+            while (ui + w < uLen && mask[rowBase + ui + w] === key) {
+              w += 1;
+            }
+            outer: while (vi + h < vLen) {
+              const nextRow = (vi + h) * uLen + ui;
+              for (let k = 0; k < w; k += 1) {
+                if (mask[nextRow + k] !== key) {
+                  break outer;
+                }
+              }
+              h += 1;
+            }
+            for (let dv = 0; dv < h; dv += 1) {
+              const clearRow = (vi + dv) * uLen + ui;
+              for (let du = 0; du < w; du += 1) {
+                mask[clearRow + du] = 0;
+              }
+            }
+          } else {
+            mask[rowBase + ui] = 0;
+          }
+
+          let x: number;
+          let y: number;
+          let z: number;
+          if (faceIndex === 0 || faceIndex === 1) {
+            x = d;
+            y = minY + vi;
+            z = faceIndex === 0 ? maxZ - 1 - ui : minZ + ui;
+          } else if (faceIndex === 2 || faceIndex === 3) {
+            x = minX + ui;
+            y = d;
+            z = faceIndex === 2 ? maxZ - 1 - vi : minZ + vi;
+          } else {
+            x = faceIndex === 5 ? maxX - 1 - ui : minX + ui;
+            y = minY + vi;
+            z = d;
+          }
+
+          const colorBase = palette.colorOffset(mat, shade);
+          emitGreedyOpaqueQuad(
+            opaqueBuf,
+            faceIndex,
+            x,
+            y,
+            z,
+            w,
+            h,
+            rgbLut[colorBase] ?? 0,
+            rgbLut[colorBase + 1] ?? 0,
+            rgbLut[colorBase + 2] ?? 0,
+            palette.roughnessOf(mat),
+            ao0,
+            ao1,
+            ao2,
+            ao3,
+          );
+
+          ui += w;
+        }
+      }
+    }
+  }
+}
+
+/**
  * Mesh a single chunk `(cx, cy, cz)` of `world` into reusable opaque terrain and translucent water buffers.
  *
  * Visibility & culling rules:
@@ -359,10 +783,34 @@ export function meshVoxelChunk(
   cz: number,
   scratch: ChunkMeshScratch,
   palette: MaterialRenderPalette = DEFAULT_MATERIAL_PALETTE,
+  options?: MeshChunkOptions,
 ): void {
   scratch.reset();
 
-  if (!world.inChunkBounds(cx, cy, cz)) {
+  if (!world.inChunkBounds(cx, cy, cz) || world.isChunkEmpty(cx, cy, cz)) {
+    return;
+  }
+
+  const cullBottomBoundary = options?.cullBottomBoundary ?? false;
+  const useGreedyOpaque = options?.greedy ?? false;
+  const opaqueMask = palette.opaqueMask;
+
+  // O(1) skip for completely buried interior uniform solid chunks (e.g. deep bedrock inside hills).
+  if (
+    world.isChunkUniformOpaque(cx, cy, cz, opaqueMask) &&
+    cx > 0 &&
+    cx + 1 < world.chunksX &&
+    cz > 0 &&
+    cz + 1 < world.chunksZ &&
+    cy + 1 < world.chunksY &&
+    (cy > 0 || cullBottomBoundary) &&
+    world.isChunkUniformOpaque(cx - 1, cy, cz, opaqueMask) &&
+    world.isChunkUniformOpaque(cx + 1, cy, cz, opaqueMask) &&
+    world.isChunkUniformOpaque(cx, cy, cz - 1, opaqueMask) &&
+    world.isChunkUniformOpaque(cx, cy, cz + 1, opaqueMask) &&
+    world.isChunkUniformOpaque(cx, cy + 1, cz, opaqueMask) &&
+    (cy === 0 || world.isChunkUniformOpaque(cx, cy - 1, cz, opaqueMask))
+  ) {
     return;
   }
 
@@ -374,29 +822,60 @@ export function meshVoxelChunk(
   const minZ = cz * cs;
   const maxZ = Math.min(world.depth, minZ + cs);
 
-  const { cells, shades, strideY, strideZ, width, height, depth } = world;
+  if (useGreedyOpaque) {
+    meshOpaqueGreedy(
+      world,
+      cx,
+      cy,
+      cz,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      minZ,
+      maxZ,
+      scratch,
+      palette,
+      cullBottomBoundary,
+    );
+    if (!world.hasLiquidVoxels) {
+      return;
+    }
+  }
+
+  const storage = world.storage;
+  const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+  const chunkCells = storage.cells[chunkIdx];
+  const chunkShades = storage.shades[chunkIdx];
+  const uniformMat = storage.uniformMaterials[chunkIdx] ?? MaterialId.Empty;
+  const chunkArea = storage.chunkArea;
+  const { width, height, depth } = world;
   const lastX = width - 1;
   const lastY = height - 1;
   const lastZ = depth - 1;
   const rgbLut = palette.linearRgbLut;
+  const liquidMask = palette.liquidMask;
   const opaqueBuf = scratch.opaque;
   const waterBuf = scratch.water;
 
   for (let y = minY; y < maxY; y += 1) {
-    const yOffset = y * strideY;
+    const localYOff = (y - minY) * chunkArea;
     const interiorY = y > 0 && y < lastY;
     for (let z = minZ; z < maxZ; z += 1) {
-      const rowOffset = yOffset + z * strideZ;
+      const localRowOff = localYOff + (z - minZ) * cs;
       const interiorYZ = interiorY && z > 0 && z < lastZ;
       for (let x = minX; x < maxX; x += 1) {
-        const idx = rowOffset + x;
-        const mat = cells[idx] ?? MaterialId.Empty;
+        const localIdx = localRowOff + (x - minX);
+        const mat = chunkCells ? (chunkCells[localIdx] ?? MaterialId.Empty) : uniformMat;
         if (mat === MaterialId.Empty) {
           continue;
         }
 
-        const isLiquid = palette.isLiquid(mat);
-        const isOpaque = !isLiquid && palette.isOpaque(mat);
+        const isLiquid = (liquidMask[mat] ?? 0) !== 0;
+        if (useGreedyOpaque && !isLiquid) {
+          continue;
+        }
+        const isOpaque = !isLiquid && (opaqueMask[mat] ?? 0) !== 0;
         if (!isOpaque && !isLiquid) {
           continue;
         }
@@ -407,17 +886,17 @@ export function meshVoxelChunk(
           interiorYZ &&
           x > 0 &&
           x < lastX &&
-          palette.isOpaque(cells[idx + strideY] ?? 0) &&
-          palette.isOpaque(cells[idx - strideY] ?? 0) &&
-          palette.isOpaque(cells[idx + 1] ?? 0) &&
-          palette.isOpaque(cells[idx - 1] ?? 0) &&
-          palette.isOpaque(cells[idx + strideZ] ?? 0) &&
-          palette.isOpaque(cells[idx - strideZ] ?? 0)
+          (opaqueMask[world.getCell(x, y + 1, z)] ?? 0) !== 0 &&
+          (opaqueMask[world.getCell(x, y - 1, z)] ?? 0) !== 0 &&
+          (opaqueMask[world.getCell(x + 1, y, z)] ?? 0) !== 0 &&
+          (opaqueMask[world.getCell(x - 1, y, z)] ?? 0) !== 0 &&
+          (opaqueMask[world.getCell(x, y, z + 1)] ?? 0) !== 0 &&
+          (opaqueMask[world.getCell(x, y, z - 1)] ?? 0) !== 0
         ) {
           continue;
         }
 
-        const shade = shades[idx] ?? 0;
+        const shade = chunkShades ? (chunkShades[localIdx] ?? 0) : 0;
         const colorBase = palette.colorOffset(mat, shade);
         const baseR = rgbLut[colorBase] ?? 0;
         const baseG = rgbLut[colorBase + 1] ?? 0;
@@ -430,11 +909,14 @@ export function meshVoxelChunk(
           }
 
           const ny = face.ny;
+          if (cullBottomBoundary && ny < 0 && y === 0) {
+            continue;
+          }
           const neighbor = readCellOrEmpty(world, x + face.nx, y + ny, z + face.nz);
 
           if (isOpaque) {
             // Cull only when adjacent voxel is also opaque; stay visible against air and translucent water.
-            if (palette.isOpaque(neighbor)) {
+            if ((opaqueMask[neighbor] ?? 0) !== 0) {
               continue;
             }
 
@@ -449,6 +931,7 @@ export function meshVoxelChunk(
               baseR,
               baseG,
               baseB,
+              palette.roughnessOf(mat),
               VOXEL_AO_CURVE,
               0,
             );
@@ -465,10 +948,7 @@ export function meshVoxelChunk(
             if (ny > 0) {
               for (let d = 1; d <= 4; d += 1) {
                 const belowY = y - d;
-                if (
-                  belowY < 0 ||
-                  !palette.isLiquid(cells[belowY * strideY + z * strideZ + x] ?? 0)
-                ) {
+                if (belowY < 0 || (liquidMask[world.getCell(x, belowY, z)] ?? 0) === 0) {
                   break;
                 }
                 waterDepth += 1;
@@ -476,10 +956,7 @@ export function meshVoxelChunk(
             } else {
               for (let d = 1; d <= 4; d += 1) {
                 const aboveY = y + d;
-                if (
-                  aboveY >= height ||
-                  !palette.isLiquid(cells[aboveY * strideY + z * strideZ + x] ?? 0)
-                ) {
+                if (aboveY >= height || (liquidMask[world.getCell(x, aboveY, z)] ?? 0) === 0) {
                   break;
                 }
                 waterDepth += 1;
@@ -503,6 +980,7 @@ export function meshVoxelChunk(
               baseR * tintR,
               baseG * tintG,
               baseB * tintB,
+              0.08,
               WATER_AO_CURVE,
               WATER_UV_SCALE,
             );
@@ -510,199 +988,5 @@ export function meshVoxelChunk(
         }
       }
     }
-  }
-}
-
-/**
- * Pure, DOM-free incremental dirty-chunk rebuild scheduler synchronized with `VoxelWorld`.
- *
- * - On the first frame for a given world (or when dimensions change), schedules a full chunk build
- *   and clears any pending dirty flags on `world`.
- * - On subsequent frames, consumes `world.consumeDirtyChunks(...)` with zero allocations.
- * - Expands diagonal AO neighbor chunks whenever two or three orthogonal face neighbors of a dirty
- *   chunk are also dirty (an edge or corner voxel edit), preserving 100% accurate cross-chunk AO
- *   without altering `VoxelWorld`'s dirty-chunk tracking semantics.
- */
-export class ChunkRebuildQueue {
-  private trackedWorld: VoxelWorld | null = null;
-  private chunksX = 0;
-  private chunksY = 0;
-  private chunksZ = 0;
-  private chunkCount = 0;
-
-  private rawDirtyMask: Uint8Array = new Uint8Array(0);
-  private finalMask: Uint8Array = new Uint8Array(0);
-  private rawDirtyList: Int32Array = new Int32Array(0);
-  private rebuildList: Int32Array = new Int32Array(0);
-
-  private rawCount = 0;
-  private rebuildCount = 0;
-  private lastRebuilt = 0;
-  private totalRebuilt = 0;
-
-  private readonly collectDirtyChunk = (
-    _cx: number,
-    _cy: number,
-    _cz: number,
-    chunkIndex: number,
-  ): void => {
-    this.rawDirtyMask[chunkIndex] = 1;
-    this.finalMask[chunkIndex] = 1;
-    this.rawDirtyList[this.rawCount] = chunkIndex;
-    this.rawCount += 1;
-    this.rebuildList[this.rebuildCount] = chunkIndex;
-    this.rebuildCount += 1;
-  };
-
-  private enqueueIfUnmarked(nx: number, ny: number, nz: number): void {
-    const nIdx = (ny * this.chunksZ + nz) * this.chunksX + nx;
-    if (this.finalMask[nIdx] === 0) {
-      this.finalMask[nIdx] = 1;
-      this.rebuildList[this.rebuildCount] = nIdx;
-      this.rebuildCount += 1;
-    }
-  }
-
-  get lastRebuiltCount(): number {
-    return this.lastRebuilt;
-  }
-
-  get totalRebuiltCount(): number {
-    return this.totalRebuilt;
-  }
-
-  reset(): void {
-    this.trackedWorld = null;
-    this.lastRebuilt = 0;
-  }
-
-  /**
-   * Collect every chunk that requires remeshing for this frame and invoke `onRebuild` for each.
-   * Returns the number of chunks rebuilt (zero allocations in steady state).
-   */
-  sync(
-    world: VoxelWorld,
-    onRebuild: (cx: number, cy: number, cz: number, chunkIndex: number) => void,
-  ): number {
-    const needsFullBuild =
-      this.trackedWorld !== world ||
-      this.chunksX !== world.chunksX ||
-      this.chunksY !== world.chunksY ||
-      this.chunksZ !== world.chunksZ;
-
-    if (needsFullBuild) {
-      this.trackedWorld = world;
-      this.chunksX = world.chunksX;
-      this.chunksY = world.chunksY;
-      this.chunksZ = world.chunksZ;
-      this.chunkCount = world.chunkCount;
-
-      if (this.rawDirtyMask.length < this.chunkCount) {
-        this.rawDirtyMask = new Uint8Array(this.chunkCount);
-        this.finalMask = new Uint8Array(this.chunkCount);
-        this.rawDirtyList = new Int32Array(this.chunkCount);
-        this.rebuildList = new Int32Array(this.chunkCount);
-      } else {
-        this.rawDirtyMask.fill(0, 0, this.chunkCount);
-        this.finalMask.fill(0, 0, this.chunkCount);
-      }
-
-      world.clearDirtyChunks();
-
-      let idx = 0;
-      for (let cy = 0; cy < this.chunksY; cy += 1) {
-        for (let cz = 0; cz < this.chunksZ; cz += 1) {
-          for (let cx = 0; cx < this.chunksX; cx += 1) {
-            onRebuild(cx, cy, cz, idx);
-            idx += 1;
-          }
-        }
-      }
-
-      this.lastRebuilt = this.chunkCount;
-      this.totalRebuilt += this.chunkCount;
-      return this.chunkCount;
-    }
-
-    if (world.dirtyChunkCount === 0) {
-      this.lastRebuilt = 0;
-      return 0;
-    }
-
-    const rawMask = this.rawDirtyMask;
-    const finalMask = this.finalMask;
-    const rawList = this.rawDirtyList;
-    const rebuildList = this.rebuildList;
-    this.rawCount = 0;
-    this.rebuildCount = 0;
-
-    world.consumeDirtyChunks(this.collectDirtyChunk);
-
-    const cxCount = this.chunksX;
-    const cyCount = this.chunksY;
-    const czCount = this.chunksZ;
-    const layerStride = cxCount * czCount;
-
-    // Expand diagonal edge/corner AO neighbors when orthogonal face neighbors of a chunk are dirty.
-    for (let i = 0; i < this.rawCount; i += 1) {
-      const idx = rawList[i] ?? 0;
-      const cy = Math.floor(idx / layerStride);
-      const rem = idx - cy * layerStride;
-      const cz = Math.floor(rem / cxCount);
-      const cx = rem - cz * cxCount;
-
-      const hasNegX = cx > 0 && rawMask[idx - 1] !== 0;
-      const hasPosX = cx + 1 < cxCount && rawMask[idx + 1] !== 0;
-      const hasNegY = cy > 0 && rawMask[idx - layerStride] !== 0;
-      const hasPosY = cy + 1 < cyCount && rawMask[idx + layerStride] !== 0;
-      const hasNegZ = cz > 0 && rawMask[idx - cxCount] !== 0;
-      const hasPosZ = cz + 1 < czCount && rawMask[idx + cxCount] !== 0;
-
-      // XY edge diagonals
-      if (hasNegX && hasNegY) this.enqueueIfUnmarked(cx - 1, cy - 1, cz);
-      if (hasPosX && hasNegY) this.enqueueIfUnmarked(cx + 1, cy - 1, cz);
-      if (hasNegX && hasPosY) this.enqueueIfUnmarked(cx - 1, cy + 1, cz);
-      if (hasPosX && hasPosY) this.enqueueIfUnmarked(cx + 1, cy + 1, cz);
-
-      // XZ edge diagonals
-      if (hasNegX && hasNegZ) this.enqueueIfUnmarked(cx - 1, cy, cz - 1);
-      if (hasPosX && hasNegZ) this.enqueueIfUnmarked(cx + 1, cy, cz - 1);
-      if (hasNegX && hasPosZ) this.enqueueIfUnmarked(cx - 1, cy, cz + 1);
-      if (hasPosX && hasPosZ) this.enqueueIfUnmarked(cx + 1, cy, cz + 1);
-
-      // YZ edge diagonals
-      if (hasNegY && hasNegZ) this.enqueueIfUnmarked(cx, cy - 1, cz - 1);
-      if (hasPosY && hasNegZ) this.enqueueIfUnmarked(cx, cy + 1, cz - 1);
-      if (hasNegY && hasPosZ) this.enqueueIfUnmarked(cx, cy - 1, cz + 1);
-      if (hasPosY && hasPosZ) this.enqueueIfUnmarked(cx, cy + 1, cz + 1);
-
-      // XYZ 3D corner diagonals
-      if (hasNegX && hasNegY && hasNegZ) this.enqueueIfUnmarked(cx - 1, cy - 1, cz - 1);
-      if (hasPosX && hasNegY && hasNegZ) this.enqueueIfUnmarked(cx + 1, cy - 1, cz - 1);
-      if (hasNegX && hasPosY && hasNegZ) this.enqueueIfUnmarked(cx - 1, cy + 1, cz - 1);
-      if (hasPosX && hasPosY && hasNegZ) this.enqueueIfUnmarked(cx + 1, cy + 1, cz - 1);
-      if (hasNegX && hasNegY && hasPosZ) this.enqueueIfUnmarked(cx - 1, cy - 1, cz + 1);
-      if (hasPosX && hasNegY && hasPosZ) this.enqueueIfUnmarked(cx + 1, cy - 1, cz + 1);
-      if (hasNegX && hasPosY && hasPosZ) this.enqueueIfUnmarked(cx - 1, cy + 1, cz + 1);
-      if (hasPosX && hasPosY && hasPosZ) this.enqueueIfUnmarked(cx + 1, cy + 1, cz + 1);
-    }
-
-    for (let i = 0; i < this.rawCount; i += 1) {
-      rawMask[rawList[i] ?? 0] = 0;
-    }
-
-    for (let i = 0; i < this.rebuildCount; i += 1) {
-      const idx = rebuildList[i] ?? 0;
-      finalMask[idx] = 0;
-      const cy = Math.floor(idx / layerStride);
-      const rem = idx - cy * layerStride;
-      const cz = Math.floor(rem / cxCount);
-      const cx = rem - cz * cxCount;
-      onRebuild(cx, cy, cz, idx);
-    }
-
-    this.lastRebuilt = this.rebuildCount;
-    this.totalRebuilt += this.rebuildCount;
-    return this.rebuildCount;
   }
 }

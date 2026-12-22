@@ -1,3 +1,5 @@
+import { smoothstep } from "./math.ts";
+
 /**
  * Deterministic xorshift32 PRNG and 2D value-noise helpers.
  * DOM-free and zero-allocation so simulation, terrain generation, and downstream
@@ -70,10 +72,6 @@ export function hash3D(ix: number, iy: number, iz: number, seed: number): number
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   h ^= h >>> 16;
   return (h >>> 0) / 0x100000000;
-}
-
-function smoothstep(t: number): number {
-  return t * t * (3 - 2 * t);
 }
 
 /** Smooth 2D value noise returning a deterministic float in `[-1, 1]`. */

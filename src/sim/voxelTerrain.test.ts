@@ -9,17 +9,20 @@ import {
 } from "./voxelTerrain.ts";
 import { VoxelWorld } from "./voxelWorld.ts";
 
-function fnv1aHex(bytes: Uint8Array): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i += 1) {
-    hash ^= bytes[i] ?? 0;
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
-
 function digestWorld(world: VoxelWorld): string {
-  return `${fnv1aHex(world.cells)}:${fnv1aHex(world.shades)}:${world.activeParticles}`;
+  let cellHash = 0x811c9dc5;
+  let shadeHash = 0x811c9dc5;
+  for (let y = 0; y < world.height; y += 1) {
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        cellHash = Math.imul(cellHash ^ world.getCell(x, y, z), 0x01000193);
+        shadeHash = Math.imul(shadeHash ^ world.getShade(x, y, z), 0x01000193);
+      }
+    }
+  }
+  const cHex = (cellHash >>> 0).toString(16).padStart(8, "0");
+  const sHex = (shadeHash >>> 0).toString(16).padStart(8, "0");
+  return `${cHex}:${sHex}:${world.activeParticles}`;
 }
 
 describe("voxelTerrain shared stratified column helpers", () => {
@@ -150,7 +153,7 @@ describe("voxelTerrain shared stratified column helpers", () => {
 
     const courseDefault = new VoxelWorld(36, 24, 30, 0x1337c0de);
     courseDefault.seedDrivingCourse();
-    expect(digestWorld(courseDefault)).toBe("3c585790:4ec8025b:12479");
+    expect(digestWorld(courseDefault)).toBe("0fcbd246:4ec8025b:12479");
 
     const courseCustom = new VoxelWorld(36, 24, 30, 0x1337c0de);
     courseCustom.seedDrivingCourse({
@@ -162,6 +165,6 @@ describe("voxelTerrain shared stratified column helpers", () => {
 
     const courseShort = new VoxelWorld(12, 3, 8, 99);
     courseShort.seedDrivingCourse();
-    expect(digestWorld(courseShort)).toBe("6ce7b385:91285d37:96");
+    expect(digestWorld(courseShort)).toBe("ce1ad715:91285d37:96");
   });
 });

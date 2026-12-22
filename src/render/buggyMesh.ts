@@ -21,6 +21,10 @@ const BASE_AXLE_THICKNESS = 0.18;
 const BASE_INNER_CLEARANCE_HALF_WIDTH = 0.76;
 const TIRE_TREAD_HALF_WIDTH_RATIO = 0.4;
 const STEERING_COLUMN_TILT = 0.88;
+const MAX_WHEEL_CAMBER = 0.55;
+const SUSPENSION_CAMBER_PER_VOXEL = 0.022;
+const UNIT_X = new THREE.Vector3(1, 0, 0);
+const UNIT_Y = new THREE.Vector3(0, 1, 0);
 const UNIT_Z = new THREE.Vector3(0, 0, 1);
 
 export interface BuggyChassisPose {
@@ -30,6 +34,10 @@ export interface BuggyChassisPose {
   readonly heading: number;
   readonly pitch: number;
   readonly bank: number;
+  readonly qx?: number;
+  readonly qy?: number;
+  readonly qz?: number;
+  readonly qw?: number;
 }
 
 export interface BuggyWheelPose {
@@ -42,6 +50,7 @@ export interface BuggyWheelPose {
   readonly steering: number;
   readonly roll: number;
   readonly flatLength?: number;
+  readonly compression?: number;
 }
 
 export interface BuggyPoseSource {
@@ -147,29 +156,61 @@ export function measureBuggyDimensions(buggy: BuggyPoseSource): BuggyDimensions 
 
 type Part = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
 
+/** Collect vertex indices with radial distance > 0.62 so rigid inner rim/hub/spoke vertices are skipped. */
+function buildDeformableTireIndices(rest: THREE.BufferGeometry): Uint16Array {
+  const pos = rest.getAttribute("position");
+  const arr = pos.array as Float32Array;
+  const indices: number[] = [];
+  for (let i = 0; i < pos.count; i += 1) {
+    const x = arr[i * 3] ?? 0;
+    const y = arr[i * 3 + 1] ?? 0;
+    if (x * x + y * y > 0.62 * 0.62) {
+      indices.push(i);
+    }
+  }
+  return new Uint16Array(indices);
+}
+
 /** Rotate the ground normal back into wheel space so the tread rolls through
  * the flattened contact patch, while the rim and hub remain perfectly round. */
-function deformTire(mesh: Part, rest: THREE.BufferGeometry, roll: number, flat: number): void {
-  const original = rest.getAttribute("position");
-  const live = mesh.geometry.getAttribute("position");
+function deformTire(
+  mesh: Part,
+  rest: THREE.BufferGeometry,
+  deformIndices: Uint16Array,
+  roll: number,
+  flat: number,
+): void {
+  const original = rest.getAttribute("position").array as Float32Array;
+  const liveAttr = mesh.geometry.getAttribute("position");
+  const live = liveAttr.array as Float32Array;
   if (flat === 0) {
-    live.array.set(original.array);
-    live.needsUpdate = true;
+    live.set(original);
+    liveAttr.needsUpdate = true;
     return;
   }
   const sin = Math.sin(roll);
   const cos = Math.cos(roll);
   const sag = 1 - Math.sqrt(1 - flat * flat);
-  for (let i = 0; i < live.count; i++) {
-    const x = original.getX(i);
-    const y = original.getY(i);
-    const z = original.getZ(i);
+  for (let k = 0; k < deformIndices.length; k += 1) {
+    const base = (deformIndices[k] ?? 0) * 3;
+    const x = original[base] ?? 0;
+    const y = original[base + 1] ?? 0;
+    const z = original[base + 2] ?? 0;
     const down = x * sin - y * cos;
-    const bulge = sag * THREE.MathUtils.clamp((down - 0.62) / 0.25, 0, 1);
+    if (down <= 0.62) {
+      live[base] = x;
+      live[base + 1] = y;
+      live[base + 2] = z;
+      continue;
+    }
+    const t = Math.min(1, (down - 0.62) * 4);
+    const bulge = sag * t;
     const shift = Math.min(1 - down, bulge);
-    live.setXYZ(i, x + shift * sin, y - shift * cos, z * (1 + bulge * 3.8));
+    live[base] = x + shift * sin;
+    live[base + 1] = y - shift * cos;
+    live[base + 2] = z * (1 + bulge * 3.8);
   }
-  live.needsUpdate = true;
+  liveAttr.needsUpdate = true;
 }
 
 interface WheelLinks {
@@ -186,6 +227,7 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     roughness: 0.8,
   });
   private readonly tire = wheelGeometry();
+  private readonly tireDeformIndices = buildDeformableTireIndices(this.tire);
   private readonly resources = new Set<THREE.BufferGeometry>();
   readonly dimensions: BuggyDimensions;
   readonly chassis: Part;
@@ -202,6 +244,8 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
   private readonly steeringArmLength: number;
   private readonly pitmanArmLength: number;
   private readonly invChassisQuat = new THREE.Quaternion();
+  private readonly wheelQuatScratch = new THREE.Quaternion();
+  private readonly wheelStepQuat = new THREE.Quaternion();
   private readonly localLeft = new THREE.Vector3();
   private readonly localRight = new THREE.Vector3();
   private readonly localDir = new THREE.Vector3();
@@ -286,9 +330,9 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     this.pitmanArm = this.part(steeringArm);
     this.steeringArms = [this.part(steeringArm), this.part(steeringArm)];
     this.pitmanPivot = new THREE.Vector3(
-      dims.midX + 1.62 * dims.scaleX,
-      dims.bodyOffsetY - 0.38 * dims.scaleY,
-      dims.midZ - 0.31 * dims.bodyScaleZ,
+      dims.midX + 1.68 * dims.scaleX,
+      dims.bodyOffsetY - 0.16 * dims.scaleY,
+      dims.midZ - 0.34 * dims.bodyScaleZ,
     );
     this.steeringArmLength = 0.28 * steeringScale;
     this.pitmanArmLength = 0.16 * steeringScale;
@@ -322,14 +366,27 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
   }
 
   update(): void {
+    if (this.disposed) {
+      return;
+    }
     const { chassis: body, suspension, steering, wheels } = this.buggy;
     this.chassis.position.copy(body);
-    this.chassis.rotation.set(-body.bank, -body.heading, body.pitch, "YZX");
+    if (
+      Math.abs(body.pitch) >= 1.4 &&
+      body.qx !== undefined &&
+      body.qy !== undefined &&
+      body.qz !== undefined &&
+      body.qw !== undefined
+    ) {
+      this.chassis.quaternion.set(body.qx, body.qy, body.qz, body.qw).normalize();
+    } else {
+      this.chassis.rotation.set(-body.bank, -body.heading, body.pitch, "YZX");
+    }
     this.invChassisQuat.copy(this.chassis.quaternion).invert();
     this.alignAxle(this.axles[0], 0);
     this.alignAxle(this.axles[1], 2);
 
-    const [fl, fr] = wheels;
+    const [fl, fr, rl, rr] = wheels;
     const wheelAngle =
       steering?.wheelAngle ?? (fl && fr ? (fl.steering + fr.steering) * 0.5 : (fl?.steering ?? 0));
     const columnAngle = steering?.columnAngle ?? wheelAngle * STEERING_RATIO;
@@ -341,20 +398,86 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
       segment.rotation.z = (0.12 - (suspension?.antennaForward.angle ?? 0)) / this.antenna.length;
     }
 
-    // Hubs are already in world space. Keep tires upright independent of body pitch and bank.
+    const frontAxleBank = this.measureAxleBank(fl, fr, body.heading);
+    const rearAxleBank = this.measureAxleBank(rl, rr, body.heading);
+    const wheelPitch = this.measureWheelPitch(fl, fr, rl, rr);
+
+    // Hubs are already in world space. Camber each wheel to follow its live axle slope and
+    // suspension articulation; when rolled past upright camber angles, follow the full 360°
+    // axle roll so tipped and inverted wheels stay aligned with their axles and kingpins.
     for (let i = 0; i < this.wheels.length; i++) {
       const wheel = this.buggy.wheels[i];
       const mesh = this.wheels[i];
       if (!wheel || !mesh) continue;
       const flat = (wheel.flatLength ?? 0) / wheel.radius;
-      if (mesh.rotation.z !== -wheel.roll || mesh.userData.flat !== flat) {
-        deformTire(mesh, this.tire, wheel.roll, flat);
+      const prevFlat = (mesh.userData.flat as number | undefined) ?? 0;
+      const needsDeform = flat !== prevFlat || (flat > 0 && mesh.rotation.z !== -wheel.roll);
+      if (needsDeform) {
+        deformTire(mesh, this.tire, this.tireDeformIndices, wheel.roll, flat);
         mesh.userData.flat = flat;
       }
+      const axleBank = i < 2 ? frontAxleBank : rearAxleBank;
+      const suspensionCamber =
+        Math.sign(wheel.right) * (wheel.compression ?? 0) * SUSPENSION_CAMBER_PER_VOXEL;
       mesh.position.copy(wheel);
       mesh.scale.setScalar(wheel.radius);
-      mesh.rotation.set(0, -body.heading - wheel.steering, -wheel.roll, "YZX");
+      if (Math.abs(axleBank) <= MAX_WHEEL_CAMBER) {
+        const slopeBank =
+          axleBank * Math.cos(wheel.steering) - wheelPitch * Math.sin(wheel.steering);
+        const camberX = THREE.MathUtils.clamp(
+          -slopeBank - suspensionCamber,
+          -MAX_WHEEL_CAMBER,
+          MAX_WHEEL_CAMBER,
+        );
+        mesh.rotation.set(camberX, -body.heading - wheel.steering, -wheel.roll, "YXZ");
+      } else {
+        // Yaw -> axle bank -> kingpin steer -> tire spin around the rolled axle.
+        const q = this.wheelQuatScratch;
+        const step = this.wheelStepQuat;
+        q.setFromAxisAngle(UNIT_Y, -body.heading);
+        step.setFromAxisAngle(UNIT_X, -axleBank);
+        q.multiply(step);
+        if (wheel.steering !== 0) {
+          step.setFromAxisAngle(UNIT_Y, -wheel.steering);
+          q.multiply(step);
+        }
+        step.setFromAxisAngle(UNIT_Z, -wheel.roll);
+        q.multiply(step);
+        mesh.quaternion.copy(q);
+      }
     }
+  }
+
+  private measureAxleBank(
+    left: BuggyWheelPose | undefined,
+    right: BuggyWheelPose | undefined,
+    heading: number,
+  ): number {
+    if (!left || !right) {
+      return 0;
+    }
+    const rightX = -Math.sin(heading);
+    const rightZ = Math.cos(heading);
+    const signedSpan = (right.x - left.x) * rightX + (right.z - left.z) * rightZ;
+    const dy = right.y - left.y;
+    return Math.hypot(signedSpan, dy) > 1e-5 ? Math.atan2(dy, signedSpan) : 0;
+  }
+
+  private measureWheelPitch(
+    fl?: BuggyWheelPose,
+    fr?: BuggyWheelPose,
+    rl?: BuggyWheelPose,
+    rr?: BuggyWheelPose,
+  ): number {
+    if (!fl || !fr || !rl || !rr) {
+      return 0;
+    }
+    const frontX = (fl.x + fr.x) * 0.5;
+    const frontZ = (fl.z + fr.z) * 0.5;
+    const rearX = (rl.x + rr.x) * 0.5;
+    const rearZ = (rl.z + rr.z) * 0.5;
+    const span = Math.hypot(frontX - rearX, frontZ - rearZ);
+    return span > 1e-5 ? Math.atan2((fl.y + fr.y - rl.y - rr.y) * 0.5, span) : 0;
   }
 
   dispose(): void {

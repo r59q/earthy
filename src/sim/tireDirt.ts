@@ -13,6 +13,38 @@ const IDLE_SPEED_THRESHOLD = 0.35;
 const IDLE_THROTTLE_THRESHOLD = 0.05;
 const TARGET_TIRE_DIAMETER_VOXELS = 20;
 
+const batchConfigScratch = {
+  contactX: 0,
+  contactY: 0,
+  contactZ: 0,
+  dirX: 1,
+  dirZ: 0,
+  backSpeedMin: 0,
+  backSpeedMax: 0,
+  liftSpeedMin: 0,
+  liftSpeedMax: 0,
+  lateralSpread: 0,
+  rearOffsetMin: 0,
+  rearOffsetMax: 0,
+  liftOffsetMin: 0,
+  liftOffsetMax: 0,
+  escapeRadius: 1,
+  dustSizeMin: 0.2,
+  dustSizeMax: 0.4,
+  dustAgeMin: 14,
+  dustAgeMax: 22,
+  maxDustCount: 1,
+  clodBounceChance: 0.15,
+  ejectaBounceChance: 0.1,
+};
+
+const flushStatsScratch: DirectionalDebrisFlushStats = {
+  launchedClods: 0,
+  launchedClodVoxels: 0,
+  launchedEjecta: 0,
+  dustEmitted: 0,
+};
+
 /** Minimal structural world contract required by {@link launchTireDirt}. Implemented by {@link VoxelWorld}. */
 export type TireDirtTarget = Pick<
   VoxelWorld,
@@ -103,6 +135,151 @@ export interface TireDirtLaunchResult {
   readonly throwDirZ: number;
 }
 
+interface MutableUnlaunchedSoilVoxel {
+  x: number;
+  y: number;
+  z: number;
+  material: MaterialId;
+  shade: number;
+  inputIndex: number;
+  reason: UnlaunchedVoxelReason;
+}
+
+interface MutableTireDirtLaunchResult {
+  suppliedCount: number;
+  launchedCount: number;
+  launchedClodVoxels: number;
+  launchedClods: number;
+  launchedEjecta: number;
+  dustEmitted: number;
+  unlaunchedCount: number;
+  unlaunched: UnlaunchedSoilVoxel[];
+  suppression: TireDirtSuppressionReason;
+  launchIntensity: number;
+  throwDirX: number;
+  throwDirZ: number;
+}
+
+/** Reusable scratch buffers for zero-allocation {@link launchTireDirt} calls in hot driving loops. */
+export interface TireDirtLaunchScratch {
+  readonly pool: MutableUnlaunchedSoilVoxel[];
+  readonly unlaunched: UnlaunchedSoilVoxel[];
+  readonly result: MutableTireDirtLaunchResult;
+}
+
+/** Create a reusable {@link TireDirtLaunchScratch} instance for steady-state zero-allocation launches. */
+export function createTireDirtLaunchScratch(): TireDirtLaunchScratch {
+  const unlaunched: UnlaunchedSoilVoxel[] = [];
+  return {
+    pool: [],
+    unlaunched,
+    result: {
+      suppliedCount: 0,
+      launchedCount: 0,
+      launchedClodVoxels: 0,
+      launchedClods: 0,
+      launchedEjecta: 0,
+      dustEmitted: 0,
+      unlaunchedCount: 0,
+      unlaunched,
+      suppression: "none",
+      launchIntensity: 0,
+      throwDirX: 0,
+      throwDirZ: 0,
+    },
+  };
+}
+
+function pushUnlaunched(
+  unlaunched: UnlaunchedSoilVoxel[],
+  scratch: TireDirtLaunchScratch | undefined,
+  voxel: DisplacedSoilVoxel,
+  inputIndex: number,
+  reason: UnlaunchedVoxelReason,
+): void {
+  if (!scratch) {
+    unlaunched.push({
+      x: voxel.x,
+      y: voxel.y,
+      z: voxel.z,
+      material: voxel.material,
+      shade: voxel.shade,
+      inputIndex,
+      reason,
+    });
+    return;
+  }
+  const idx = unlaunched.length;
+  let slot = scratch.pool[idx];
+  if (!slot) {
+    slot = {
+      x: voxel.x,
+      y: voxel.y,
+      z: voxel.z,
+      material: voxel.material,
+      shade: voxel.shade,
+      inputIndex,
+      reason,
+    };
+    scratch.pool[idx] = slot;
+  } else {
+    slot.x = voxel.x;
+    slot.y = voxel.y;
+    slot.z = voxel.z;
+    slot.material = voxel.material;
+    slot.shade = voxel.shade;
+    slot.inputIndex = inputIndex;
+    slot.reason = reason;
+  }
+  unlaunched.push(slot);
+}
+
+function writeLaunchResult(
+  scratch: TireDirtLaunchScratch | undefined,
+  suppliedCount: number,
+  launchedCount: number,
+  launchedClodVoxels: number,
+  launchedClods: number,
+  launchedEjecta: number,
+  dustEmitted: number,
+  unlaunched: UnlaunchedSoilVoxel[],
+  suppression: TireDirtSuppressionReason,
+  launchIntensity: number,
+  throwDirX: number,
+  throwDirZ: number,
+): TireDirtLaunchResult {
+  if (!scratch) {
+    return {
+      suppliedCount,
+      launchedCount,
+      launchedClodVoxels,
+      launchedClods,
+      launchedEjecta,
+      dustEmitted,
+      unlaunchedCount: unlaunched.length,
+      unlaunched,
+      suppression,
+      launchIntensity,
+      throwDirX,
+      throwDirZ,
+    };
+  }
+  const out = scratch.result;
+  out.suppliedCount = suppliedCount;
+  out.launchedCount = launchedCount;
+  out.launchedClodVoxels = launchedClodVoxels;
+  out.launchedClods = launchedClods;
+  out.launchedEjecta = launchedEjecta;
+  out.dustEmitted = dustEmitted;
+  out.unlaunchedCount = unlaunched.length;
+  out.unlaunched = unlaunched;
+  out.suppression = suppression;
+  out.launchIntensity = launchIntensity;
+  out.throwDirX = throwDirX;
+  out.throwDirZ = throwDirZ;
+  return out;
+}
+
 /** Structural subset of `Buggy` needed by {@link createTireDirtWheelState}. */
 export interface TireDirtBuggyLike {
   readonly chassis: { readonly heading: number };
@@ -155,36 +332,17 @@ function makeSuppressedResult(
   displaced: readonly DisplacedSoilVoxel[],
   suppliedCount: number,
   suppression: TireDirtSuppressionReason,
+  scratch?: TireDirtLaunchScratch,
 ): TireDirtLaunchResult {
-  const unlaunched: UnlaunchedSoilVoxel[] = [];
+  const unlaunched: UnlaunchedSoilVoxel[] = scratch ? scratch.unlaunched : [];
+  unlaunched.length = 0;
   for (let i = 0; i < suppliedCount; i += 1) {
     const voxel = displaced[i];
     if (voxel !== undefined) {
-      unlaunched.push({
-        x: voxel.x,
-        y: voxel.y,
-        z: voxel.z,
-        material: voxel.material,
-        shade: voxel.shade,
-        inputIndex: i,
-        reason: "suppressed",
-      });
+      pushUnlaunched(unlaunched, scratch, voxel, i, "suppressed");
     }
   }
-  return {
-    suppliedCount,
-    launchedCount: 0,
-    launchedClodVoxels: 0,
-    launchedClods: 0,
-    launchedEjecta: 0,
-    dustEmitted: 0,
-    unlaunchedCount: unlaunched.length,
-    unlaunched,
-    suppression,
-    launchIntensity: 0,
-    throwDirX: 0,
-    throwDirZ: 0,
-  };
+  return writeLaunchResult(scratch, suppliedCount, 0, 0, 0, 0, 0, unlaunched, suppression, 0, 0, 0);
 }
 
 function sanitizeShade(material: MaterialId, rawShade: number): number {
@@ -216,6 +374,7 @@ function isValidInBoundsVoxel(target: TireDirtTarget, voxel: DisplacedSoilVoxel)
 export function launchTireDirt(
   target: TireDirtTarget,
   request: TireDirtLaunchRequest,
+  scratch?: TireDirtLaunchScratch,
 ): TireDirtLaunchResult {
   const { wheel, displaced } = request;
   const rawCount = request.displacedCount ?? displaced.length;
@@ -224,7 +383,7 @@ export function launchTireDirt(
     : 0;
 
   if (suppliedCount <= 0) {
-    return makeSuppressedResult(displaced, 0, "empty_input");
+    return makeSuppressedResult(displaced, 0, "empty_input", scratch);
   }
 
   const contactSpec = MATERIALS[wheel.contactMaterial];
@@ -236,11 +395,11 @@ export function launchTireDirt(
     contactSpec.phase !== "liquid";
 
   if (!isSupported) {
-    return makeSuppressedResult(displaced, suppliedCount, "unsupported");
+    return makeSuppressedResult(displaced, suppliedCount, "unsupported", scratch);
   }
 
   if (!isSoilMaterial(wheel.contactMaterial)) {
-    return makeSuppressedResult(displaced, suppliedCount, "non_soil_contact");
+    return makeSuppressedResult(displaced, suppliedCount, "non_soil_contact", scratch);
   }
 
   const throttle = Number.isFinite(request.throttle) ? clamp(request.throttle, -1, 1) : 0;
@@ -251,7 +410,7 @@ export function launchTireDirt(
   const effectiveThrottle = absThrottle * (1 - 0.65 * brake);
 
   if (absSpeed < IDLE_SPEED_THRESHOLD && effectiveThrottle < IDLE_THROTTLE_THRESHOLD) {
-    return makeSuppressedResult(displaced, suppliedCount, "idle");
+    return makeSuppressedResult(displaced, suppliedCount, "idle", scratch);
   }
 
   const driveSign =
@@ -331,7 +490,8 @@ export function launchTireDirt(
   const targetLaunchCount = Math.min(cap, desiredCount);
   let budgetCappedRemaining = Math.max(0, desiredCount - targetLaunchCount);
 
-  const unlaunched: UnlaunchedSoilVoxel[] = [];
+  const unlaunched: UnlaunchedSoilVoxel[] = scratch ? scratch.unlaunched : [];
+  unlaunched.length = 0;
 
   if (targetLaunchCount <= 0) {
     for (let i = 0; i < suppliedCount; i += 1) {
@@ -350,30 +510,22 @@ export function launchTireDirt(
       } else {
         reason = "not_selected";
       }
-      unlaunched.push({
-        x: voxel.x,
-        y: voxel.y,
-        z: voxel.z,
-        material: voxel.material,
-        shade: voxel.shade,
-        inputIndex: i,
-        reason,
-      });
+      pushUnlaunched(unlaunched, scratch, voxel, i, reason);
     }
-    return {
+    return writeLaunchResult(
+      scratch,
       suppliedCount,
-      launchedCount: 0,
-      launchedClodVoxels: 0,
-      launchedClods: 0,
-      launchedEjecta: 0,
-      dustEmitted: 0,
-      unlaunchedCount: unlaunched.length,
+      0,
+      0,
+      0,
+      0,
+      0,
       unlaunched,
-      suppression: "none",
+      "none",
       launchIntensity,
-      throwDirX: 0,
-      throwDirZ: 0,
-    };
+      0,
+      0,
+    );
   }
 
   // Froude scale: ballistic apex height scales linearly with tire diameter under constant gravity.
@@ -383,33 +535,33 @@ export function launchTireDirt(
   const contactY = Number.isFinite(wheel.contactY) ? wheel.contactY : 0;
   const contactZ = Number.isFinite(wheel.contactZ) ? wheel.contactZ : 0;
 
-  target.beginDirectionalDebrisBatch({
-    contactX,
-    contactY,
-    contactZ,
-    dirX: throwDirX,
-    dirZ: throwDirZ,
-    backSpeedMin: (11 + 32 * launchIntensity) * froudeScale,
-    backSpeedMax: (16 + 44 * launchIntensity) * froudeScale,
-    liftSpeedMin: (15 + 42 * launchIntensity) * froudeScale,
-    liftSpeedMax: (21 + 56 * launchIntensity) * froudeScale,
-    lateralSpread: (2.8 + 6.5 * launchIntensity) * froudeScale,
-    rearOffsetMin: Math.min(wheelRadius * 0.25, 2.5),
-    rearOffsetMax: Math.min(wheelRadius * 0.62, 6.2),
-    liftOffsetMin: 0.25 + Math.min(wheelRadius * 0.05, 0.55),
-    liftOffsetMax: 0.55 + Math.min(wheelRadius * 0.18, 1.85),
-    escapeRadius: clamp(wheelRadius * 0.28, 0.75, 3.0),
-    dustSizeMin: clamp(0.16 + tireDiameter * 0.025 + launchIntensity * 0.25, 0.18, 0.95),
-    dustSizeMax: clamp(0.28 + tireDiameter * 0.048 + launchIntensity * 0.45, 0.3, 1.65),
-    dustAgeMin: Math.round(14 + 10 * launchIntensity),
-    dustAgeMax: Math.round(22 + 16 * launchIntensity),
-    maxDustCount: Math.min(
-      MAX_TIRE_DIRT_DUST_PER_CALL,
-      Math.max(1, Math.round((1 + 6 * launchIntensity) * Math.min(1, targetLaunchCount / 4))),
-    ),
-    clodBounceChance: launchIntensity > 0.35 ? 0.55 : 0.15,
-    ejectaBounceChance: launchIntensity > 0.35 ? 0.35 : 0.1,
-  });
+  const cfg = batchConfigScratch;
+  cfg.contactX = contactX;
+  cfg.contactY = contactY;
+  cfg.contactZ = contactZ;
+  cfg.dirX = throwDirX;
+  cfg.dirZ = throwDirZ;
+  cfg.backSpeedMin = (11 + 32 * launchIntensity) * froudeScale;
+  cfg.backSpeedMax = (16 + 44 * launchIntensity) * froudeScale;
+  cfg.liftSpeedMin = (15 + 42 * launchIntensity) * froudeScale;
+  cfg.liftSpeedMax = (21 + 56 * launchIntensity) * froudeScale;
+  cfg.lateralSpread = (2.8 + 6.5 * launchIntensity) * froudeScale;
+  cfg.rearOffsetMin = Math.min(wheelRadius * 0.25, 2.5);
+  cfg.rearOffsetMax = Math.min(wheelRadius * 0.62, 6.2);
+  cfg.liftOffsetMin = 0.25 + Math.min(wheelRadius * 0.05, 0.55);
+  cfg.liftOffsetMax = 0.55 + Math.min(wheelRadius * 0.18, 1.85);
+  cfg.escapeRadius = clamp(wheelRadius * 0.28, 0.75, 3.0);
+  cfg.dustSizeMin = clamp(0.16 + tireDiameter * 0.025 + launchIntensity * 0.25, 0.18, 0.95);
+  cfg.dustSizeMax = clamp(0.28 + tireDiameter * 0.048 + launchIntensity * 0.45, 0.3, 1.65);
+  cfg.dustAgeMin = Math.round(14 + 10 * launchIntensity);
+  cfg.dustAgeMax = Math.round(22 + 16 * launchIntensity);
+  cfg.maxDustCount = Math.min(
+    MAX_TIRE_DIRT_DUST_PER_CALL,
+    Math.max(1, Math.round((1 + 6 * launchIntensity) * Math.min(1, targetLaunchCount / 4))),
+  );
+  cfg.clodBounceChance = launchIntensity > 0.35 ? 0.55 : 0.15;
+  cfg.ejectaBounceChance = launchIntensity > 0.35 ? 0.35 : 0.1;
+  target.beginDirectionalDebrisBatch(cfg);
 
   // Pass 2: select `targetLaunchCount` of `eligibleCount` uniformly via Knuth Algorithm S.
   let remainingEligible = eligibleCount;
@@ -423,28 +575,12 @@ export function launchTireDirt(
     }
 
     if (!isValidInBoundsVoxel(target, voxel)) {
-      unlaunched.push({
-        x: voxel.x,
-        y: voxel.y,
-        z: voxel.z,
-        material: voxel.material,
-        shade: voxel.shade,
-        inputIndex: i,
-        reason: "out_of_bounds",
-      });
+      pushUnlaunched(unlaunched, scratch, voxel, i, "out_of_bounds");
       continue;
     }
 
     if (!isSoilMaterial(voxel.material)) {
-      unlaunched.push({
-        x: voxel.x,
-        y: voxel.y,
-        z: voxel.z,
-        material: voxel.material,
-        shade: voxel.shade,
-        inputIndex: i,
-        reason: "non_soil_material",
-      });
+      pushUnlaunched(unlaunched, scratch, voxel, i, "non_soil_material");
       continue;
     }
 
@@ -462,15 +598,7 @@ export function launchTireDirt(
       } else {
         reason = "not_selected";
       }
-      unlaunched.push({
-        x: voxel.x,
-        y: voxel.y,
-        z: voxel.z,
-        material: voxel.material,
-        shade: voxel.shade,
-        inputIndex: i,
-        reason,
-      });
+      pushUnlaunched(unlaunched, scratch, voxel, i, reason);
       continue;
     }
 
@@ -483,38 +611,29 @@ export function launchTireDirt(
     if (target.addDirectionalDebrisVoxel(vx, vy, vz, voxel.material, shade)) {
       launchedCount += 1;
     } else {
-      unlaunched.push({
-        x: voxel.x,
-        y: voxel.y,
-        z: voxel.z,
-        material: voxel.material,
-        shade: voxel.shade,
-        inputIndex: i,
-        reason: "pool_full",
-      });
+      pushUnlaunched(unlaunched, scratch, voxel, i, "pool_full");
     }
   }
 
-  const flushStats: DirectionalDebrisFlushStats = {
-    launchedClods: 0,
-    launchedClodVoxels: 0,
-    launchedEjecta: 0,
-    dustEmitted: 0,
-  };
+  const flushStats = flushStatsScratch;
+  flushStats.launchedClods = 0;
+  flushStats.launchedClodVoxels = 0;
+  flushStats.launchedEjecta = 0;
+  flushStats.dustEmitted = 0;
   target.flushDirectionalDebrisBatch(flushStats);
 
-  return {
+  return writeLaunchResult(
+    scratch,
     suppliedCount,
     launchedCount,
-    launchedClodVoxels: flushStats.launchedClodVoxels,
-    launchedClods: flushStats.launchedClods,
-    launchedEjecta: flushStats.launchedEjecta,
-    dustEmitted: flushStats.dustEmitted,
-    unlaunchedCount: unlaunched.length,
+    flushStats.launchedClodVoxels,
+    flushStats.launchedClods,
+    flushStats.launchedEjecta,
+    flushStats.dustEmitted,
     unlaunched,
-    suppression: "none",
+    "none",
     launchIntensity,
-    throwDirX: launchedCount > 0 ? throwDirX : 0,
-    throwDirZ: launchedCount > 0 ? throwDirZ : 0,
-  };
+    launchedCount > 0 ? throwDirX : 0,
+    launchedCount > 0 ? throwDirZ : 0,
+  );
 }

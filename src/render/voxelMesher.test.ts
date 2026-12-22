@@ -263,10 +263,10 @@ describe("voxelMesher — per-vertex ambient occlusion, diagonal flip, and palet
 
     // Pin specific shades directly to test exact palette mapping.
     world.set(1, 1, 1, MaterialId.Sand);
-    world.shades[world.indexOf(1, 1, 1)] = 0;
+    world.setShade(1, 1, 1, 0);
 
     world.set(5, 1, 1, MaterialId.Sand);
-    world.shades[world.indexOf(5, 1, 1)] = 3;
+    world.setShade(5, 1, 1, 3);
 
     const initialPosRef = scratch.opaque.positions;
     const initialColRef = scratch.opaque.colors;
@@ -313,7 +313,7 @@ describe("voxelMesher — per-vertex ambient occlusion, diagonal flip, and palet
 
     // Shallow water at (3, 2, 3) with a shoreline occluder at (2, 3, 2) touching v3 of the +Y face.
     world.set(3, 2, 3, MaterialId.Water);
-    world.shades[world.indexOf(3, 2, 3)] = 0;
+    world.setShade(3, 2, 3, 0);
     world.set(2, 3, 2, MaterialId.Stone);
     meshVoxelChunk(world, 0, 0, 0, scratch, DEFAULT_MATERIAL_PALETTE);
 
@@ -482,5 +482,211 @@ describe("ChunkRebuildQueue — incremental dirty-chunk invalidation", () => {
       }),
     ).toBe(27);
     expect(rebuilt).toHaveLength(27);
+  });
+
+  it("avoids false-positive diagonal rebuilds on interior edits and drains budgeted focus-prioritized queues cleanly", () => {
+    const world = new VoxelWorld(32, 16, 32, 123, 8);
+    const queue = new ChunkRebuildQueue();
+    const rebuilt: string[] = [];
+
+    // Initial full build clears queue.
+    expect(queue.sync(world, () => {})).toBe(world.chunkCount);
+    expect(queue.pendingChunkCount).toBe(0);
+
+    // Interior edits in 3 L-shaped chunks (0,0,0), (1,0,0), (0,0,1) MUST NOT spuriously mark diagonal (1,0,1)!
+    world.set(4, 4, 4, MaterialId.Sand);
+    world.set(12, 4, 4, MaterialId.Sand);
+    world.set(4, 4, 12, MaterialId.Sand);
+    rebuilt.length = 0;
+    queue.sync(world, (cx, cy, cz) => rebuilt.push(`${cx},${cy},${cz}`));
+    expect(rebuilt.sort()).toEqual(["0,0,0", "0,0,1", "1,0,0"]);
+
+    // Even separate edge-touching edits on two different borders of chunk (1,0,1) that do not share
+    // a corner voxel must NOT mark the diagonal corner (0,0,0).
+    world.set(8, 4, 12, MaterialId.Sand); // -X face only
+    world.set(12, 4, 8, MaterialId.Sand); // -Z face only
+    rebuilt.length = 0;
+    queue.sync(world, (cx, cy, cz) => rebuilt.push(`${cx},${cy},${cz}`));
+    expect(rebuilt.sort()).toEqual(["0,0,1", "1,0,0", "1,0,1"]);
+
+    // Budgeted sync with focus prioritization rebuilds nearest chunks first and drains all pending chunks.
+    world.set(4, 4, 4, MaterialId.Stone); // chunk (0,0,0), center (4,4,4)
+    world.set(12, 4, 4, MaterialId.Stone); // chunk (1,0,0), center (12,4,4)
+    world.set(20, 4, 4, MaterialId.Stone); // chunk (2,0,0), center (20,4,4)
+    world.set(28, 4, 4, MaterialId.Stone); // chunk (3,0,0), center (28,4,4)
+
+    const frame1: string[] = [];
+    const n1 = queue.sync(world, (cx, cy, cz) => frame1.push(`${cx},${cy},${cz}`), {
+      maxRebuilds: 2,
+      focusX: 27,
+      focusY: 4,
+      focusZ: 4,
+    });
+    expect(n1).toBe(2);
+    expect(frame1).toEqual(["3,0,0", "2,0,0"]);
+    expect(queue.pendingChunkCount).toBe(2);
+
+    // Dirty another close chunk before frame 2 — it should merge cleanly and take priority over far chunk (0,0,0).
+    world.set(28, 4, 12, MaterialId.Stone); // chunk (3,0,1), center (28,4,12)
+    const frame2: string[] = [];
+    const n2 = queue.sync(world, (cx, cy, cz) => frame2.push(`${cx},${cy},${cz}`), {
+      maxRebuilds: 2,
+      focusX: 27,
+      focusY: 4,
+      focusZ: 4,
+    });
+    expect(n2).toBe(2);
+    expect(frame2).toEqual(["3,0,1", "1,0,0"]);
+    expect(queue.pendingChunkCount).toBe(1);
+
+    const frame3: string[] = [];
+    const n3 = queue.sync(world, (cx, cy, cz) => frame3.push(`${cx},${cy},${cz}`), {
+      maxRebuilds: 2,
+      focusX: 27,
+      focusY: 4,
+      focusZ: 4,
+    });
+    expect(n3).toBe(1);
+    expect(frame3).toEqual(["0,0,0"]);
+    expect(queue.pendingChunkCount).toBe(0);
+    expect(queue.sync(world, () => {})).toBe(0);
+  });
+
+  it("supports cullBottomBoundary and greedy opaque meshing with valid CCW winding and shade/AO fidelity", () => {
+    const world = new VoxelWorld(8, 8, 8, 77, 8);
+    // Flat 4x1x4 slab of Stone resting on y=0 with uniform shade=0.
+    for (let z = 1; z <= 4; z += 1) {
+      for (let x = 1; x <= 4; x += 1) {
+        world.set(x, 0, z, MaterialId.Stone);
+        world.setShade(x, 0, z, 0);
+      }
+    }
+
+    const scratchNaive = new ChunkMeshScratch(8);
+    const scratchGreedy = new ChunkMeshScratch(8);
+
+    meshVoxelChunk(world, 0, 0, 0, scratchNaive, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+      greedy: false,
+    });
+    meshVoxelChunk(world, 0, 0, 0, scratchGreedy, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+      greedy: true,
+    });
+
+    // Naive: 16 top (+Y), 0 bottom (-Y culled at y=0), 4*4 = 16 side faces = 32 quads.
+    const naiveOpaqueQuads = scratchNaive.opaque.vertexCount / 4;
+    expect(naiveOpaqueQuads).toBe(32);
+    // Greedy: 1 merged 4x4 top face + 4 merged 4x1 side faces = 5 quads!
+    expect(scratchGreedy.opaque.vertexCount / 4).toBe(5);
+
+    const greedyQuads = extractQuads(scratchGreedy.opaque);
+    expect(greedyQuads).toHaveLength(5);
+    // Verify CCW winding and outward normal on every merged quad, and no -Y face emitted.
+    for (const q of greedyQuads) {
+      expect(q.ny).not.toBe(-1);
+      const [p0, p1, p2] = q.positions;
+      expect(p0 && p1 && p2).toBeTruthy();
+      if (p0 && p1 && p2) {
+        const ax = p1[0] - p0[0];
+        const ay = p1[1] - p0[1];
+        const az = p1[2] - p0[2];
+        const bx = p2[0] - p0[0];
+        const by = p2[1] - p0[1];
+        const bz = p2[2] - p0[2];
+        const cx = ay * bz - az * by;
+        const cy = az * bx - ax * bz;
+        const cz = ax * by - ay * bx;
+        expect(cx * q.nx + cy * q.ny + cz * q.nz).toBeGreaterThan(0);
+      }
+    }
+
+    // Changing one voxel's shade prevents merging that cell with neighbors.
+    world.setShade(2, 0, 2, 2);
+    meshVoxelChunk(world, 0, 0, 0, scratchGreedy, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+      greedy: true,
+    });
+    expect(scratchGreedy.opaque.vertexCount / 4).toBeGreaterThan(5);
+    expect(scratchGreedy.opaque.vertexCount / 4).toBeLessThan(naiveOpaqueQuads);
+
+    // Adding an occluding wall above (1,1,1) creates non-uniform AO on adjacent top faces,
+    // which must emit individual per-vertex AO quads rather than merging across differing AO.
+    world.set(1, 1, 1, MaterialId.Stone);
+    world.setShade(1, 1, 1, 0);
+    meshVoxelChunk(world, 0, 0, 0, scratchGreedy, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+      greedy: true,
+    });
+    expect(scratchGreedy.opaque.vertexCount / 4).toBeGreaterThan(5);
+    const aoQuads = extractQuads(scratchGreedy.opaque);
+    const hasVaryingAoQuad = aoQuads.some((q) => {
+      if (q.ny !== 1) return false;
+      const c0 = q.colors[0]?.[0] ?? 0;
+      return q.colors.some((c) => Math.abs(c[0] - c0) > 1e-4);
+    });
+    expect(hasVaryingAoQuad).toBe(true);
+  });
+
+  it("preserves exact total surface area, boundary faces, and CCW winding for greedy meshing on a multi-layer 32x32x32 chunk", () => {
+    const world = new VoxelWorld(32, 32, 32, 88, 32);
+    // Solid bedrock y=0..9, stratified Sand y=10..13, empty sky y=14..31, plus a trench and overhang.
+    for (let z = 0; z < 32; z += 1) {
+      for (let x = 0; x < 32; x += 1) {
+        world.fillColumnRange(x, z, 0, 10, MaterialId.Stone);
+        world.fillColumnRange(x, z, 10, 14, MaterialId.Sand);
+      }
+    }
+    for (let x = 10; x < 22; x += 1) {
+      world.set(x, 13, 16, MaterialId.Empty);
+      world.set(x, 12, 16, MaterialId.Empty);
+    }
+    // Overhang ledge at y=16.
+    for (let x = 12; x < 18; x += 1) {
+      world.set(x, 16, 10, MaterialId.Clay);
+    }
+
+    const scratchNaive = new ChunkMeshScratch(32);
+    const scratchGreedy = new ChunkMeshScratch(32);
+    meshVoxelChunk(world, 0, 0, 0, scratchNaive, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+      greedy: false,
+    });
+    meshVoxelChunk(world, 0, 0, 0, scratchGreedy, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+      greedy: true,
+    });
+
+    const sumQuadArea = (quads: ExtractedQuad[]) => {
+      let total = 0;
+      for (const q of quads) {
+        const [p0, p1, p2] = q.positions;
+        if (!p0 || !p1 || !p2) continue;
+        const [cx, cy, cz] = cross(
+          p1[0] - p0[0],
+          p1[1] - p0[1],
+          p1[2] - p0[2],
+          p2[0] - p0[0],
+          p2[1] - p0[1],
+          p2[2] - p0[2],
+        );
+        const dot = cx * q.nx + cy * q.ny + cz * q.nz;
+        expect(dot).toBeGreaterThan(0);
+        total += Math.hypot(cx, cy, cz);
+      }
+      return total;
+    };
+
+    const naiveQuads = extractQuads(scratchNaive.opaque);
+    const greedyQuads = extractQuads(scratchGreedy.opaque);
+    expect(greedyQuads.length).toBeLessThan(naiveQuads.length);
+    expect(sumQuadArea(greedyQuads)).toBeCloseTo(sumQuadArea(naiveQuads), 4);
+    // Overhang bottom face (-Y) must be emitted while y=0 bottom boundary remains culled.
+    expect(greedyQuads.some((q) => q.ny === -1 && q.positions.every((p) => p[1] === 16))).toBe(
+      true,
+    );
+    expect(greedyQuads.some((q) => q.ny === -1 && q.positions.every((p) => p[1] === 0))).toBe(
+      false,
+    );
   });
 });

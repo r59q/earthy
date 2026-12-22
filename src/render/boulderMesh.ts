@@ -6,7 +6,6 @@ import {
   clampAlpha,
   interpolatePose,
   interpolateQuaternion,
-  type MutableQuat,
   type PoseSnapshot,
 } from "../sim/quat.ts";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
@@ -17,11 +16,7 @@ import type {
   VoxelSceneOverlay,
 } from "./voxelRenderer.ts";
 
-export {
-  clampAlpha as clampRenderAlpha,
-  interpolateQuaternion,
-  type MutableQuat as MutableQuatLike,
-};
+export { clampAlpha as clampRenderAlpha, interpolateQuaternion };
 
 /** Minimal structural boulder snapshot needed for smooth interpolated 3D rendering. */
 export interface BoulderPoseSource extends PoseSnapshot {

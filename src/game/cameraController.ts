@@ -217,6 +217,7 @@ export class OrbitCameraController {
   private dirty = true;
   private framingAspect = 0;
   private aspect = 4 / 3;
+  private readonly targetScratch = { x: 0, y: 0, z: 0 };
 
   constructor(world: WorldDimensions, options: OrbitCameraOptions = {}) {
     this.rotateSpeed = options.rotateSpeed ?? DEFAULT_ROTATE_SPEED;
@@ -261,15 +262,7 @@ export class OrbitCameraController {
   }
 
   get isAnimating(): boolean {
-    return (
-      this.dirty ||
-      Math.abs(this.desiredAzimuth - this.azimuth) > SETTLE_EPSILON ||
-      Math.abs(this.desiredElevation - this.elevation) > SETTLE_EPSILON ||
-      Math.abs(this.desiredDistance - this.distance) > SETTLE_EPSILON ||
-      Math.abs(this.desiredTargetX - this.targetX) > SETTLE_EPSILON ||
-      Math.abs(this.desiredTargetY - this.targetY) > SETTLE_EPSILON ||
-      Math.abs(this.desiredTargetZ - this.targetZ) > SETTLE_EPSILON
-    );
+    return this.dirty || !this.isWithinSettleEpsilon();
   }
 
   /** Apply a mode-defined camera preset (home framing and zoom distance limits). */
@@ -384,14 +377,7 @@ export class OrbitCameraController {
       this.targetZ += (this.desiredTargetZ - this.targetZ) * alpha;
     }
 
-    if (
-      Math.abs(this.desiredAzimuth - this.azimuth) <= SETTLE_EPSILON &&
-      Math.abs(this.desiredElevation - this.elevation) <= SETTLE_EPSILON &&
-      Math.abs(this.desiredDistance - this.distance) <= SETTLE_EPSILON &&
-      Math.abs(this.desiredTargetX - this.targetX) <= SETTLE_EPSILON &&
-      Math.abs(this.desiredTargetY - this.targetY) <= SETTLE_EPSILON &&
-      Math.abs(this.desiredTargetZ - this.targetZ) <= SETTLE_EPSILON
-    ) {
+    if (this.isWithinSettleEpsilon()) {
       this.snapToDesired();
       this.dirty = false;
     } else {
@@ -406,11 +392,21 @@ export class OrbitCameraController {
   applyTo(renderer: Pick<VoxelWorldRenderer, "setCameraOrbit">): void {
     // Apply after zoom so rotating the device preserves the user's orbit and zoom.
     const distance = this.distance * Math.max(1, this.framingAspect / Math.max(0.3, this.aspect));
-    renderer.setCameraOrbit(this.azimuth, this.elevation, distance, {
-      x: this.targetX,
-      y: this.targetY,
-      z: this.targetZ,
-    });
+    this.targetScratch.x = this.targetX;
+    this.targetScratch.y = this.targetY;
+    this.targetScratch.z = this.targetZ;
+    renderer.setCameraOrbit(this.azimuth, this.elevation, distance, this.targetScratch);
+  }
+
+  private isWithinSettleEpsilon(): boolean {
+    return (
+      Math.abs(this.desiredAzimuth - this.azimuth) <= SETTLE_EPSILON &&
+      Math.abs(this.desiredElevation - this.elevation) <= SETTLE_EPSILON &&
+      Math.abs(this.desiredDistance - this.distance) <= SETTLE_EPSILON &&
+      Math.abs(this.desiredTargetX - this.targetX) <= SETTLE_EPSILON &&
+      Math.abs(this.desiredTargetY - this.targetY) <= SETTLE_EPSILON &&
+      Math.abs(this.desiredTargetZ - this.targetZ) <= SETTLE_EPSILON
+    );
   }
 
   private snapToDesired(): void {

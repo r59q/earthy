@@ -173,7 +173,7 @@ function raycastOccupiedVoxel(world: VoxelGridReadonly, ray: Ray3D): VoxelRaycas
       break;
     }
 
-    const cell = world.cells[world.indexOf(x, y, z)] ?? MaterialId.Empty;
+    const cell = world.getCell(x, y, z);
     if (cell !== MaterialId.Empty) {
       const adjX = clamp(x + nx, 0, world.width - 1);
       const adjY = clamp(y + ny, 0, world.height - 1);

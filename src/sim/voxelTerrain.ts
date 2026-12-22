@@ -14,16 +14,18 @@ export interface TerrainSeedOptions {
   margin?: number;
 }
 
-export interface TerrainColumnProfile {
+export interface MutableTerrainColumnProfile {
   /** Number of solid voxels in the column (occupying `y = 0 .. surfaceHeight - 1`). */
-  readonly surfaceHeight: number;
+  surfaceHeight: number;
   /** Exclusive upper Y bound of Stone bedrock (`0 <= y < stoneTop`). */
-  readonly stoneTop: number;
+  stoneTop: number;
   /** Exclusive upper Y bound of Clay (`stoneTop <= y < clayTop`). */
-  readonly clayTop: number;
+  clayTop: number;
   /** Exclusive upper Y bound of Earth (`clayTop <= y < earthTop`). */
-  readonly earthTop: number;
+  earthTop: number;
 }
+
+export type TerrainColumnProfile = Readonly<MutableTerrainColumnProfile>;
 
 export interface NoiseStrataLayerSpec {
   /** Target layer thickness as a fraction of total column height. */
@@ -109,18 +111,28 @@ export function computeStratifiedLayers(
   strataFreq: number,
   seed: number,
   config: StratifiedLayerConfig = DEFAULT_TERRAIN_LAYER_CONFIG,
+  out?: MutableTerrainColumnProfile,
 ): TerrainColumnProfile {
+  const target: MutableTerrainColumnProfile = out ?? {
+    surfaceHeight: 0,
+    stoneTop: 0,
+    clayTop: 0,
+    earthTop: 0,
+  };
   if (surfaceHeight <= 0) {
-    return { surfaceHeight: 0, stoneTop: 0, clayTop: 0, earthTop: 0 };
+    target.surfaceHeight = 0;
+    target.stoneTop = 0;
+    target.clayTop = 0;
+    target.earthTop = 0;
+    return target;
   }
   if (surfaceHeight < 4) {
     const stoneTop = surfaceHeight - 1;
-    return {
-      surfaceHeight,
-      stoneTop,
-      clayTop: stoneTop,
-      earthTop: stoneTop,
-    };
+    target.surfaceHeight = surfaceHeight;
+    target.stoneTop = stoneTop;
+    target.clayTop = stoneTop;
+    target.earthTop = stoneTop;
+    return target;
   }
 
   const maxSurface = Math.max(1, surfaceHeight - 3);
@@ -171,12 +183,11 @@ export function computeStratifiedLayers(
   const clayTop = stoneTop + clayThickness;
   const earthTop = clayTop + earthThickness;
 
-  return {
-    surfaceHeight,
-    stoneTop,
-    clayTop,
-    earthTop,
-  };
+  target.surfaceHeight = surfaceHeight;
+  target.stoneTop = stoneTop;
+  target.clayTop = clayTop;
+  target.earthTop = earthTop;
+  return target;
 }
 
 /**

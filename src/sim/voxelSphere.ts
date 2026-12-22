@@ -66,27 +66,21 @@ export function scanOccupiedSphereVoxels<TContext>(
     return false;
   }
 
-  const cells = grid.cells;
-  const strideY = grid.strideY;
-  const strideZ = grid.strideZ;
-
   for (let y = minY; y <= maxY; y += 1) {
     const oy = y + 0.5 - cy;
     const oySq = oy * oy;
-    const yOffset = y * strideY;
     for (let z = minZ; z <= maxZ; z += 1) {
       const oz = z + 0.5 - cz;
       const oyzSq = oySq + oz * oz;
       if (oyzSq > rSq) {
         continue;
       }
-      const rowOffset = yOffset + z * strideZ;
       for (let x = minX; x <= maxX; x += 1) {
         const ox = x + 0.5 - cx;
         if (ox * ox + oyzSq > rSq) {
           continue;
         }
-        const material = (cells[rowOffset + x] ?? MaterialId.Empty) as MaterialId;
+        const material = grid.getCell(x, y, z);
         if (material !== MaterialId.Empty && visit(x, y, z, ox, oy, oz, material, context)) {
           return true;
         }

@@ -32,9 +32,11 @@ function makeGrid(
     width,
     height,
     depth,
-    cells,
-    indexOf(x: number, y: number, z: number): number {
-      return y * strideY + z * strideZ + x;
+    getCell(x: number, y: number, z: number): MaterialId {
+      if (x < 0 || x >= width || y < 0 || y >= height || z < 0 || z >= depth) {
+        return MaterialId.Empty;
+      }
+      return (cells[y * strideY + z * strideZ + x] ?? MaterialId.Empty) as MaterialId;
     },
     set(x: number, y: number, z: number, mat: MaterialId): void {
       cells[y * strideY + z * strideZ + x] = mat;

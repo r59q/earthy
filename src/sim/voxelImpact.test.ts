@@ -32,16 +32,20 @@ function inventory3D(world: VoxelWorld): Map<number, number> {
   const counts = new Map<number, number>();
   let occupied = 0;
 
-  for (let i = 0; i < world.cells.length; i += 1) {
-    const mat = (world.cells[i] ?? MaterialId.Empty) as MaterialId;
-    const shade = world.shades[i] ?? 0;
-    if (shade >= MATERIALS[mat].palette.length) {
-      throw new Error(`Invalid grid shade ${shade} for material ${mat}`);
-    }
-    if (mat !== MaterialId.Empty) {
-      occupied += 1;
-      const key = mat * 256 + shade;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+  for (let y = 0; y < world.height; y += 1) {
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        const mat = world.getCell(x, y, z);
+        const shade = world.getShade(x, y, z);
+        if (shade >= MATERIALS[mat].palette.length) {
+          throw new Error(`Invalid grid shade ${shade} for material ${mat}`);
+        }
+        if (mat !== MaterialId.Empty) {
+          occupied += 1;
+          const key = mat * 256 + shade;
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+      }
     }
   }
 
@@ -200,13 +204,11 @@ describe("VoxelWorld 3D terrain impact, clods, and 3D settling", () => {
     assertZeroFloatingVoxels(world);
 
     // Settled state remains completely calm on further ticks.
-    const settledCells = world.cells.slice();
-    const settledShades = world.shades.slice();
+    const settledSnapshot = world.snapshot();
     for (let i = 0; i < 60; i += 1) {
       world.step(1 / 60);
     }
-    expect(world.cells).toEqual(settledCells);
-    expect(world.shades).toEqual(settledShades);
+    expect(world.matchesSnapshot(settledSnapshot, true)).toBe(true);
   });
 
   it("accommodates cubic O(r^3) large 3D excavations without silently dropping material", () => {
@@ -236,8 +238,7 @@ describe("VoxelWorld 3D terrain impact, clods, and 3D settling", () => {
     assertZeroFloatingVoxels(small);
 
     const edge = layeredSlab3D(36, 28, 36, 12, 13);
-    const origCells = edge.cells.slice();
-    const origShades = edge.shades.slice();
+    const orig = layeredSlab3D(36, 28, 36, 12, 13);
     edge.applyImpact({ cellX: 0, cellY: 12, cellZ: 18, scale: 5 });
     settle3D(edge);
     assertZeroFloatingVoxels(edge);
@@ -245,9 +246,8 @@ describe("VoxelWorld 3D terrain impact, clods, and 3D settling", () => {
       for (let z = 0; z < edge.depth; z += 1) {
         for (let x = 0; x < edge.width; x += 1) {
           if (Math.hypot(x - 0, z - 18) > 2 * 5 + 1.5) {
-            const idx = edge.indexOf(x, y, z);
-            expect(edge.cells[idx]).toBe(origCells[idx]);
-            expect(edge.shades[idx]).toBe(origShades[idx]);
+            expect(edge.getCell(x, y, z)).toBe(orig.getCell(x, y, z));
+            expect(edge.getShade(x, y, z)).toBe(orig.getShade(x, y, z));
           }
         }
       }
@@ -256,32 +256,32 @@ describe("VoxelWorld 3D terrain impact, clods, and 3D settling", () => {
 
   it("ignores invalid/empty contacts and cancels cleanly on resetImpact() and clear()", () => {
     const world = layeredSlab3D(28, 24, 28, 12, 5);
-    const snapshot = world.cells.slice();
+    const snapshot = world.snapshot();
     world.applyImpact({ cellX: 14, cellY: 13, cellZ: 14, scale: 4 });
     world.applyImpact({ cellX: -1, cellY: 12, cellZ: 14, scale: 4 });
     world.applyImpact({ cellX: 14, cellY: 12, cellZ: 28, scale: 4 });
     world.applyImpact({ cellX: 14, cellY: 12, cellZ: 14, scale: 0 });
     expect(world.isSettling).toBe(false);
-    expect(world.cells).toEqual(snapshot);
+    expect(world.matchesSnapshot(snapshot, false)).toBe(true);
 
     world.applyImpact({ cellX: 14, cellY: 12, cellZ: 14, scale: 4 });
     world.step(1 / 60);
     expect(world.isSettling).toBe(true);
-    const midCells = world.cells.slice();
+    const midSnapshot = world.snapshot();
     world.resetImpact();
     expect(world.isSettling).toBe(false);
     expect(world.ejectaCount).toBe(0);
     expect(world.clodCount).toBe(0);
     expect(world.dustCount).toBe(0);
     for (let i = 0; i < 20; i += 1) world.step(1 / 60);
-    expect(world.cells).toEqual(midCells);
+    expect(world.matchesSnapshot(midSnapshot, false)).toBe(true);
 
     world.applyImpact({ cellX: 18, cellY: 12, cellZ: 18, scale: 4 });
     expect(world.isSettling).toBe(true);
     world.clear();
     expect(world.isSettling).toBe(false);
     expect(world.activeParticles).toBe(0);
-    expect(world.cells.some(Boolean)).toBe(false);
+    expect(world.countMaterial(MaterialId.Empty)).toBe(world.size);
   });
 
   it("replays identical 3D cells, shades, sprays, and clods for equal seeds", () => {
@@ -292,8 +292,7 @@ describe("VoxelWorld 3D terrain impact, clods, and 3D settling", () => {
     b.applyImpact(hit);
 
     for (let i = 0; i < 300; i += 1) {
-      expect(b.cells).toEqual(a.cells);
-      expect(b.shades).toEqual(a.shades);
+      expect(b.matchesWorld(a, true)).toBe(true);
       expect(b.ejectaCount).toBe(a.ejectaCount);
       expect(b.clodCount).toBe(a.clodCount);
       expect(b.dustCount).toBe(a.dustCount);
@@ -303,5 +302,49 @@ describe("VoxelWorld 3D terrain impact, clods, and 3D settling", () => {
       b.step(1 / 60);
     }
     expect(a.isSettling).toBe(false);
+  });
+
+  it("compacts loose Snow into PackedSnow and high-speed PackedSnow into Ice around a crashing boulder", () => {
+    const world = new VoxelWorld(32, 32, 32, 2027);
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        world.fillColumnRange(x, z, 0, 8, MaterialId.Stone);
+        world.fillColumnRange(x, z, 8, 12, MaterialId.PackedSnow);
+        world.fillColumnRange(x, z, 12, 16, MaterialId.Snow);
+      }
+    }
+    for (let i = 0; i < 30 && world.activeChunkCount > 0; i += 1) {
+      world.step(1 / 60);
+    }
+
+    const totalBefore = world.activeParticles;
+    world.spawnBoulder(
+      { x: 16, y: 26, z: 16, radius: 3, vy: -35, wx: 0.5, wy: 0.2, wz: -0.4 },
+      { gravity: 96, maxSpeed: 150, restitution: 0.2 },
+    );
+
+    for (let i = 0; i < 300; i += 1) {
+      world.step(1 / 60);
+      if (world.boulder?.state === "landed" && !world.isSettling && world.activeChunkCount === 0) {
+        break;
+      }
+    }
+
+    let packedInSnowZone = 0;
+    let iceCount = 0;
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        for (let y = 12; y < 16; y += 1) {
+          if (world.get(x, y, z) === MaterialId.PackedSnow) packedInSnowZone += 1;
+        }
+        for (let y = 8; y < 16; y += 1) {
+          if (world.get(x, y, z) === MaterialId.Ice) iceCount += 1;
+        }
+      }
+    }
+
+    expect(packedInSnowZone).toBeGreaterThan(20);
+    expect(iceCount).toBeGreaterThan(5);
+    expect(world.activeParticles + world.exitedDebrisVoxelCount).toBe(totalBefore);
   });
 });

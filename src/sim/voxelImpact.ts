@@ -5,7 +5,7 @@ import {
   type Boulder3DSpawn,
   type Boulder3DTuning,
 } from "./boulder3d.ts";
-import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
+import { isCompactableMaterial, MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 import { clamp } from "./math.ts";
 import { hash3D } from "./prng.ts";
 import type { VoxelDebrisHost, VoxelDebrisSystem } from "./voxelDebris.ts";
@@ -56,7 +56,8 @@ export interface VoxelDemoOptions extends TerrainSeedOptions {
 /** Minimal host contract implemented by {@link VoxelWorld} for cratering, boulder, and demo orchestration. */
 export interface VoxelImpactHost extends VoxelDebrisHost, TerrainWriteTarget, TerrainReadTarget {
   readonly isSettling: boolean;
-  excavateCellRaw(x: number, y: number, z: number, idx: number): void;
+  excavateCellRaw(x: number, y: number, z: number): void;
+  compactVoxel(x: number, y: number, z: number): boolean;
 }
 
 /**
@@ -232,13 +233,12 @@ export class VoxelImpactController {
           if (y < 0 || y >= host.height) {
             continue;
           }
-          const idx = host.indexOf(x, y, z);
-          const mat = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
+          const mat = host.getCell(x, y, z);
           if (MATERIALS[mat].phase !== "solid") {
             continue;
           }
-          const shade = host.shades[idx] ?? 0;
-          host.excavateCellRaw(x, y, z, idx);
+          const shade = host.getShade(x, y, z);
+          host.excavateCellRaw(x, y, z);
           debris.addExcavatedVoxel(host, x, y, z, mat, shade);
           excavated += 1;
         }
@@ -248,6 +248,30 @@ export class VoxelImpactController {
     debris.flushExcavationBatch(host);
 
     if (excavated > 0) {
+      // Compress any compactable snow layers immediately lining the carved crater bowl.
+      const compMinX = Math.max(0, cellX - radius - 1);
+      const compMaxX = Math.min(host.width - 1, cellX + radius + 1);
+      const compMinY = Math.max(0, cellY - depth - 1);
+      const compMaxY = Math.min(host.height - 1, cellY + 1);
+      const compMinZ = Math.max(0, cellZ - radius - 1);
+      const compMaxZ = Math.min(host.depth - 1, cellZ + radius + 1);
+      const compRadiusSq = (radius + 1.35) * (radius + 1.35);
+      for (let y = compMinY; y <= compMaxY; y += 1) {
+        for (let z = compMinZ; z <= compMaxZ; z += 1) {
+          const dz = z - cellZ;
+          for (let x = compMinX; x <= compMaxX; x += 1) {
+            const dx = x - cellX;
+            if (dx * dx + dz * dz > compRadiusSq) {
+              continue;
+            }
+            const mat = host.getCell(x, y, z);
+            if (isCompactableMaterial(mat)) {
+              host.compactVoxel(x, y, z);
+            }
+          }
+        }
+      }
+
       enqueueRimOverhangs(
         host,
         debris,
@@ -328,7 +352,7 @@ export class VoxelImpactController {
 
     const minX = Math.max(0, Math.floor(bx - outerRadius));
     const maxX = Math.min(host.width - 1, Math.floor(bx + outerRadius));
-    const minY = Math.max(0, Math.floor(by - radius));
+    const minY = Math.max(0, Math.floor(by - radius - 2.5));
     const maxY = Math.min(host.height - 1, Math.floor(by + outerRadius));
     const minZ = Math.max(0, Math.floor(bz - outerRadius));
     const maxZ = Math.min(host.depth - 1, Math.floor(bz + outerRadius));
@@ -368,18 +392,15 @@ export class VoxelImpactController {
     for (let y = minY; y <= maxY; y += 1) {
       const oy = y + 0.5 - by;
       const oySq = oy * oy;
-      const yOffset = y * host.strideY;
       const depthBelow = Math.max(0, this.impactSurfaceY - y);
       const surfaceFactor = Math.max(0, 1 - depthBelow / funnelDepth);
 
       for (let z = minZ; z <= maxZ; z += 1) {
         const oz = z + 0.5 - bz;
         const oyzSq = oySq + oz * oz;
-        const rowOffset = yOffset + z * host.strideZ;
 
         for (let x = minX; x <= maxX; x += 1) {
-          const idx = rowOffset + x;
-          const mat = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
+          const mat = host.getCell(x, y, z);
           if (mat === MaterialId.Empty) {
             continue;
           }
@@ -389,8 +410,8 @@ export class VoxelImpactController {
           const spec = MATERIALS[mat];
 
           if (distSq <= rSq) {
-            const shade = host.shades[idx] ?? 0;
-            host.excavateCellRaw(x, y, z, idx);
+            const shade = host.getShade(x, y, z);
+            host.excavateCellRaw(x, y, z);
             const h = spec.hardness;
             excavatedHardness += h;
             excavatedCount += 1;
@@ -406,30 +427,49 @@ export class VoxelImpactController {
             resistWeight += h;
 
             debris.addExcavatedVoxel(host, x, y, z, mat, shade);
-          } else if (
-            spec.phase === "solid" &&
-            spec.hardness < 0.85 &&
-            oy >= -radius * 0.45 &&
-            oy <= radius * 1.5
-          ) {
-            const horizDist = Math.hypot(ox, oz);
-            if (horizDist <= radius * 0.25) {
-              continue;
-            }
-            const theta = Math.atan2(oz, ox);
-            const lobe =
-              1 + 0.28 * Math.sin(3 * theta + phase1) + 0.16 * Math.cos(5 * theta + phase2);
-            const chip = (hash3D(x, y, z, chipSeed) - 0.5) * (1.2 + spec.hardness * 1.05);
-            const softness = Math.max(0, 1 - spec.hardness * 1.12);
-            const lateralBoost = maxShock * (0.24 + 0.76 * surfaceFactor) * softness * lobe;
-            const shockRadius = radius + lateralBoost + chip;
+          } else {
+            let shockExcavated = false;
+            if (
+              spec.phase === "solid" &&
+              spec.hardness < 0.85 &&
+              oy >= -radius * 0.45 &&
+              oy <= radius * 1.5
+            ) {
+              const horizDist = Math.hypot(ox, oz);
+              if (horizDist > radius * 0.25) {
+                const theta = Math.atan2(oz, ox);
+                const lobe =
+                  1 + 0.28 * Math.sin(3 * theta + phase1) + 0.16 * Math.cos(5 * theta + phase2);
+                const chip = (hash3D(x, y, z, chipSeed) - 0.5) * (1.2 + spec.hardness * 1.05);
+                const softness = Math.max(0, 1 - spec.hardness * 1.12);
+                const lateralBoost = maxShock * (0.24 + 0.76 * surfaceFactor) * softness * lobe;
+                const shockRadius = radius + lateralBoost + chip;
 
-            if (distSq <= shockRadius * shockRadius) {
-              const shade = host.shades[idx] ?? 0;
-              host.excavateCellRaw(x, y, z, idx);
-              excavatedHardness += spec.hardness * 0.06;
-              excavatedCount += 1;
-              debris.addExcavatedVoxel(host, x, y, z, mat, shade);
+                if (distSq <= shockRadius * shockRadius) {
+                  const shade = host.getShade(x, y, z);
+                  host.excavateCellRaw(x, y, z);
+                  excavatedHardness += spec.hardness * 0.06;
+                  excavatedCount += 1;
+                  debris.addExcavatedVoxel(host, x, y, z, mat, shade);
+                  shockExcavated = true;
+                }
+              }
+            }
+
+            // Compress compactable snow layers in the shock shell beneath and around the boulder.
+            if (!shockExcavated && isCompactableMaterial(mat)) {
+              const resistance = spec.compactionResistance ?? 0.5;
+              const isHighResistance = resistance >= 0.5;
+              const maxCompOy = isHighResistance ? radius * 0.25 : radius * 0.65;
+              if (oy <= maxCompOy && (!isHighResistance || speed >= 26)) {
+                const shellReach = isHighResistance
+                  ? 0.85 + speedFactor * 1.15
+                  : 1.45 + speedFactor * 2.15;
+                const compressRadius = radius + shellReach;
+                if (distSq <= compressRadius * compressRadius) {
+                  host.compactVoxel(x, y, z);
+                }
+              }
             }
           }
         }
@@ -466,7 +506,7 @@ export class VoxelImpactController {
   };
 }
 
-function enqueueRimOverhangs(
+export function enqueueRimOverhangs(
   host: VoxelImpactHost,
   debris: VoxelDebrisSystem,
   minX: number,
@@ -482,8 +522,7 @@ function enqueueRimOverhangs(
     for (let x = minX; x <= maxX; x += 1) {
       let columnUndercut = false;
       for (let y = minY; y <= maxY; y += 1) {
-        const idx = y * strideY + zOffset + x;
-        const mat = (host.cells[idx] ?? MaterialId.Empty) as MaterialId;
+        const mat = host.getCell(x, y, z);
         if (mat === MaterialId.Empty) {
           columnUndercut = false;
           continue;
@@ -493,8 +532,8 @@ function enqueueRimOverhangs(
           columnUndercut = false;
           continue;
         }
-        if (columnUndercut || host.cells[idx - strideY] === MaterialId.Empty) {
-          debris.enqueueDebrisCell(idx, true);
+        if (columnUndercut || host.getCell(x, y - 1, z) === MaterialId.Empty) {
+          debris.enqueueDebrisCell(y * strideY + zOffset + x, true);
           columnUndercut = true;
         }
       }

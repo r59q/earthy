@@ -20,7 +20,12 @@ function makeGrid(width: number, height: number, depth: number) {
     depth,
     strideZ,
     strideY,
-    cells,
+    getCell(x, y, z) {
+      if (x < 0 || x >= width || y < 0 || y >= height || z < 0 || z >= depth) {
+        return MaterialId.Empty;
+      }
+      return (cells[y * strideY + z * strideZ + x] ?? MaterialId.Empty) as MaterialId;
+    },
     set(x, y, z, mat) {
       cells[y * strideY + z * strideZ + x] = mat;
     },

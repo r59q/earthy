@@ -76,6 +76,11 @@ describe("ThreeVoxelWorldRenderer — fallback, camera hooks, ray unprojection, 
     });
 
     expect(renderer.isFallback).toBe(true);
+    expect(renderer.getTerrainStyle()).toBe("smooth");
+    renderer.setTerrainStyle("blocky");
+    expect(renderer.getTerrainStyle()).toBe("blocky");
+    renderer.setTerrainStyle("smooth");
+    expect(renderer.getTerrainStyle()).toBe("smooth");
     expect(renderer.fallbackReason).toMatch(/WebGL2/i);
     expect(renderer.getSceneContext()).toBeNull();
     expect(renderer.stats.boulderVisible).toBe(false);

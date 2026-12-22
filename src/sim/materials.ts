@@ -6,6 +6,9 @@ export const MaterialId = {
   Clay: 4,
   Earth: 5,
   Grass: 6,
+  Snow: 7,
+  PackedSnow: 8,
+  Ice: 9,
 } as const;
 
 export type MaterialId = (typeof MaterialId)[keyof typeof MaterialId];
@@ -30,6 +33,18 @@ export interface MaterialSpec {
   readonly slumpChance: number;
   /** Relative tire traction/grip factor used for vehicle drive and braking (0 = none, 1 = full). */
   readonly tireGrip: number;
+  /** Next denser material produced when this material is compacted, if compactable. */
+  readonly compactsTo?: MaterialId;
+  /**
+   * Relative compaction resistance [0..1] (0 = effortless, 1 = uncompactable).
+   * Controls how much tire pressure or impact shock is needed to advance a stage.
+   */
+  readonly compactionResistance?: number;
+  /**
+   * Minimum overlying solid/powder column height (in voxels) required for gravity-driven
+   * self-compaction during cellular settling (omit when a material does not self-compact).
+   */
+  readonly overburdenDepth?: number;
   /** Representative hex color for UI swatches. */
   readonly swatch: string;
   /** Subtle per-grain shade variants rendered on the simulation grid. */
@@ -44,7 +59,7 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     id: MaterialId.Empty,
     key: "erase",
     label: "Erase",
-    shortcut: "4",
+    shortcut: "5",
     phase: "empty",
     density: 0,
     hardness: 0,
@@ -61,10 +76,10 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
     shortcut: "1",
     phase: "powder",
     density: 1.6,
-    hardness: 0.15,
-    clodCohesion: 0.18,
+    hardness: 0.06,
+    clodCohesion: 0.04,
     slumpChance: 0,
-    tireGrip: 0.5,
+    tireGrip: 0.46,
     swatch: "#dfb469",
     palette: [
       [226, 184, 113],
@@ -167,6 +182,69 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
       [96, 136, 66],
     ],
   },
+  [MaterialId.Snow]: {
+    id: MaterialId.Snow,
+    key: "snow",
+    label: "Snow",
+    shortcut: "4",
+    phase: "powder",
+    density: 0.65,
+    hardness: 0.08,
+    clodCohesion: 0.24,
+    slumpChance: 0,
+    tireGrip: 0.42,
+    compactsTo: MaterialId.PackedSnow,
+    compactionResistance: 0.22,
+    overburdenDepth: 5,
+    swatch: "#eef4fa",
+    palette: [
+      [244, 248, 253],
+      [235, 242, 249],
+      [248, 251, 255],
+      [229, 237, 246],
+    ],
+  },
+  [MaterialId.PackedSnow]: {
+    id: MaterialId.PackedSnow,
+    key: "packed_snow",
+    label: "Dense Snow",
+    shortcut: "",
+    phase: "solid",
+    density: 1.3,
+    hardness: 0.4,
+    clodCohesion: 0.76,
+    slumpChance: 0.66,
+    tireGrip: 0.64,
+    compactsTo: MaterialId.Ice,
+    compactionResistance: 0.72,
+    overburdenDepth: 11,
+    swatch: "#c7d9ea",
+    palette: [
+      [202, 219, 235],
+      [191, 210, 228],
+      [212, 226, 240],
+      [184, 204, 223],
+    ],
+  },
+  [MaterialId.Ice]: {
+    id: MaterialId.Ice,
+    key: "ice",
+    label: "Ice",
+    shortcut: "",
+    phase: "solid",
+    density: 1.45,
+    hardness: 0.86,
+    clodCohesion: 0.82,
+    slumpChance: 0.35,
+    tireGrip: 0.22,
+    swatch: "#8fc4e0",
+    palette: [
+      [144, 198, 226],
+      [131, 187, 217],
+      [158, 209, 234],
+      [122, 179, 211],
+    ],
+  },
 };
 
 /** True for materials driven by cellular powder or liquid motion. */
@@ -175,9 +253,26 @@ export function isMobileMaterial(material: MaterialId): boolean {
   return phase === "powder" || phase === "liquid";
 }
 
+/** True for non-compactable granular powder (e.g. dry Sand) that yields and flows under wheel weight. */
+export function isLoosePowder(material: MaterialId): boolean {
+  const spec = MATERIALS[material];
+  return spec !== undefined && spec.phase === "powder" && spec.compactsTo === undefined;
+}
+
+/** True for materials that can transition into a denser compacted stage. */
+export function isCompactableMaterial(material: MaterialId): boolean {
+  return MATERIALS[material]?.compactsTo !== undefined;
+}
+
+/** Return the next denser material stage when compactable, or `null` otherwise. */
+export function getCompactedMaterial(material: MaterialId): MaterialId | null {
+  return MATERIALS[material]?.compactsTo ?? null;
+}
+
 export const BRUSH_MATERIALS: readonly MaterialSpec[] = [
   MATERIALS[MaterialId.Sand],
   MATERIALS[MaterialId.Water],
   MATERIALS[MaterialId.Stone],
+  MATERIALS[MaterialId.Snow],
   MATERIALS[MaterialId.Empty],
 ];

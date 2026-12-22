@@ -1,14 +1,51 @@
-import type { BuggyWheel, RollingContactHandler } from "./buggy.ts";
-import { MATERIALS, MaterialId } from "./materials.ts";
+import type { Buggy, BuggyWheel, RollingContactHandler } from "./buggy.ts";
+import { isCompactableMaterial, isLoosePowder, MATERIALS, MaterialId } from "./materials.ts";
+import { clamp } from "./math.ts";
 import {
-  createTireDirtWheelState,
-  type DisplacedSoilVoxel,
+  createTireDirtLaunchScratch,
   isSoilMaterial,
   launchTireDirt,
+  type TireDirtLaunchScratch,
+  type TireDirtTarget,
 } from "./tireDirt.ts";
+import type { DirectionalDebrisFlushStats } from "./voxelDebris.ts";
 import type { VoxelWorld } from "./voxelWorld.ts";
 
+/** Minimal structural world contract required by {@link WheelTracks}. Implemented by {@link VoxelWorld}. */
+export type WheelTracksWorld = TireDirtTarget &
+  Pick<
+    VoxelWorld,
+    | "strideY"
+    | "get"
+    | "getShade"
+    | "getSurfaceY"
+    | "set"
+    | "compactVoxel"
+    | "placeDebrisVoxel"
+    | "nextInt"
+  >;
+
+interface MutableDisplacedSoilVoxel {
+  x: number;
+  y: number;
+  z: number;
+  material: MaterialId;
+  shade: number;
+}
+
 const RIDGE_HEIGHT = 2;
+/** Taller flanking berm allowance for loose granular sand pushed out of deep wheel ruts. */
+const SAND_RIDGE_HEIGHT = 4;
+/** Maximum vertical layers of loose powder (e.g. Sand) a single contact substep may carve per column. */
+const MAX_LOOSE_POWDER_LAYERS_PER_STEP = 3;
+/** Max mound layers pooled directly ahead of a locked skidding tire (< BUGGY_MAX_CLIMB_STEP so it never acts as a wall). */
+const PLOW_MOUND_HEIGHT = 4;
+/** Leading-face sweep offsets from `contact.halfLength` where previously piled soil is bulldozed forward. */
+const PLOW_SWEEP_MIN_OFFSET = -0.5;
+const PLOW_SWEEP_MAX_OFFSET = 1.6;
+/** Front bow-wave placement offsets from `contact.halfLength` (strictly ahead of sweep strip, hugging the front tire face). */
+const PLOW_PLACE_MIN_OFFSET = 2;
+const PLOW_PLACE_DEPTH = 5;
 // In drivetrain acceleration units. At nominal load, 100 above threshold
 // works one tread-width of loose ground per voxel of travel.
 const ROLLING_YIELD_FORCE = 15;
@@ -17,8 +54,24 @@ const SLIP_MULTIPLIER = 3;
 const BASE_THROW_CHANCE = 0.125;
 const MAX_THROW_CHANCE = 0.85;
 const POWDER_SLIP_THROW_RATE = 0.25;
+const COMPACTION_RATE = 5.0;
+const COMPACTION_HIGH_RESISTANCE_THRESHOLD = 0.5;
+const COMPACTION_SHEAR_BOOST = 0.65;
+const COMPACTION_SLIP_BOOST = 0.25;
+/** Minimum buggy speed (vx/s) required for the underbody/axles to scrape and plow firm soil. */
+const UNDERBODY_SCRAPE_MIN_SPEED = 5.0;
+/** Minimum buggy speed (vx/s) required for the underbody/axles to plow loose sand crests. */
+const UNDERBODY_SAND_SCRAPE_MIN_SPEED = 1.5;
+/** Rate scaling how quickly a moving skidplate/axle shaves soft contacting soil per voxel of intrusion. */
+const UNDERBODY_SCRAPE_RATE = 0.42;
+/** Extra underbody plowing rate multiplier on loose non-compactable sand. */
+const UNDERBODY_SAND_SCRAPE_BOOST = 2.4;
+/** Fraction of scraped underbody soil launched as low clods/ejecta/dust rather than pushed aside. */
+const UNDERBODY_DEBRIS_CHANCE = 0.24;
+/** Maximum underbody scrape voxels launched into ballistic debris per substep. */
+const UNDERBODY_MAX_DEBRIS_PER_STEP = 28;
 
-/** Expected displaced volume on soft ground, shared by the supporting cells. */
+/** Expected displaced volume on firm/compactable ground, shared by the supporting cells. */
 function tireWork(wheel: BuggyWheel, dt: number): number {
   // Rolling below the soil's shear threshold leaves the surface intact.
   // Excess spin scrubs the same patch even when the hub is stationary.
@@ -29,72 +82,794 @@ function tireWork(wheel: BuggyWheel, dt: number): number {
   return ((rolling + SLIP_MULTIPLIER * scrubbing) * dt * wheel.width * load) / FORCE_PER_LAYER;
 }
 
+/**
+ * Target Bekker pressure-sinkage depth (in voxels below original surface) for a moving or
+ * impacting wheel in loose non-compactable powder (e.g. dry Sand):
+ * - Coasting under vehicle weight sinks cleanly (~1 voxel).
+ * - Powered driving, braking, or lateral drifting plows deeper (~2–3 voxels).
+ * - Hitting a sand bump or landing from a jump crushes straight through crests (~3–4 voxels).
+ */
+function loosePowderTargetSinkDepth(
+  wheel: BuggyWheel,
+  buggy: Buggy,
+  absLatSpeed: number,
+  isLockedSkid: boolean,
+): number {
+  const absRoll = Math.abs(wheel.rollingSpeed);
+  const downImpact = Math.max(0, -buggy.suspension.vy - 8);
+  if (absRoll < 0.35 && wheel.slip <= 0 && absLatSpeed < 0.5 && downImpact <= 0) {
+    return 0;
+  }
+  const load = clamp(wheel.load, 0.25, 2.8);
+  const bumpComp = Math.max(0, wheel.compression);
+  const shearForce = Math.max(wheel.driveForce, wheel.brakeForce);
+
+  let depth = 0.75 + 0.3 * Math.min(1.6, load);
+  if (shearForce > 10) {
+    depth += clamp((shearForce - 10) / 48, 0, 1.35);
+  }
+  if (isLockedSkid) {
+    depth += 0.85;
+  }
+  if (bumpComp > 0.15) {
+    depth += clamp(bumpComp * 0.65 * (0.7 + 0.3 * load), 0, 2.2);
+  }
+  if (downImpact > 0) {
+    depth += clamp(downImpact * 0.06, 0, 1.8);
+  }
+  if (absLatSpeed > 1.2) {
+    depth += clamp((absLatSpeed - 1.2) / 14, 0, 1.25);
+  }
+  return clamp(Math.round(depth), 1, 4);
+}
+
+/**
+ * Additional per-substep loose-powder excavation volume driven by active wheelspin/scrubbing
+ * or locked skidding so spinning tires keep digging progressively beyond nominal rolling sinkage.
+ */
+function loosePowderSlipWork(wheel: BuggyWheel, absLatSpeed: number, dt: number): number {
+  const scrubbing = wheel.slip * wheel.radius * (45 + wheel.driveForce * 2.8) * SLIP_MULTIPLIER;
+  const lateralScrub = Math.max(0, absLatSpeed - 4) * 38;
+  const load = clamp(wheel.load, 0.25, 2.4);
+  return ((scrubbing + lateralScrub) * dt * wheel.width * load) / FORCE_PER_LAYER;
+}
+
+/** Normalized compaction pressure delivered per contact cell during `dt` from tire load and travel. */
+function tireCompactionWork(wheel: BuggyWheel, dt: number): number {
+  const motion = Math.abs(wheel.rollingSpeed) + wheel.slip * wheel.radius * 1.4;
+  if (motion <= 0.1) {
+    return 0;
+  }
+  const load = Math.min(1.6, Math.max(0.2, wheel.load));
+  const patchLength = Math.max(1, wheel.contact.halfLength * 2);
+  return (motion * dt * load) / patchLength;
+}
+
+/** Per-cell probability of advancing a compactable material by one stage during this sample. */
+function compactionChanceForCell(
+  wheel: BuggyWheel,
+  compactionWork: number,
+  resistance: number,
+): number {
+  const softness = Math.max(0, 1 - resistance);
+  if (softness <= 0 || compactionWork <= 0) {
+    return 0;
+  }
+  let rate = compactionWork * softness * softness * softness * COMPACTION_RATE;
+  if (resistance >= COMPACTION_HIGH_RESISTANCE_THRESHOLD) {
+    const shearForce = Math.max(wheel.driveForce, wheel.brakeForce);
+    const shearBoost =
+      1 +
+      (shearForce / FORCE_PER_LAYER) * COMPACTION_SHEAR_BOOST +
+      wheel.slip * COMPACTION_SLIP_BOOST;
+    rate *= shearBoost;
+  }
+  return rate;
+}
+
 /** One course's original shoulder heights, shared across axles, passes and respawns. */
 export class WheelTracks {
-  private readonly world: VoxelWorld;
-  private readonly surface: Int32Array;
-  private readonly loose: DisplacedSoilVoxel[] = [];
+  private readonly world: WheelTracksWorld;
+  private readonly surface: Int16Array;
+  private readonly loosePool: MutableDisplacedSoilVoxel[] = [];
+  private looseCount = 0;
+  private readonly wheelStateScratch = {
+    contactX: 0,
+    contactY: 0,
+    contactZ: 0,
+    contactMaterial: MaterialId.Empty as MaterialId,
+    grounded: false,
+    wheelRadius: 0.6,
+    wheelHeading: 0,
+    speed: 0,
+    acceleration: 0,
+  };
+  private readonly launchRequestScratch = {
+    wheel: this.wheelStateScratch,
+    throttle: 0,
+    brake: 0,
+    displaced: this.loosePool,
+    displacedCount: 0,
+  };
+  private readonly launchResultScratch: TireDirtLaunchScratch = createTireDirtLaunchScratch();
+  private readonly underbodyBatchScratch = {
+    contactX: 0,
+    contactY: 0,
+    contactZ: 0,
+    dirX: 1,
+    dirZ: 0,
+    backSpeedMin: 4,
+    backSpeedMax: 14,
+    liftSpeedMin: 5,
+    liftSpeedMax: 16,
+    lateralSpread: 12,
+    rearOffsetMin: 0.2,
+    rearOffsetMax: 1.8,
+    liftOffsetMin: 0.15,
+    liftOffsetMax: 0.85,
+    escapeRadius: 1.6,
+    dustSizeMin: 0.35,
+    dustSizeMax: 0.9,
+    dustAgeMin: 12,
+    dustAgeMax: 24,
+    maxDustCount: 6,
+    clodBounceChance: 0.35,
+    ejectaBounceChance: 0.25,
+  };
+  private readonly underbodyFlushScratch: DirectionalDebrisFlushStats = {
+    launchedClods: 0,
+    launchedClodVoxels: 0,
+    launchedEjecta: 0,
+    dustEmitted: 0,
+  };
 
-  constructor(world: VoxelWorld) {
+  constructor(world: WheelTracksWorld) {
     this.world = world;
-    this.surface = new Int32Array(world.strideY);
+    this.surface = new Int16Array(world.strideY);
     for (let z = 0; z < world.depth; z++) {
+      const rowOffset = z * world.width;
       for (let x = 0; x < world.width; x++) {
-        this.surface[z * world.width + x] = world.getSurfaceY(x, z);
+        this.surface[rowOffset + x] = world.getSurfaceY(x, z);
       }
     }
   }
 
+  private pushLoose(x: number, y: number, z: number, material: MaterialId, shade: number): void {
+    const idx = this.looseCount;
+    let slot = this.loosePool[idx];
+    if (!slot) {
+      slot = { x, y, z, material, shade };
+      this.loosePool[idx] = slot;
+    } else {
+      slot.x = x;
+      slot.y = y;
+      slot.z = z;
+      slot.material = material;
+      slot.shade = shade;
+    }
+    this.looseCount = idx + 1;
+  }
+
   readonly onRoll: RollingContactHandler = (buggy, command, acceleration, sampleDt) => {
     let changed = false;
+    const cosH = Math.cos(buggy.chassis.heading);
+    const sinH = Math.sin(buggy.chassis.heading);
+    const bodyVx = buggy.suspension.vx;
+    const bodyVz = buggy.suspension.vz;
+    const bodyWy = buggy.suspension.wy;
     for (const wheel of buggy.wheels) {
       if (!wheel.grounded) continue;
       const patch = wheel.contact;
       const workPerCell = tireWork(wheel, sampleDt) / patch.count;
-      if (workPerCell <= 0) continue;
-      this.loose.length = 0;
+      const compactionWork = tireCompactionWork(wheel, sampleDt);
+      const hasLoosePowder = patch.looseFraction > 0;
+      const isLockedSkid =
+        wheel.locked &&
+        wheel.brakeForce > ROLLING_YIELD_FORCE &&
+        Math.abs(wheel.rollingSpeed) > 0.5;
+      let latVel = 0;
+      let absLatSpeed = 0;
+      let looseTargetSink = 0;
+      let looseSlipWorkPerCell = 0;
+      let patchMinY = Number.POSITIVE_INFINITY;
+      if (hasLoosePowder) {
+        const rx = wheel.forward * cosH - wheel.right * sinH;
+        const rz = wheel.forward * sinH + wheel.right * cosH;
+        const vHubX = bodyVx + bodyWy * rz;
+        const vHubZ = bodyVz - bodyWy * rx;
+        latVel = vHubX * patch.rightX + vHubZ * patch.rightZ;
+        absLatSpeed = Math.abs(latVel);
+        looseTargetSink = loosePowderTargetSinkDepth(wheel, buggy, absLatSpeed, isLockedSkid);
+        looseSlipWorkPerCell = loosePowderSlipWork(wheel, absLatSpeed, sampleDt) / patch.count;
+        for (let i = 0; i < patch.count; i += 1) {
+          const cy = patch.cellY[i] ?? Number.POSITIVE_INFINITY;
+          if (cy < patchMinY) patchMinY = cy;
+        }
+      }
+      if (
+        workPerCell <= 0 &&
+        looseTargetSink <= 0 &&
+        looseSlipWorkPerCell <= 0 &&
+        compactionWork <= 0
+      )
+        continue;
+      const travelSign = wheel.rollingSpeed >= 0 ? 1 : -1;
+      const slidePreferredSide: -1 | 1 | undefined =
+        absLatSpeed > 1.8 ? (latVel > 0 ? 1 : -1) : undefined;
+      const absRoll = Math.abs(wheel.rollingSpeed);
+      const bumpComp = Math.max(0, wheel.compression);
+      if (isLockedSkid && this.dragFrontPile(wheel, travelSign)) {
+        changed = true;
+      }
+      this.looseCount = 0;
       for (let i = 0; i < patch.count; i++) {
         const x = patch.cellX[i] ?? -1;
         const top = patch.cellY[i] ?? -1;
         const z = patch.cellZ[i] ?? -1;
         if (top + 1 < this.world.height && this.world.get(x, top + 1, z) !== MaterialId.Empty)
           continue;
-        // At most the exposed voxel can yield before the next contact refresh.
-        // Seeded rounding lets even a fraction of a voxel contribute.
+        // At most the exposed voxel can yield for firm soils; loose sand sinks symmetrically
+        // to its Bekker pressure-sinkage depth and crushes crests cleanly under bump load.
         const material = this.world.get(x, top, z);
         if (!isSoilMaterial(material)) continue;
         const spec = MATERIALS[material];
-        const chance = workPerCell * (1 - spec.hardness);
-        if (this.world.nextFloat() >= chance) continue;
+        if (isLoosePowder(material)) {
+          const originalY = this.surface[z * this.world.width + x] ?? top;
+          const crestExtra = top > patchMinY ? 1 : 0;
+          const targetY = originalY - (looseTargetSink + crestExtra);
+          const sinkNeeded = Math.max(0, top - targetY);
+          const extraWork = Math.max(workPerCell, looseSlipWorkPerCell) * (1 - spec.hardness);
+          let remainingWork = sinkNeeded + (sinkNeeded > 0 ? 0 : extraWork);
+          let curY = top;
+          let layersCut = 0;
+          const looseThrowChance = clamp(
+            0.1 +
+              wheel.slip * POWDER_SLIP_THROW_RATE +
+              clamp(absRoll / 140, 0, 0.12) +
+              bumpComp * 0.06 +
+              clamp(absLatSpeed / 35, 0, 0.16),
+            0.1,
+            MAX_THROW_CHANCE,
+          );
+          while (remainingWork > 0 && layersCut < MAX_LOOSE_POWDER_LAYERS_PER_STEP && curY >= 0) {
+            const curMat = this.world.get(x, curY, z);
+            if (!isLoosePowder(curMat)) break;
+            const cutThisLayer = remainingWork >= 1 || this.world.nextFloat() < remainingWork;
+            if (!cutThisLayer) break;
+            const shade = this.world.getShade(x, curY, z);
+            if (isLockedSkid) {
+              if (
+                !this.pushAhead(wheel, x, z, curMat, shade, travelSign) &&
+                !this.pushFrontShoulder(wheel, x, z, curMat, shade, travelSign) &&
+                !this.pushAside(
+                  wheel,
+                  x,
+                  z,
+                  curMat,
+                  shade,
+                  SAND_RIDGE_HEIGHT,
+                  patch.halfWidth + 5,
+                  slidePreferredSide,
+                )
+              ) {
+                this.pushLoose(x, curY, z, curMat, shade);
+              }
+            } else {
+              const throwToDebris = this.world.nextFloat() < looseThrowChance;
+              if (
+                throwToDebris ||
+                !this.pushAside(
+                  wheel,
+                  x,
+                  z,
+                  curMat,
+                  shade,
+                  SAND_RIDGE_HEIGHT,
+                  patch.halfWidth + 5,
+                  slidePreferredSide,
+                )
+              ) {
+                this.pushLoose(x, curY, z, curMat, shade);
+              }
+            }
+            this.world.set(x, curY, z, MaterialId.Empty);
+            remainingWork = Math.max(0, remainingWork - 1);
+            curY -= 1;
+            layersCut += 1;
+            changed = true;
+          }
+          continue;
+        }
+        const excavated =
+          workPerCell > 0 && this.world.nextFloat() < workPerCell * (1 - spec.hardness);
+        if (!excavated) {
+          if (isCompactableMaterial(material) && compactionWork > 0) {
+            const compactChance = compactionChanceForCell(
+              wheel,
+              compactionWork,
+              spec.compactionResistance ?? 0.5,
+            );
+            if (compactChance > 0 && this.world.nextFloat() < compactChance) {
+              if (this.world.compactVoxel(x, top, z)) {
+                changed = true;
+              }
+            }
+          }
+          continue;
+        }
         const shade = this.world.getShade(x, top, z);
-        const throwToDebris =
-          spec.phase === "powder" && wheel.slip > 0
-            ? this.world.nextFloat() <
-              Math.min(MAX_THROW_CHANCE, BASE_THROW_CHANCE + wheel.slip * POWDER_SLIP_THROW_RATE)
-            : this.world.nextInt(8) === 0;
-        if (throwToDebris || !this.pushAside(wheel, x, z, material, shade)) {
-          this.loose.push({ x, y: top, z, material, shade });
+        if (isLockedSkid) {
+          // A locked skidding tire snowplows soil ahead of the tread, spilling off the front
+          // shoulders only once the leading pile fills up.
+          if (
+            !this.pushAhead(wheel, x, z, material, shade, travelSign) &&
+            !this.pushFrontShoulder(wheel, x, z, material, shade, travelSign) &&
+            !this.pushAside(wheel, x, z, material, shade)
+          ) {
+            this.pushLoose(x, top, z, material, shade);
+          }
+        } else {
+          const throwToDebris =
+            spec.phase === "powder" && wheel.slip > 0
+              ? this.world.nextFloat() <
+                Math.min(MAX_THROW_CHANCE, BASE_THROW_CHANCE + wheel.slip * POWDER_SLIP_THROW_RATE)
+              : this.world.nextInt(8) === 0;
+          if (throwToDebris || !this.pushAside(wheel, x, z, material, shade)) {
+            this.pushLoose(x, top, z, material, shade);
+          }
         }
         this.world.set(x, top, z, MaterialId.Empty);
+        // Compact newly exposed loose powder beneath the cut so tire ruts press down a firm base.
+        if (top > 0 && compactionWork > 0) {
+          const underMat = this.world.get(x, top - 1, z);
+          const underSpec = MATERIALS[underMat];
+          if (isCompactableMaterial(underMat) && underSpec.phase === "powder") {
+            const compactChance = compactionChanceForCell(
+              wheel,
+              compactionWork,
+              underSpec.compactionResistance ?? 0.5,
+            );
+            if (compactChance > 0 && this.world.nextFloat() < compactChance) {
+              this.world.compactVoxel(x, top - 1, z);
+            }
+          }
+        }
         changed = true;
       }
-      if (!this.loose.length) continue;
+      if (this.looseCount === 0) continue;
 
-      const result = launchTireDirt(this.world, {
-        wheel: createTireDirtWheelState(buggy, wheel, acceleration),
-        throttle: command.throttle,
-        brake: command.brake,
-        displaced: this.loose,
-      });
-      for (const { x, y, z, material, shade } of result.unlaunched) {
-        if (!this.pushAside(wheel, x, z, material, shade)) {
+      const ws = this.wheelStateScratch;
+      ws.contactX = wheel.x;
+      ws.contactY = wheel.y - wheel.radius;
+      ws.contactZ = wheel.z;
+      ws.contactMaterial = wheel.material;
+      ws.grounded = wheel.grounded;
+      ws.wheelRadius = wheel.radius;
+      ws.wheelHeading = buggy.chassis.heading + wheel.steering;
+      ws.speed = buggy.speed;
+      ws.acceleration = acceleration;
+
+      const req = this.launchRequestScratch;
+      req.throttle = command.throttle;
+      req.brake = command.brake;
+      req.displacedCount = this.looseCount;
+
+      const result = launchTireDirt(this.world, req, this.launchResultScratch);
+      for (let u = 0; u < result.unlaunched.length; u += 1) {
+        const voxel = result.unlaunched[u];
+        if (!voxel) continue;
+        const looseVoxel = isLoosePowder(voxel.material);
+        const ridgeH = looseVoxel ? SAND_RIDGE_HEIGHT : RIDGE_HEIGHT;
+        const latReach = looseVoxel ? patch.halfWidth + 5 : patch.halfWidth + 2;
+        const placed = isLockedSkid
+          ? this.pushAhead(wheel, voxel.x, voxel.z, voxel.material, voxel.shade, travelSign) ||
+            this.pushFrontShoulder(
+              wheel,
+              voxel.x,
+              voxel.z,
+              voxel.material,
+              voxel.shade,
+              travelSign,
+            ) ||
+            this.pushAside(
+              wheel,
+              voxel.x,
+              voxel.z,
+              voxel.material,
+              voxel.shade,
+              ridgeH,
+              latReach,
+              looseVoxel ? slidePreferredSide : undefined,
+            )
+          : this.pushAside(
+              wheel,
+              voxel.x,
+              voxel.z,
+              voxel.material,
+              voxel.shade,
+              ridgeH,
+              latReach,
+              looseVoxel ? slidePreferredSide : undefined,
+            );
+        if (!placed) {
           // A single exposed cut leaves its exact slot free even at the world ceiling.
-          this.world.placeDebrisVoxel(x, y, z, material, shade);
+          this.world.placeDebrisVoxel(voxel.x, voxel.y, voxel.z, voxel.material, voxel.shade);
         }
       }
     }
+
+    const absBodySpeed = Math.abs(buggy.speed);
+    if (
+      buggy.underbody.count > 0 &&
+      (absBodySpeed > UNDERBODY_SCRAPE_MIN_SPEED ||
+        (absBodySpeed > UNDERBODY_SAND_SCRAPE_MIN_SPEED && buggy.underbodyHardness < 0.15))
+    ) {
+      if (this.scrapeUnderbody(buggy, sampleDt)) {
+        changed = true;
+      }
+    }
+
     return changed;
   };
+
+  /**
+   * Scrape, compact, and plow soft soil contacting the chassis belly pan or axle housings
+   * when moving over crests, mounds, or ridges, conserving every voxel deterministically.
+   */
+  private scrapeUnderbody(buggy: Buggy, sampleDt: number): boolean {
+    const { world } = this;
+    const ub = buggy.underbody;
+    const absSpeed = Math.abs(buggy.speed);
+    const travelSign = buggy.speed >= 0 ? 1 : -1;
+    const cosH = Math.cos(buggy.chassis.heading);
+    const sinH = Math.sin(buggy.chassis.heading);
+    const rightX = -sinH;
+    const rightZ = cosH;
+    const bodyX = buggy.chassis.x;
+    const bodyZ = buggy.chassis.z;
+    const speedFactor = clamp(absSpeed / 45, 0.25, 2.2);
+
+    this.looseCount = 0;
+    let changed = false;
+    let avgX = 0;
+    let avgY = 0;
+    let avgZ = 0;
+
+    for (let i = 0; i < ub.count; i += 1) {
+      const x = ub.cellX[i] ?? -1;
+      const top = ub.cellY[i] ?? -1;
+      const z = ub.cellZ[i] ?? -1;
+      if (top < 0 || !world.inBounds(x, top, z)) continue;
+      if (top + 1 < world.height && world.get(x, top + 1, z) !== MaterialId.Empty) continue;
+
+      const material = world.get(x, top, z);
+      if (!isSoilMaterial(material)) continue;
+
+      const spec = MATERIALS[material];
+      const loosePowder = isLoosePowder(material);
+      if (!loosePowder && absSpeed <= UNDERBODY_SCRAPE_MIN_SPEED) continue;
+      const softness = Math.max(0, 1 - spec.hardness);
+      const intrusion = clamp(ub.cellIntrusion[i] ?? 0, 0.1, 4);
+      const rateBoost = loosePowder ? UNDERBODY_SAND_SCRAPE_BOOST : 1;
+      const scrapeChance =
+        absSpeed *
+        sampleDt *
+        UNDERBODY_SCRAPE_RATE *
+        rateBoost *
+        (0.4 + 0.65 * intrusion) *
+        softness;
+
+      if (world.nextFloat() >= scrapeChance) {
+        if (isCompactableMaterial(material) && spec.phase === "powder") {
+          const compactChance = absSpeed * sampleDt * 0.25 * softness;
+          if (world.nextFloat() < compactChance && world.compactVoxel(x, top, z)) {
+            changed = true;
+          }
+        }
+        continue;
+      }
+
+      const maxLayers = loosePowder && intrusion >= 1.5 ? 2 : 1;
+      const v = (x + 0.5 - bodyX) * rightX + (z + 0.5 - bodyZ) * rightZ;
+      const side = v < -0.25 ? -1 : v > 0.25 ? 1 : world.nextInt(2) === 0 ? -1 : 1;
+      const ridgeH = loosePowder ? SAND_RIDGE_HEIGHT : RIDGE_HEIGHT;
+
+      for (let layerIdx = 0; layerIdx < maxLayers; layerIdx += 1) {
+        const curY = top - layerIdx;
+        if (curY < 0) break;
+        const curMat = world.get(x, curY, z);
+        if (layerIdx > 0 && !isLoosePowder(curMat)) break;
+        if (!isSoilMaterial(curMat)) break;
+
+        const shade = world.getShade(x, curY, z);
+        const launchAsDebris =
+          this.looseCount < UNDERBODY_MAX_DEBRIS_PER_STEP &&
+          world.nextFloat() <
+            UNDERBODY_DEBRIS_CHANCE * (loosePowder ? 1.35 : 1) * clamp(speedFactor, 0.4, 1.4);
+
+        if (launchAsDebris) {
+          this.pushLoose(x, curY, z, curMat, shade);
+          avgX += x + 0.5;
+          avgY += curY + 0.5;
+          avgZ += z + 0.5;
+        } else if (
+          !this.pushUnderbodyAside(
+            bodyX,
+            bodyZ,
+            rightX,
+            rightZ,
+            buggy.spec.track,
+            x,
+            z,
+            side,
+            curMat,
+            shade,
+            ridgeH,
+          )
+        ) {
+          if (this.looseCount < UNDERBODY_MAX_DEBRIS_PER_STEP) {
+            this.pushLoose(x, curY, z, curMat, shade);
+            avgX += x + 0.5;
+            avgY += curY + 0.5;
+            avgZ += z + 0.5;
+          } else {
+            // No room beside the ridge or in debris budget: leave intact to preserve conservation.
+            break;
+          }
+        }
+
+        world.set(x, curY, z, MaterialId.Empty);
+        if (curY > 0) {
+          const underMat = world.get(x, curY - 1, z);
+          const underSpec = MATERIALS[underMat];
+          if (isCompactableMaterial(underMat) && underSpec.phase === "powder") {
+            if (world.nextFloat() < 0.45 * (1 - (underSpec.compactionResistance ?? 0.5))) {
+              world.compactVoxel(x, curY - 1, z);
+            }
+          }
+        }
+        changed = true;
+      }
+    }
+
+    if (this.looseCount > 0) {
+      const invCount = 1 / this.looseCount;
+      const cfg = this.underbodyBatchScratch;
+      cfg.contactX = avgX * invCount;
+      cfg.contactY = avgY * invCount;
+      cfg.contactZ = avgZ * invCount;
+      cfg.dirX = -cosH * travelSign;
+      cfg.dirZ = -sinH * travelSign;
+      cfg.backSpeedMin = clamp(absSpeed * 0.16, 4, 20);
+      cfg.backSpeedMax = clamp(absSpeed * 0.42, 10, 42);
+      cfg.liftSpeedMin = clamp(4 + absSpeed * 0.08, 4, 14);
+      cfg.liftSpeedMax = clamp(9 + absSpeed * 0.16, 9, 24);
+      cfg.lateralSpread = clamp(8 + absSpeed * 0.15, 8, 24);
+      cfg.maxDustCount = clamp(Math.ceil(this.looseCount * 0.35), 1, 6);
+      world.beginDirectionalDebrisBatch(cfg);
+
+      for (let i = 0; i < this.looseCount; i += 1) {
+        const voxel = this.loosePool[i];
+        if (!voxel) continue;
+        if (
+          !world.addDirectionalDebrisVoxel(voxel.x, voxel.y, voxel.z, voxel.material, voxel.shade)
+        ) {
+          const v = (voxel.x + 0.5 - bodyX) * rightX + (voxel.z + 0.5 - bodyZ) * rightZ;
+          const side = v < 0 ? -1 : 1;
+          if (
+            !this.pushUnderbodyAside(
+              bodyX,
+              bodyZ,
+              rightX,
+              rightZ,
+              buggy.spec.track,
+              voxel.x,
+              voxel.z,
+              side,
+              voxel.material,
+              voxel.shade,
+            )
+          ) {
+            world.placeDebrisVoxel(voxel.x, voxel.y, voxel.z, voxel.material, voxel.shade);
+          }
+        }
+      }
+      world.flushDirectionalDebrisBatch(this.underbodyFlushScratch);
+    }
+
+    return changed;
+  }
+
+  private pushUnderbodyAside(
+    bodyX: number,
+    bodyZ: number,
+    rightX: number,
+    rightZ: number,
+    trackWidth: number,
+    x: number,
+    z: number,
+    side: -1 | 1,
+    material: MaterialId,
+    shade: number,
+    maxRidgeHeight = RIDGE_HEIGHT,
+  ): boolean {
+    const { world } = this;
+    const v = (x + 0.5 - bodyX) * rightX + (z + 0.5 - bodyZ) * rightZ;
+    const minTargetV = trackWidth * 0.22;
+    const maxTargetV = trackWidth * 0.34;
+    for (let layer = 1; layer <= maxRidgeHeight; layer += 1) {
+      for (let dist = minTargetV; dist <= maxTargetV; dist += 1) {
+        const offset = side * dist - v;
+        const tx = x + Math.round(offset * rightX);
+        const tz = z + Math.round(offset * rightZ);
+        if (tx < 0 || tx >= world.width || tz < 0 || tz >= world.depth) continue;
+        const currentTop = world.getSurfaceY(tx, tz);
+        if (currentTop < 0) continue;
+        const ground = this.surface[tz * world.width + tx] ?? -1;
+        if (ground < 0) continue;
+        const ty = currentTop + 1;
+        if (ty >= world.height || ty > ground + layer) continue;
+        const supportPhase = MATERIALS[world.get(tx, currentTop, tz)].phase;
+        if (supportPhase !== "solid" && supportPhase !== "powder") continue;
+        if (world.placeDebrisVoxel(tx, ty, tz, material, shade)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Sweep previously piled soil sitting right at the leading edge of a locked sliding tire
+   * and carry it forward into the advancing bow-wave mound.
+   */
+  private dragFrontPile(wheel: BuggyWheel, travelSign: number): boolean {
+    const { world } = this;
+    const { forwardX, forwardZ, rightX, rightZ, halfLength, halfWidth } = wheel.contact;
+    const dragX = forwardX * travelSign;
+    const dragZ = forwardZ * travelSign;
+    const uMin = halfLength + PLOW_SWEEP_MIN_OFFSET;
+    const uMax = halfLength + PLOW_SWEEP_MAX_OFFSET;
+    const uMid = (uMin + uMax) * 0.5;
+    const uHalf = (uMax - uMin) * 0.5;
+    const vHalf = halfWidth + 0.5;
+
+    const centerX = wheel.x + dragX * uMid;
+    const centerZ = wheel.z + dragZ * uMid;
+    const extentX = Math.abs(dragX) * uHalf + Math.abs(rightX) * vHalf + 1;
+    const extentZ = Math.abs(dragZ) * uHalf + Math.abs(rightZ) * vHalf + 1;
+    const minX = Math.max(0, Math.floor(centerX - extentX));
+    const maxX = Math.min(world.width - 1, Math.floor(centerX + extentX));
+    const minZ = Math.max(0, Math.floor(centerZ - extentZ));
+    const maxZ = Math.min(world.depth - 1, Math.floor(centerZ + extentZ));
+
+    let moved = false;
+    for (let iz = minZ; iz <= maxZ; iz += 1) {
+      const dz = iz + 0.5 - wheel.z;
+      const rowOffset = iz * world.width;
+      for (let ix = minX; ix <= maxX; ix += 1) {
+        const dx = ix + 0.5 - wheel.x;
+        const u = dx * dragX + dz * dragZ;
+        if (u < uMin || u > uMax) continue;
+        const v = dx * rightX + dz * rightZ;
+        if (Math.abs(v) > vHalf) continue;
+
+        const originalY = this.surface[rowOffset + ix] ?? -1;
+        if (originalY < 0) continue;
+        let top = world.getSurfaceY(ix, iz);
+        while (top > originalY) {
+          const mat = world.get(ix, top, iz);
+          if (!isSoilMaterial(mat)) break;
+          const shade = world.getShade(ix, top, iz);
+          if (
+            this.pushAhead(wheel, ix, iz, mat, shade, travelSign) ||
+            this.pushFrontShoulder(wheel, ix, iz, mat, shade, travelSign)
+          ) {
+            world.set(ix, top, iz, MaterialId.Empty);
+            moved = true;
+            top -= 1;
+          } else {
+            break;
+          }
+        }
+      }
+    }
+    return moved;
+  }
+
+  /** Pool dragged soil into a rounded bow-wave mound directly ahead of a locked skidding tire. */
+  private pushAhead(
+    wheel: BuggyWheel,
+    x: number,
+    z: number,
+    material: MaterialId,
+    shade: number,
+    travelSign: number,
+  ): boolean {
+    const { world } = this;
+    const { forwardX, forwardZ, rightX, rightZ, halfLength, halfWidth } = wheel.contact;
+    const dragX = forwardX * travelSign;
+    const dragZ = forwardZ * travelSign;
+    const v = (x + 0.5 - wheel.x) * rightX + (z + 0.5 - wheel.z) * rightZ;
+    const vPref = v < -0.35 ? -1 : v > 0.35 ? 1 : world.nextInt(2) === 0 ? -1 : 1;
+    const uStart = Math.ceil(halfLength + PLOW_PLACE_MIN_OFFSET);
+    const uEnd = uStart + PLOW_PLACE_DEPTH;
+    const uPeak = uStart + 1.5;
+
+    for (let layer = 1; layer <= PLOW_MOUND_HEIGHT; layer += 1) {
+      // Taper mound width and length with height so dragged soil forms a rounded plow pile
+      // hugging the front tire curve rather than a flat rectangular block.
+      const maxAbsV = Math.max(1, halfWidth + 0.75 - (layer - 1) * 0.85);
+      const baseV = clamp(v, -maxAbsV, maxAbsV);
+      const maxStep = Math.ceil(maxAbsV * 2);
+
+      for (let du = uStart; du <= uEnd; du += 1) {
+        // Taper height down toward the leading toe of the pile so it slopes organically to ground.
+        const distFromPeak = Math.abs(du - uPeak);
+        const colMaxLayer = Math.max(1, Math.round(PLOW_MOUND_HEIGHT - distFromPeak * 0.7));
+        if (layer > colMaxLayer) continue;
+
+        for (let step = 0; step <= maxStep; step += 1) {
+          const dv = step === 0 ? 0 : (step & 1 ? 1 : -1) * Math.ceil(step / 2) * vPref;
+          const targetV = baseV + dv;
+          if (Math.abs(targetV) > maxAbsV) continue;
+
+          const tx = Math.floor(wheel.x + dragX * du + rightX * targetV);
+          const tz = Math.floor(wheel.z + dragZ * du + rightZ * targetV);
+          if (tx < 0 || tx >= world.width || tz < 0 || tz >= world.depth) continue;
+
+          const originalY = this.surface[tz * world.width + tx] ?? -1;
+          if (originalY < 0) continue;
+          const currentTop = world.getSurfaceY(tx, tz);
+          if (currentTop < 0) continue;
+          const ty = currentTop + 1;
+          if (ty >= world.height || ty > originalY + layer) continue;
+          const supportPhase = MATERIALS[world.get(tx, currentTop, tz)].phase;
+          if (supportPhase !== "solid" && supportPhase !== "powder") continue;
+          if (world.placeDebrisVoxel(tx, ty, tz, material, shade)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Spill overflow from a full front plow pile around the front-left / front-right corners of the tire. */
+  private pushFrontShoulder(
+    wheel: BuggyWheel,
+    x: number,
+    z: number,
+    material: MaterialId,
+    shade: number,
+    travelSign: number,
+  ): boolean {
+    const { world } = this;
+    const { forwardX, forwardZ, rightX, rightZ, halfLength, halfWidth } = wheel.contact;
+    const dragX = forwardX * travelSign;
+    const dragZ = forwardZ * travelSign;
+    const v = (x + 0.5 - wheel.x) * rightX + (z + 0.5 - wheel.z) * rightZ;
+    const side = v < -0.35 ? -1 : v > 0.35 ? 1 : world.nextInt(2) === 0 ? -1 : 1;
+    const uStart = Math.ceil(halfLength + 1);
+    const uEnd = uStart + PLOW_PLACE_DEPTH;
+
+    for (let layer = 1; layer <= RIDGE_HEIGHT; layer += 1) {
+      for (let d = 1; d <= 3; d += 1) {
+        const targetV = side * (halfWidth + d);
+        for (let du = uStart; du <= uEnd; du += 1) {
+          const tx = Math.floor(wheel.x + dragX * du + rightX * targetV);
+          const tz = Math.floor(wheel.z + dragZ * du + rightZ * targetV);
+          if (tx < 0 || tx >= world.width || tz < 0 || tz >= world.depth) continue;
+          const originalY = this.surface[tz * world.width + tx] ?? -1;
+          if (originalY < 0) continue;
+          const currentTop = world.getSurfaceY(tx, tz);
+          if (currentTop < 0) continue;
+          const ty = currentTop + 1;
+          if (ty >= world.height || ty > originalY + layer) continue;
+          const supportPhase = MATERIALS[world.get(tx, currentTop, tz)].phase;
+          if (supportPhase !== "solid" && supportPhase !== "powder") continue;
+          if (world.placeDebrisVoxel(tx, ty, tz, material, shade)) return true;
+        }
+      }
+    }
+    return false;
+  }
 
   private pushAside(
     wheel: BuggyWheel,
@@ -102,22 +877,53 @@ export class WheelTracks {
     z: number,
     material: MaterialId,
     shade: number,
+    maxRidgeHeight = RIDGE_HEIGHT,
+    maxLateralDist = wheel.contact.halfWidth + 2,
+    preferredSide?: -1 | 1,
   ): boolean {
     const { world } = this;
     const { rightX, rightZ, halfWidth } = wheel.contact;
     const v = (x + 0.5 - wheel.x) * rightX + (z + 0.5 - wheel.z) * rightZ;
-    const side = v < 0 ? -1 : 1;
-    // Build low ridges just beyond the tread, filling one layer at a time.
-    for (let layer = 1; layer <= RIDGE_HEIGHT; layer++) {
-      for (let d = 1; d <= halfWidth + 2; d++) {
+    const side = preferredSide ?? (v < 0 ? -1 : 1);
+    const loose = isLoosePowder(material);
+    const startD = loose && maxLateralDist >= 2 ? 2 : 1;
+    // Build ridges just beyond the tread onto the actual current surface, filling one layer at a time.
+    // For loose sand, place berms 1 voxel clear of the rut lip first so they sculpt clean flanking
+    // banks instead of immediately avalanching back under the tire.
+    for (let layer = 1; layer <= maxRidgeHeight; layer++) {
+      for (let d = startD; d <= maxLateralDist; d++) {
         const offset = side * (halfWidth + d) - v;
         const tx = x + Math.round(offset * rightX);
         const tz = z + Math.round(offset * rightZ);
         if (tx < 0 || tx >= world.width || tz < 0 || tz >= world.depth) continue;
         const ground = this.surface[tz * world.width + tx] ?? -1;
-        const ty = ground + layer;
-        if (ground < 0 || !isSoilMaterial(world.get(tx, ty - 1, tz))) continue;
+        if (ground < 0) continue;
+        const currentTop = world.getSurfaceY(tx, tz);
+        if (currentTop < 0) continue;
+        const ty = currentTop + 1;
+        if (ty >= world.height || ty > ground + layer) continue;
+        if (!isSoilMaterial(world.get(tx, currentTop, tz))) continue;
         if (world.placeDebrisVoxel(tx, ty, tz, material, shade)) return true;
+      }
+      if (startD > 1) {
+        const offset = side * (halfWidth + 1) - v;
+        const tx = x + Math.round(offset * rightX);
+        const tz = z + Math.round(offset * rightZ);
+        if (tx >= 0 && tx < world.width && tz >= 0 && tz < world.depth) {
+          const ground = this.surface[tz * world.width + tx] ?? -1;
+          const currentTop = world.getSurfaceY(tx, tz);
+          const ty = currentTop + 1;
+          if (
+            ground >= 0 &&
+            currentTop >= 0 &&
+            ty < world.height &&
+            ty <= ground + layer &&
+            isSoilMaterial(world.get(tx, currentTop, tz)) &&
+            world.placeDebrisVoxel(tx, ty, tz, material, shade)
+          ) {
+            return true;
+          }
+        }
       }
     }
     return false;

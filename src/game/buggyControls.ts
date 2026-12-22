@@ -5,6 +5,7 @@ const groups: readonly (readonly [string, ...BuggySetting[]])[] = [
   ["Suspension", "stiffness", "damping"],
   ["Steering", "steeringSpeed"],
   ["Tires", "friction", "pressure"],
+  ["World", "gravity"],
 ];
 
 const labels: Record<BuggySetting, string> = {
@@ -15,11 +16,13 @@ const labels: Record<BuggySetting, string> = {
   steeringSpeed: "Column speed",
   friction: "Friction",
   pressure: "Pressure",
+  gravity: "Gravity",
 };
 
 function display(key: BuggySetting, value: number): string {
   if (key === "horsepower") return `${value} hp`;
   if (key === "steeringSpeed") return `${Math.round(value)} °/s`;
+  if (key === "gravity") return `${value.toFixed(2)} g`;
   if (key === "differential" || key === "damping") return `${Math.round(value * 100)}%`;
   return `${value.toFixed(2)}×`;
 }
@@ -30,6 +33,7 @@ export function bindBuggyControls(
   tuning: BuggyTuning,
   signal: AbortSignal,
 ): void {
+  const resetters: Array<() => void> = [];
   for (const [title, ...keys] of groups) {
     const group = document.createElement("fieldset");
     const legend = document.createElement("legend");
@@ -56,19 +60,24 @@ export function bindBuggyControls(
         slider.style.setProperty("--fill", `${((tuning[key] - min) / (max - min)) * 100}%`);
       }
       slider.addEventListener("input", update, { signal });
-      defaults.addEventListener(
-        "click",
-        () => {
-          slider.value = String(initial);
-          update();
-        },
-        { signal },
-      );
+      resetters.push(() => {
+        slider.value = String(initial);
+        update();
+      });
       update();
       row.append(labels[key], value, slider);
       group.append(row);
     }
     controls.append(group);
   }
+  defaults.addEventListener(
+    "click",
+    () => {
+      for (let i = 0; i < resetters.length; i += 1) {
+        resetters[i]?.();
+      }
+    },
+    { signal },
+  );
   signal.addEventListener("abort", () => controls.replaceChildren(), { once: true });
 }

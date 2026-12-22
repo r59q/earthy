@@ -38,23 +38,15 @@ jobs:
         run: npm run build
 
   deploy:
-    name: Deploy to production
+    name: Build, push to Zot, and trigger GitOps deploy
     needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install WireGuard tools
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools
-          if ! sudo sh -c 'command -v resolvconf >/dev/null 2>&1'; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd-resolved
-          fi
-
-      - name: Fetch deployment secrets from Vault
+      - name: Fetch CI deploy credentials from Vault
+        id: vault
         env:
           VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
           VAULT_USERNAME: ${{ secrets.VAULT_USERNAME }}
@@ -70,16 +62,6 @@ jobs:
           VAULT_BASE_URL="${VAULT_ADDR%/}"
           ENCODED_USER="$(jq -rn --arg u "$VAULT_USERNAME" '$u | @uri')"
 
-          mask_multiline() {
-            local line
-            while IFS= read -r line; do
-              if [[ "$line" =~ [^[:space:]] ]]; then
-                printf '::add-mask::%s\n' "$line"
-              fi
-            done <<< "$1"
-          }
-
-          # Authenticate to Vault via userpass (pass password via stdin to avoid process-list exposure)
           LOGIN_RESPONSE="$(
             jq -cn --arg password "$VAULT_PASSWORD" '{password: $password}' \
               | curl -fsS -X POST \
@@ -100,111 +82,66 @@ jobs:
           }
           trap revoke_vault_token EXIT
 
-          # Read secrets from KV v2 (kv/data/earthy)
           SECRET_RESPONSE="$(
             printf 'header = "X-Vault-Token: %s"\n' "$VAULT_TOKEN" \
-              | curl -fsS -K - "${VAULT_BASE_URL}/v1/kv/data/earthy"
+              | curl -fsS -K - "${VAULT_BASE_URL}/v1/kv/data/shared"
           )"
 
-          extract_secret() {
-            local key="$1"
-            local nested_a="${key%%.*}"
-            local nested_b="${key#*.}"
-            jq -er --arg k "$key" --arg a "$nested_a" --arg b "$nested_b" '
-              (.data.data[$k] // (if (.data.data[$a] | type) == "object" then .data.data[$a][$b] else null end))
-              | select(type == "string" and length > 0)
-            ' <<< "$SECRET_RESPONSE"
+          get_key() {
+            jq -er --arg k "$1" '.data.data[$k] | select(type == "string" and length > 0)' <<< "$SECRET_RESPONSE"
           }
 
-          PROD_SSH_PRIVATE_KEY="$(extract_secret "prod.ssh_private_key" | tr -d '\r')"
-          PROD_SSH_USERNAME="$(extract_secret "prod.ssh_username" | tr -d '\r\n')"
-          PROD_WG_CONFIG="$(extract_secret "prod.wg_config" | tr -d '\r')"
-          PROD_WG_IP="$(extract_secret "prod.wg_ip" | tr -d '\r\n')"
+          ZOT_REGISTRY="$(get_key zot_registry)"
+          ZOT_CI_USER="$(get_key zot_ci_user)"
+          ZOT_CI_PASSWORD="$(get_key zot_ci_password)"
+          DISPATCH_TOKEN="$(get_key service_mgmt_dispatch_token)"
           unset SECRET_RESPONSE
 
-          # Mask all retrieved secrets in workflow logs
-          printf '::add-mask::%s\n' "$PROD_SSH_USERNAME"
-          printf '::add-mask::%s\n' "$PROD_WG_IP"
-          mask_multiline "$PROD_SSH_PRIVATE_KEY"
-          mask_multiline "$PROD_WG_CONFIG"
-
-          # Write WireGuard config and SSH private key with mode 0600
-          sudo install -d -m 700 /etc/wireguard
-          sudo install -m 600 /dev/null /etc/wireguard/wg0.conf
-          printf '%s\n' "$PROD_WG_CONFIG" | sudo tee /etc/wireguard/wg0.conf >/dev/null
-
-          SSH_KEY_FILE="${RUNNER_TEMP}/earthy_deploy_ssh_key"
-          umask 077
-          printf '%s\n' "$PROD_SSH_PRIVATE_KEY" > "$SSH_KEY_FILE"
-          chmod 600 "$SSH_KEY_FILE"
+          printf '::add-mask::%s\n' "$ZOT_CI_PASSWORD"
+          printf '::add-mask::%s\n' "$DISPATCH_TOKEN"
 
           {
-            printf 'PROD_SSH_USERNAME=%s\n' "$PROD_SSH_USERNAME"
-            printf 'PROD_WG_IP=%s\n' "$PROD_WG_IP"
-            printf 'SSH_KEY_FILE=%s\n' "$SSH_KEY_FILE"
-          } >> "$GITHUB_ENV"
+            printf 'zot_registry=%s\n' "$ZOT_REGISTRY"
+            printf 'zot_ci_user=%s\n' "$ZOT_CI_USER"
+            printf 'zot_ci_password=%s\n' "$ZOT_CI_PASSWORD"
+            printf 'dispatch_token=%s\n' "$DISPATCH_TOKEN"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Bring up WireGuard tunnel
+      - name: Compute immutable image tag
+        id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Zot registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.vault.outputs.zot_registry }}
+          username: ${{ steps.vault.outputs.zot_ci_user }}
+          password: ${{ steps.vault.outputs.zot_ci_password }}
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.vault.outputs.zot_registry }}/earthy:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trigger GitOps deploy in service-management
+        env:
+          GH_TOKEN: ${{ steps.vault.outputs.dispatch_token }}
+          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          sudo wg-quick up wg0
-
-      - name: Sync files and deploy via Docker Compose
-        run: |
-          set -euo pipefail
-
-          SSH_KNOWN_HOSTS="${RUNNER_TEMP}/earthy_known_hosts"
-          SSH_OPTS=(
-            -o BatchMode=yes
-            -o StrictHostKeyChecking=accept-new
-            -o ConnectTimeout=15
-            -o ServerAliveInterval=15
-            -o ServerAliveCountMax=3
-            -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS}"
-            -i "${SSH_KEY_FILE}"
-          )
-
-          tar \
-            --exclude='.git' \
-            --exclude='.github' \
-            --exclude='node_modules' \
-            --exclude='dist' \
-            --exclude='coverage' \
-            --exclude='.vite' \
-            -czf - . \
-            | ssh "${SSH_OPTS[@]}" "${PROD_SSH_USERNAME}@${PROD_WG_IP}" '
-                set -euo pipefail
-                DEPLOY_DIR="$HOME/earthy"
-                STAGE_DIR="$HOME/earthy.new"
-
-                rm -rf "$STAGE_DIR"
-                mkdir -p "$STAGE_DIR"
-                tar -xzf - -C "$STAGE_DIR"
-
-                rm -rf "$DEPLOY_DIR"
-                mv "$STAGE_DIR" "$DEPLOY_DIR"
-                cd "$DEPLOY_DIR"
-
-                docker compose up -d --build --remove-orphans
-
-                for _ in $(seq 1 15); do
-                  if docker exec earthy wget -q -O /dev/null http://127.0.0.1:4719/healthz; then
-                    exit 0
-                  fi
-                  sleep 2
-                done
-
-                echo "Earthy container failed readiness check on port 4719" >&2
-                docker compose ps >&2 || true
-                docker compose logs --tail=50 >&2 || true
-                exit 1
-              '
-
-      - name: Tear down WireGuard tunnel and clean up secrets
-        if: always()
-        run: |
-          if ip link show wg0 >/dev/null 2>&1; then
-            sudo wg-quick down wg0 || sudo ip link delete dev wg0 || true
-          fi
-          sudo rm -f /etc/wireguard/wg0.conf
-          rm -f "${SSH_KEY_FILE:-${RUNNER_TEMP}/earthy_deploy_ssh_key}" "${RUNNER_TEMP}/earthy_known_hosts"
+          PAYLOAD="$(jq -cn --arg tag "$IMAGE_TAG" '{event_type:"deploy-image",client_payload:{target:"hetzner",service:"earthy",tag:$tag}}')"
+          curl -fsSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/r59q/service-management/dispatches \
+            -d "$PAYLOAD"
+          echo "Dispatched deploy-image for hetzner/earthy:${IMAGE_TAG}"

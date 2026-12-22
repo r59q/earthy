@@ -123,4 +123,27 @@ describe("FixedTimestepLoop", () => {
     expect(loop.isPaused).toBe(false);
     loop.stop();
   });
+
+  it("does not schedule a trailing animation frame when stop() is called inside render", () => {
+    const manual = createManualScheduler();
+    let renderCalls = 0;
+    const loop = new FixedTimestepLoop(
+      {
+        update: () => {},
+        render: () => {
+          renderCalls += 1;
+          loop.stop();
+        },
+      },
+      { stepHz: 60, scheduler: manual.scheduler },
+    );
+
+    loop.start();
+    expect(manual.hasPendingFrame()).toBe(true);
+
+    manual.tick(100);
+    expect(renderCalls).toBe(1);
+    expect(loop.isRunning).toBe(false);
+    expect(manual.hasPendingFrame()).toBe(false);
+  });
 });

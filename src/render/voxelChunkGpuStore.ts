@@ -2,33 +2,42 @@ import * as THREE from "three";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { createDynamicAttribute, uploadAttributeRange } from "./bufferAttributes.ts";
 import type { MaterialRenderPalette } from "./materialPalette.ts";
+import { meshSmoothVoxelChunk } from "./smoothVoxelMesher.ts";
+import { createTerrainMaterial, type TerrainShaderUniforms } from "./terrainShader.ts";
 import {
   ChunkMeshScratch,
   ChunkRebuildQueue,
+  type ChunkRebuildSyncOptions,
   type LayerMeshBuffer,
   meshVoxelChunk,
 } from "./voxelMesher.ts";
 
+export type TerrainStyle = "smooth" | "blocky";
+
 interface ChunkGpuSlot {
   readonly mesh: THREE.Mesh;
-  readonly geometry: THREE.BufferGeometry;
+  geometry: THREE.BufferGeometry;
   positionAttr: THREE.BufferAttribute;
   normalAttr: THREE.BufferAttribute;
   colorAttr: THREE.BufferAttribute;
+  roughnessAttr: THREE.BufferAttribute | null;
   uvAttr: THREE.BufferAttribute | null;
   indexAttr: THREE.BufferAttribute;
   vertexCapacity: number;
   indexCapacity: number;
+  usesUint32Index: boolean;
 }
 
 const SQRT3_HALF = Math.sqrt(3) * 0.5;
 const INITIAL_SLOT_VERTICES = 256;
 const INITIAL_SLOT_INDICES = 384;
+const UINT16_MAX_VERTICES = 65535;
 
 interface ChunkVertexAttributes {
   readonly positionAttr: THREE.BufferAttribute;
   readonly normalAttr: THREE.BufferAttribute;
   readonly colorAttr: THREE.BufferAttribute;
+  readonly roughnessAttr: THREE.BufferAttribute | null;
   readonly uvAttr: THREE.BufferAttribute | null;
 }
 
@@ -45,20 +54,26 @@ function attachChunkVertexAttributes(
   geometry.setAttribute("normal", normalAttr);
   geometry.setAttribute("color", colorAttr);
 
+  let roughnessAttr: THREE.BufferAttribute | null = null;
   let uvAttr: THREE.BufferAttribute | null = null;
   if (isWater) {
     uvAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 2), 2);
     geometry.setAttribute("uv", uvAttr);
+  } else {
+    roughnessAttr = createDynamicAttribute(new Float32Array(vertexCapacity).fill(0.91), 1);
+    geometry.setAttribute("aRoughness", roughnessAttr);
   }
 
-  return { positionAttr, normalAttr, colorAttr, uvAttr };
+  return { positionAttr, normalAttr, colorAttr, roughnessAttr, uvAttr };
 }
 
 function attachChunkIndexAttribute(
   geometry: THREE.BufferGeometry,
   indexCapacity: number,
+  useUint32: boolean,
 ): THREE.BufferAttribute {
-  const indexAttr = createDynamicAttribute(new Uint32Array(indexCapacity), 1);
+  const indexArray = useUint32 ? new Uint32Array(indexCapacity) : new Uint16Array(indexCapacity);
+  const indexAttr = createDynamicAttribute(indexArray, 1);
   geometry.setIndex(indexAttr);
   return indexAttr;
 }
@@ -138,8 +153,10 @@ export class VoxelChunkGpuStore {
   private readonly terrainGroup: THREE.Group;
   private readonly waterGroup: THREE.Group;
   private readonly terrainMaterial: THREE.MeshStandardMaterial;
-  private readonly waterMaterial: THREE.MeshPhysicalMaterial;
-  private readonly waterNormalMap: THREE.DataTexture;
+  private readonly terrainShaderUniforms: TerrainShaderUniforms;
+  private waterMaterial: THREE.MeshPhysicalMaterial | null = null;
+  private waterNormalMap: THREE.DataTexture | null = null;
+  private terrainStyle: TerrainStyle;
 
   private readonly rebuildQueue = new ChunkRebuildQueue();
   private scratch = new ChunkMeshScratch(8);
@@ -147,7 +164,10 @@ export class VoxelChunkGpuStore {
 
   private opaqueSlots: (ChunkGpuSlot | null)[] = [];
   private waterSlots: (ChunkGpuSlot | null)[] = [];
-  private chunkLayoutKey = "";
+  private layoutChunksX = 0;
+  private layoutChunksY = 0;
+  private layoutChunksZ = 0;
+  private layoutChunkSize = 0;
   private activeOpaqueCount = 0;
   private activeWaterCount = 0;
   private activeWorld: VoxelWorld | null = null;
@@ -163,13 +183,27 @@ export class VoxelChunkGpuStore {
     if (!world) {
       return;
     }
-    meshVoxelChunk(world, cx, cy, cz, this.scratch, this.palette);
+    if (this.terrainStyle === "smooth") {
+      meshSmoothVoxelChunk(world, cx, cy, cz, this.scratch, this.palette, {
+        cullBottomBoundary: true,
+      });
+    } else {
+      meshVoxelChunk(world, cx, cy, cz, this.scratch, this.palette, {
+        cullBottomBoundary: true,
+        greedy: true,
+      });
+    }
     this.uploadChunkLayer(cx, cy, cz, chunkIndex, this.scratch.opaque, false);
     this.uploadChunkLayer(cx, cy, cz, chunkIndex, this.scratch.water, true);
   };
 
-  constructor(scene: THREE.Scene, palette: MaterialRenderPalette) {
+  constructor(
+    scene: THREE.Scene,
+    palette: MaterialRenderPalette,
+    initialStyle: TerrainStyle = "smooth",
+  ) {
     this.palette = palette;
+    this.terrainStyle = initialStyle;
 
     this.terrainGroup = new THREE.Group();
     this.terrainGroup.name = "voxel-terrain";
@@ -177,13 +211,30 @@ export class VoxelChunkGpuStore {
     this.waterGroup.name = "voxel-water";
     scene.add(this.terrainGroup, this.waterGroup);
 
-    // Distinct matte soil/stone material vs. glossy translucent rippling water material.
-    this.terrainMaterial = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.91,
-      metalness: 0.0,
-    });
+    // Distinct matte/mineral PBR terrain material with optional procedural micro-detail;
+    // glossy translucent water material is created lazily on first water chunk.
+    const terrainBundle = createTerrainMaterial(initialStyle === "smooth" ? 1.0 : 0.0);
+    this.terrainMaterial = terrainBundle.material;
+    this.terrainShaderUniforms = terrainBundle.uniforms;
+  }
 
+  getTerrainStyle(): TerrainStyle {
+    return this.terrainStyle;
+  }
+
+  setTerrainStyle(style: TerrainStyle): void {
+    if (this.disposed || this.terrainStyle === style) {
+      return;
+    }
+    this.terrainStyle = style;
+    this.terrainShaderUniforms.uTerrainDetailStrength.value = style === "smooth" ? 1.0 : 0.0;
+    this.rebuildQueue.reset();
+  }
+
+  private getOrCreateWaterMaterial(): THREE.MeshPhysicalMaterial {
+    if (this.waterMaterial) {
+      return this.waterMaterial;
+    }
     this.waterNormalMap = createWaterNormalTexture(64);
     this.waterMaterial = new THREE.MeshPhysicalMaterial({
       vertexColors: true,
@@ -197,6 +248,7 @@ export class VoxelChunkGpuStore {
       normalMap: this.waterNormalMap,
       normalScale: new THREE.Vector2(0.2, 0.2),
     });
+    return this.waterMaterial;
   }
 
   get totalChunks(): number {
@@ -220,16 +272,18 @@ export class VoxelChunkGpuStore {
   }
 
   /** Synchronize dirty voxel chunks to GPU buffers and advance animated water ripples. */
-  sync(world: VoxelWorld, elapsedSeconds: number): void {
+  sync(world: VoxelWorld, elapsedSeconds: number, options?: ChunkRebuildSyncOptions): void {
     if (this.disposed) {
       return;
     }
     this.ensureWorldChunkStorage(world);
     this.activeWorld = world;
-    this.rebuildQueue.sync(world, this.rebuildChunkCallback);
+    this.rebuildQueue.sync(world, this.rebuildChunkCallback, options);
     this.activeWorld = null;
 
-    this.waterNormalMap.offset.set((elapsedSeconds * 0.032) % 1, (elapsedSeconds * 0.021) % 1);
+    if (this.activeWaterCount > 0 && this.waterNormalMap) {
+      this.waterNormalMap.offset.set((elapsedSeconds * 0.032) % 1, (elapsedSeconds * 0.021) % 1);
+    }
   }
 
   /** Reset the dirty-chunk tracking queue (e.g. after WebGL context restoration). */
@@ -246,21 +300,31 @@ export class VoxelChunkGpuStore {
     this.terrainGroup.parent?.remove(this.terrainGroup);
     this.waterGroup.parent?.remove(this.waterGroup);
     this.terrainMaterial.dispose();
-    this.waterMaterial.dispose();
-    this.waterNormalMap.dispose();
+    this.waterMaterial?.dispose();
+    this.waterMaterial = null;
+    this.waterNormalMap?.dispose();
+    this.waterNormalMap = null;
     this.rebuildQueue.reset();
   }
 
   private ensureWorldChunkStorage(world: VoxelWorld): void {
-    const layoutKey = `${world.chunksX}x${world.chunksY}x${world.chunksZ}@${world.chunkSize}`;
     if (this.currentChunkSize !== world.chunkSize) {
       this.currentChunkSize = world.chunkSize;
       this.scratch = new ChunkMeshScratch(world.chunkSize);
     }
 
-    if (this.chunkLayoutKey !== layoutKey || this.opaqueSlots.length !== world.chunkCount) {
+    if (
+      this.layoutChunksX !== world.chunksX ||
+      this.layoutChunksY !== world.chunksY ||
+      this.layoutChunksZ !== world.chunksZ ||
+      this.layoutChunkSize !== world.chunkSize ||
+      this.opaqueSlots.length !== world.chunkCount
+    ) {
       this.disposeChunkSlots();
-      this.chunkLayoutKey = layoutKey;
+      this.layoutChunksX = world.chunksX;
+      this.layoutChunksY = world.chunksY;
+      this.layoutChunksZ = world.chunksZ;
+      this.layoutChunkSize = world.chunkSize;
       this.opaqueSlots = new Array<ChunkGpuSlot | null>(world.chunkCount).fill(null);
       this.waterSlots = new Array<ChunkGpuSlot | null>(world.chunkCount).fill(null);
       this.activeOpaqueCount = 0;
@@ -299,25 +363,50 @@ export class VoxelChunkGpuStore {
     const posFloats = vertCount * 3;
     const uvFloats = vertCount * 2;
 
-    if (vertCount > slot.vertexCapacity) {
-      const nextVertCap = nextCapacity(slot.vertexCapacity, vertCount);
+    const needsUint32 = vertCount > UINT16_MAX_VERTICES;
+    if (
+      vertCount > slot.vertexCapacity ||
+      idxCount > slot.indexCapacity ||
+      (needsUint32 && !slot.usesUint32Index)
+    ) {
+      const nextVertCap =
+        vertCount > slot.vertexCapacity
+          ? nextCapacity(slot.vertexCapacity, vertCount)
+          : slot.vertexCapacity;
+      const nextIdxCap =
+        idxCount > slot.indexCapacity
+          ? nextCapacity(slot.indexCapacity, idxCount)
+          : slot.indexCapacity;
+      const useUint32 = nextVertCap > UINT16_MAX_VERTICES;
+
+      // Replace the entire BufferGeometry and dispose the old one so replaced WebGL VBOs never leak.
+      const oldGeometry = slot.geometry;
+      const nextGeometry = new THREE.BufferGeometry();
+      const attrs = attachChunkVertexAttributes(nextGeometry, nextVertCap, isWater);
+      const indexAttr = attachChunkIndexAttribute(nextGeometry, nextIdxCap, useUint32);
+      nextGeometry.boundingSphere = oldGeometry.boundingSphere;
+      slot.mesh.geometry = nextGeometry;
+      oldGeometry.dispose();
+
+      slot.geometry = nextGeometry;
       slot.vertexCapacity = nextVertCap;
-      const attrs = attachChunkVertexAttributes(slot.geometry, nextVertCap, isWater);
+      slot.indexCapacity = nextIdxCap;
+      slot.usesUint32Index = useUint32;
       slot.positionAttr = attrs.positionAttr;
       slot.normalAttr = attrs.normalAttr;
       slot.colorAttr = attrs.colorAttr;
+      slot.roughnessAttr = attrs.roughnessAttr;
       slot.uvAttr = attrs.uvAttr;
-    }
-
-    if (idxCount > slot.indexCapacity) {
-      const nextIdxCap = nextCapacity(slot.indexCapacity, idxCount);
-      slot.indexCapacity = nextIdxCap;
-      slot.indexAttr = attachChunkIndexAttribute(slot.geometry, nextIdxCap);
+      slot.indexAttr = indexAttr;
     }
 
     uploadAttributeRange(slot.positionAttr, layer.positions, posFloats);
     uploadAttributeRange(slot.normalAttr, layer.normals, posFloats);
     uploadAttributeRange(slot.colorAttr, layer.colors, posFloats);
+
+    if (!isWater && slot.roughnessAttr && layer.roughness) {
+      uploadAttributeRange(slot.roughnessAttr, layer.roughness, vertCount);
+    }
 
     if (isWater && slot.uvAttr && layer.uvs) {
       uploadAttributeRange(slot.uvAttr, layer.uvs, uvFloats);
@@ -346,18 +435,23 @@ export class VoxelChunkGpuStore {
     isWater: boolean,
   ): ChunkGpuSlot {
     const group = isWater ? this.waterGroup : this.terrainGroup;
-    const material = isWater ? this.waterMaterial : this.terrainMaterial;
+    const material = isWater ? this.getOrCreateWaterMaterial() : this.terrainMaterial;
 
-    const vertexCapacity = nextCapacity(INITIAL_SLOT_VERTICES, layer.vertexCount);
-    const indexCapacity = nextCapacity(INITIAL_SLOT_INDICES, layer.indexCount);
+    // Reserve modest headroom on dense terrain chunks so initial tire ruts don't immediately reallocate VBOs.
+    const desiredVerts =
+      !isWater && layer.vertexCount >= 512
+        ? Math.ceil(layer.vertexCount * 1.35)
+        : layer.vertexCount;
+    const desiredIndices =
+      !isWater && layer.indexCount >= 2048 ? Math.ceil(layer.indexCount * 1.35) : layer.indexCount;
+    const vertexCapacity = nextCapacity(INITIAL_SLOT_VERTICES, desiredVerts);
+    const indexCapacity = nextCapacity(INITIAL_SLOT_INDICES, desiredIndices);
+    const usesUint32Index = vertexCapacity > UINT16_MAX_VERTICES;
 
     const geometry = new THREE.BufferGeometry();
-    const { positionAttr, normalAttr, colorAttr, uvAttr } = attachChunkVertexAttributes(
-      geometry,
-      vertexCapacity,
-      isWater,
-    );
-    const indexAttr = attachChunkIndexAttribute(geometry, indexCapacity);
+    const { positionAttr, normalAttr, colorAttr, roughnessAttr, uvAttr } =
+      attachChunkVertexAttributes(geometry, vertexCapacity, isWater);
+    const indexAttr = attachChunkIndexAttribute(geometry, indexCapacity, usesUint32Index);
 
     // Precompute exact chunk bounding sphere once so frustum culling needs no per-edit bounds scan.
     const cs = this.currentChunkSize;
@@ -380,10 +474,12 @@ export class VoxelChunkGpuStore {
       positionAttr,
       normalAttr,
       colorAttr,
+      roughnessAttr,
       uvAttr,
       indexAttr,
       vertexCapacity,
       indexCapacity,
+      usesUint32Index,
     };
 
     if (isWater) {
@@ -412,7 +508,10 @@ export class VoxelChunkGpuStore {
     }
     this.opaqueSlots = [];
     this.waterSlots = [];
-    this.chunkLayoutKey = "";
+    this.layoutChunksX = 0;
+    this.layoutChunksY = 0;
+    this.layoutChunksZ = 0;
+    this.layoutChunkSize = 0;
     this.activeOpaqueCount = 0;
     this.activeWaterCount = 0;
   }

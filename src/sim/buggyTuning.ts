@@ -9,6 +9,7 @@ export const BUGGY_RANGES = {
   damping: { min: 0.2, max: 1.4, step: 0.05, initial: 0.65 },
   pressure: { min: 0.5, max: 1.5, step: 0.05, initial: 1 },
   steeringSpeed: { min: 180, max: 1440, step: 30, initial: 720 },
+  gravity: { min: 0.25, max: 2.5, step: 0.05, initial: 1 },
 } as const;
 
 export type BuggySetting = keyof typeof BUGGY_RANGES;
@@ -21,6 +22,7 @@ export class BuggyTuning {
   damping: number = BUGGY_RANGES.damping.initial;
   pressure: number = BUGGY_RANGES.pressure.initial;
   steeringSpeed: number = BUGGY_RANGES.steeringSpeed.initial;
+  gravity: number = BUGGY_RANGES.gravity.initial;
 
   set(key: BuggySetting, value: number): void {
     const { min, max, initial } = BUGGY_RANGES[key];
