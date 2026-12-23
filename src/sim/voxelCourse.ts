@@ -736,6 +736,7 @@ function sampleCorridorSurfaceY(
   rough: DrivingCourseRoughSection | null,
   hill: DrivingCourseHill | null,
   worldHeight: number,
+  roughOffsets?: Int8Array | null,
 ): number {
   if (jump && x >= jump.rampStartX && x < jump.landingEndX) {
     if (z >= jump.minZ && z < jump.maxZ) {
@@ -755,8 +756,10 @@ function sampleCorridorSurfaceY(
     }
   }
 
-  if (rough) {
-    const offset = sampleRoughOffset(x, z, rough, corridor.centerZ);
+  if (rough && x >= rough.minX && x < rough.maxX && z >= rough.minZ && z < rough.maxZ) {
+    const offset = roughOffsets
+      ? (roughOffsets[(z - rough.minZ) * (rough.maxX - rough.minX) + (x - rough.minX)] ?? 0)
+      : sampleRoughOffset(x, z, rough, corridor.centerZ);
     if (offset !== 0) {
       return corridor.surfaceY + offset;
     }
@@ -834,11 +837,17 @@ function computeJumpLayout(
   };
 }
 
+interface RoughLayoutWithCache {
+  readonly rough: DrivingCourseRoughSection;
+  readonly offsets: Int8Array | null;
+}
+
 function computeRoughLayout(
   section1: DrivingCourseSection,
   corridor: DrivingCourseCorridor,
   worldHeight: number,
-): DrivingCourseRoughSection {
+  cacheOffsets = false,
+): RoughLayoutWithCache {
   const span1 = section1.maxX - section1.minX;
   const entryMargin = Math.min(100, Math.floor(span1 * 0.25));
   const exitMargin = Math.min(40, Math.floor(span1 * 0.1));
@@ -854,25 +863,36 @@ function computeRoughLayout(
   const maxDip = clamp(corridor.surfaceY - 7, 2, 3);
 
   const spec = { minX, maxX, minZ, maxZ, maxRise, maxDip };
+  const spanX = Math.max(0, maxX - minX);
+  const spanZ = Math.max(0, maxZ - minZ);
+  const offsets = cacheOffsets && spanX > 0 && spanZ > 0 ? new Int8Array(spanX * spanZ) : null;
+
   let minOffset = 0;
   let maxOffset = 0;
   for (let z = minZ; z < maxZ; z += 1) {
+    const rowOff = (z - minZ) * spanX;
     for (let x = minX; x < maxX; x += 1) {
       const offset = sampleRoughOffset(x, z, spec, corridor.centerZ);
+      if (offsets) {
+        offsets[rowOff + (x - minX)] = offset;
+      }
       if (offset < minOffset) minOffset = offset;
       if (offset > maxOffset) maxOffset = offset;
     }
   }
 
   return {
-    minX,
-    maxX,
-    minZ,
-    maxZ,
-    minSurfaceY: corridor.surfaceY + minOffset,
-    maxSurfaceY: corridor.surfaceY + maxOffset,
-    maxRise,
-    maxDip,
+    rough: {
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      minSurfaceY: corridor.surfaceY + minOffset,
+      maxSurfaceY: corridor.surfaceY + maxOffset,
+      maxRise,
+      maxDip,
+    },
+    offsets,
   };
 }
 
@@ -1038,17 +1058,19 @@ function seedDrivingCourseWall(world: TerrainWriteTarget, wall: DrivingCourseWal
   }
 }
 
-/**
- * Compute deterministic layout metadata (sections, boundaries, corridor, obstacles, and start pose)
- * for a multi-surface voxel driving course without mutating any world state.
- */
-export function computeDrivingCourseLayout(
+interface DrivingCourseLayoutWithCache {
+  readonly layout: DrivingCourseLayout;
+  readonly roughOffsets: Int8Array | null;
+}
+
+function computeDrivingCourseLayoutInternal(
   width: number,
   height: number,
   depth: number,
   seed: number,
   options: DrivingCourseOptions = {},
-): DrivingCourseLayout {
+  cacheRoughOffsets = false,
+): DrivingCourseLayoutWithCache {
   const sectionOrder = options.sectionOrder ?? DEFAULT_COURSE_SECTION_ORDER;
   validateSectionOrder(sectionOrder);
   const sectionCount = sectionOrder.length;
@@ -1145,28 +1167,48 @@ export function computeDrivingCourseLayout(
   const heading = 0;
 
   const jump = includeObstacles ? computeJumpLayout(section0, corridor, startCellX, height) : null;
-  const rough = includeObstacles ? computeRoughLayout(section1, corridor, height) : null;
+  const roughResult = includeObstacles
+    ? computeRoughLayout(section1, corridor, height, cacheRoughOffsets)
+    : null;
+  const rough = roughResult?.rough ?? null;
   const wall = includeObstacles ? computeWallLayout(corridor, jump, startCellX, height) : null;
   const hill = includeHill ? computeHillLayout(flatCourseWidth, width, corridor, height) : null;
 
   return {
-    seed,
-    start: {
-      x: startCellX + 0.5,
-      y: surfaceY + 1,
-      z: centerZ,
-      heading,
-      forwardX: Math.cos(heading),
-      forwardZ: Math.sin(heading),
+    layout: {
+      seed,
+      start: {
+        x: startCellX + 0.5,
+        y: surfaceY + 1,
+        z: centerZ,
+        heading,
+        forwardX: Math.cos(heading),
+        forwardZ: Math.sin(heading),
+      },
+      corridor,
+      sections: sections as [DrivingCourseSection, DrivingCourseSection, ...DrivingCourseSection[]],
+      boundaries: boundaries as [DrivingCourseBoundary, ...DrivingCourseBoundary[]],
+      jump,
+      rough,
+      wall,
+      hill,
     },
-    corridor,
-    sections: sections as [DrivingCourseSection, DrivingCourseSection, ...DrivingCourseSection[]],
-    boundaries: boundaries as [DrivingCourseBoundary, ...DrivingCourseBoundary[]],
-    jump,
-    rough,
-    wall,
-    hill,
+    roughOffsets: roughResult?.offsets ?? null,
   };
+}
+
+/**
+ * Compute deterministic layout metadata (sections, boundaries, corridor, obstacles, and start pose)
+ * for a multi-surface voxel driving course without mutating any world state.
+ */
+export function computeDrivingCourseLayout(
+  width: number,
+  height: number,
+  depth: number,
+  seed: number,
+  options: DrivingCourseOptions = {},
+): DrivingCourseLayout {
+  return computeDrivingCourseLayoutInternal(width, height, depth, seed, options, false).layout;
 }
 
 /**
@@ -1181,10 +1223,11 @@ export function sampleDrivingCourseSurfaceY(
   z: number,
   layout: DrivingCourseLayout,
   worldHeight: number,
+  roughOffsets?: Int8Array | null,
 ): number {
   const { corridor, jump, rough, hill, seed } = layout;
   if (z >= corridor.minZ && z < corridor.maxZ) {
-    return sampleCorridorSurfaceY(x, z, corridor, jump, rough, hill, worldHeight);
+    return sampleCorridorSurfaceY(x, z, corridor, jump, rough, hill, worldHeight, roughOffsets);
   }
 
   const clampedZ = z < corridor.minZ ? corridor.minZ : corridor.maxZ - 1;
@@ -1196,6 +1239,7 @@ export function sampleDrivingCourseSurfaceY(
     rough,
     hill,
     worldHeight,
+    roughOffsets,
   );
 
   const dist = z < corridor.minZ ? corridor.minZ - z : z - (corridor.maxZ - 1);
@@ -1273,6 +1317,33 @@ const COURSE_HILL_LAYER_CONFIG: StratifiedLayerConfig = {
 /** Maximum topsoil/subsoil mantle thickness above Stone bedrock on the hill-climb mountain. */
 const MAX_HILL_MANTLE_THICKNESS = 16;
 
+type BulkSeedableTarget = TerrainWriteTarget & {
+  beginBulkSeed?: () => void;
+  endBulkSeed?: () => void;
+};
+
+function fillColumnRangeClamped(
+  world: TerrainWriteTarget,
+  x: number,
+  z: number,
+  uniformBaseY: number,
+  yStart: number,
+  yEnd: number,
+  mat: MaterialId,
+): void {
+  const lo = Math.max(uniformBaseY, yStart);
+  if (lo >= yEnd) {
+    return;
+  }
+  if (world.fillColumnRange) {
+    world.fillColumnRange(x, z, lo, yEnd, mat);
+  } else {
+    for (let y = lo; y < yEnd; y += 1) {
+      world.set(x, y, z, mat);
+    }
+  }
+}
+
 function fillColumnFromUniformBase(
   world: TerrainWriteTarget,
   x: number,
@@ -1313,21 +1384,10 @@ function fillColumnFromUniformBase(
   }
 
   const { surfaceHeight, stoneTop, clayTop, earthTop } = profile;
-  const fillRange = (yStart: number, yEnd: number, mat: MaterialId) => {
-    const lo = Math.max(uniformBaseY, yStart);
-    if (lo >= yEnd) return;
-    if (world.fillColumnRange) {
-      world.fillColumnRange(x, z, lo, yEnd, mat);
-    } else {
-      for (let y = lo; y < yEnd; y += 1) {
-        world.set(x, y, z, mat);
-      }
-    }
-  };
-  fillRange(0, stoneTop, MaterialId.Stone);
-  fillRange(stoneTop, clayTop, MaterialId.Clay);
-  fillRange(clayTop, earthTop, MaterialId.Earth);
-  fillRange(earthTop, surfaceHeight, surfaceMaterial);
+  fillColumnRangeClamped(world, x, z, uniformBaseY, 0, stoneTop, MaterialId.Stone);
+  fillColumnRangeClamped(world, x, z, uniformBaseY, stoneTop, clayTop, MaterialId.Clay);
+  fillColumnRangeClamped(world, x, z, uniformBaseY, clayTop, earthTop, MaterialId.Earth);
+  fillColumnRangeClamped(world, x, z, uniformBaseY, earthTop, surfaceHeight, surfaceMaterial);
 }
 
 /**
@@ -1343,12 +1403,13 @@ export function seedDrivingCourse(
   world: TerrainWriteTarget,
   options: DrivingCourseOptions = {},
 ): DrivingCourseLayout {
-  const layout = computeDrivingCourseLayout(
+  const { layout, roughOffsets } = computeDrivingCourseLayoutInternal(
     world.width,
     world.height,
     world.depth,
     world.initialSeed,
     options,
+    true,
   );
 
   world.clear();
@@ -1356,7 +1417,7 @@ export function seedDrivingCourse(
 
   const seed = world.initialSeed;
   const strataFreq = computeStrataFrequency(world.width, world.depth);
-  const defaultSandDepth = layout.rough !== null || layout.jump !== null ? 6 : 4;
+  const defaultSandDepth = layout.rough !== null || layout.jump !== null ? 7 : 4;
   const requestedSandDepth = Math.max(1, Math.floor(options.sandDepth ?? defaultSandDepth));
   const sandLayerConfig: StratifiedLayerConfig = {
     surface: { fixedThickness: requestedSandDepth },
@@ -1388,189 +1449,201 @@ export function seedDrivingCourse(
     world.chunksX !== undefined &&
     world.chunksZ !== undefined;
 
-  for (let z = 0; z < world.depth; z += 1) {
-    for (let x = 0; x < flatEndX; x += 1) {
-      const surfaceMaterial = sectionMaterialAtX(x, sections);
-      const colSurfaceY = sampleDrivingCourseSurfaceY(x, z, layout, world.height);
-      const colHeight = colSurfaceY + 1;
-      const layerConfig =
-        surfaceMaterial === MaterialId.Sand
-          ? sandLayerConfig
-          : surfaceMaterial === MaterialId.Snow
-            ? snowLayerConfig
-            : COURSE_GRASS_LAYER_CONFIG;
+  const bulkWorld = world as BulkSeedableTarget;
+  bulkWorld.beginBulkSeed?.();
+  try {
+    for (let z = 0; z < world.depth; z += 1) {
+      for (let x = 0; x < flatEndX; x += 1) {
+        const surfaceMaterial = sectionMaterialAtX(x, sections);
+        const colSurfaceY = sampleDrivingCourseSurfaceY(x, z, layout, world.height, roughOffsets);
+        const colHeight = colSurfaceY + 1;
+        const layerConfig =
+          surfaceMaterial === MaterialId.Sand
+            ? sandLayerConfig
+            : surfaceMaterial === MaterialId.Snow
+              ? snowLayerConfig
+              : COURSE_GRASS_LAYER_CONFIG;
 
-      fillColumnFromUniformBase(
-        world,
-        x,
-        z,
-        0,
-        colHeight,
-        surfaceMaterial,
-        strataFreq,
-        seed,
-        layerConfig,
-        profileScratch,
-      );
+        fillColumnFromUniformBase(
+          world,
+          x,
+          z,
+          0,
+          colHeight,
+          surfaceMaterial,
+          strataFreq,
+          seed,
+          layerConfig,
+          profileScratch,
+        );
+      }
     }
-  }
 
-  if (layout.wall) {
-    seedDrivingCourseWall(world, layout.wall);
-  }
+    if (layout.wall) {
+      seedDrivingCourseWall(world, layout.wall);
+    }
 
-  const hillSandLayerConfig: StratifiedLayerConfig = {
-    surface: { fixedThickness: Math.min(requestedSandDepth, 6) },
-    earth: COURSE_HILL_LAYER_CONFIG.earth,
-    clay: COURSE_HILL_LAYER_CONFIG.clay,
-  };
-  const hillSnowLayerConfig: StratifiedLayerConfig = {
-    surface: { fixedThickness: Math.min(requestedSnowDepth, 3) },
-    earth: COURSE_HILL_LAYER_CONFIG.earth,
-    clay: COURSE_HILL_LAYER_CONFIG.clay,
-  };
+    const hillSandLayerConfig: StratifiedLayerConfig = {
+      surface: { fixedThickness: Math.min(requestedSandDepth, 6) },
+      earth: COURSE_HILL_LAYER_CONFIG.earth,
+      clay: COURSE_HILL_LAYER_CONFIG.clay,
+    };
+    const hillSnowLayerConfig: StratifiedLayerConfig = {
+      surface: { fixedThickness: Math.min(requestedSnowDepth, 3) },
+      earth: COURSE_HILL_LAYER_CONFIG.earth,
+      clay: COURSE_HILL_LAYER_CONFIG.clay,
+    };
 
-  if (hill && flatEndX < world.width) {
-    const postFlatRngState = world.getRngState?.();
+    if (hill && flatEndX < world.width) {
+      const postFlatRngState = world.getRngState?.();
 
-    if (canUseUniformBedrock) {
-      const chunksX = world.chunksX as number;
-      const chunksZ = world.chunksZ as number;
-      const hillMinCx = Math.floor(flatEndX / cs);
-      const paddedStride = cs + 2;
-      const paddedTileSurfaceY = new Int16Array(paddedStride * paddedStride);
+      if (canUseUniformBedrock) {
+        const chunksX = world.chunksX as number;
+        const chunksZ = world.chunksZ as number;
+        const hillMinCx = Math.floor(flatEndX / cs);
+        const paddedStride = cs + 2;
+        const paddedTileSurfaceY = new Int16Array(paddedStride * paddedStride);
 
-      for (let cz = 0; cz < chunksZ; cz += 1) {
-        const z0 = cz * cs;
-        const z1 = Math.min(world.depth, z0 + cs);
-        const spanZ = z1 - z0;
-        for (let cx = hillMinCx; cx < chunksX; cx += 1) {
-          const x0 = Math.max(flatEndX, cx * cs);
-          const x1 = Math.min(world.width, (cx + 1) * cs);
-          const spanX = x1 - x0;
-          const isFullChunkX = x0 === cx * cs;
-          const chunkHasExtreme = hill.extreme !== null && x1 > hill.extreme.minX;
+        for (let cz = 0; cz < chunksZ; cz += 1) {
+          const z0 = cz * cs;
+          const z1 = Math.min(world.depth, z0 + cs);
+          const spanZ = z1 - z0;
+          for (let cx = hillMinCx; cx < chunksX; cx += 1) {
+            const x0 = Math.max(flatEndX, cx * cs);
+            const x1 = Math.min(world.width, (cx + 1) * cs);
+            const spanX = x1 - x0;
+            const isFullChunkX = x0 === cx * cs;
+            const chunkHasExtreme = hill.extreme !== null && x1 > hill.extreme.minX;
 
-          let minBedrockTop = Number.POSITIVE_INFINITY;
-          const pzStart = chunkHasExtreme ? -1 : 0;
-          const pzEnd = chunkHasExtreme ? spanZ + 1 : spanZ;
-          const pxStart = chunkHasExtreme ? -1 : 0;
-          const pxEnd = chunkHasExtreme ? spanX + 1 : spanX;
+            let minBedrockTop = Number.POSITIVE_INFINITY;
+            const pzStart = chunkHasExtreme ? -1 : 0;
+            const pzEnd = chunkHasExtreme ? spanZ + 1 : spanZ;
+            const pxStart = chunkHasExtreme ? -1 : 0;
+            const pxEnd = chunkHasExtreme ? spanX + 1 : spanX;
 
-          for (let tz = pzStart; tz < pzEnd; tz += 1) {
-            const z = z0 + tz;
-            if (z < 0 || z >= world.depth) continue;
-            const rowOff = (tz + 1) * paddedStride;
-            for (let tx = pxStart; tx < pxEnd; tx += 1) {
-              const x = x0 + tx;
-              if (x < 0 || x >= world.width) continue;
-              const sy = sampleDrivingCourseSurfaceY(x, z, layout, world.height);
-              paddedTileSurfaceY[rowOff + tx + 1] = sy;
-              if (tx >= 0 && tx < spanX && tz >= 0 && tz < spanZ) {
-                const bedrockTop = Math.max(0, sy + 1 - MAX_HILL_MANTLE_THICKNESS);
-                if (bedrockTop < minBedrockTop) {
-                  minBedrockTop = bedrockTop;
+            for (let tz = pzStart; tz < pzEnd; tz += 1) {
+              const z = z0 + tz;
+              if (z < 0 || z >= world.depth) continue;
+              const rowOff = (tz + 1) * paddedStride;
+              for (let tx = pxStart; tx < pxEnd; tx += 1) {
+                const x = x0 + tx;
+                if (x < 0 || x >= world.width) continue;
+                const sy = sampleDrivingCourseSurfaceY(x, z, layout, world.height, roughOffsets);
+                paddedTileSurfaceY[rowOff + tx + 1] = sy;
+                if (tx >= 0 && tx < spanX && tz >= 0 && tz < spanZ) {
+                  const bedrockTop = Math.max(0, sy + 1 - MAX_HILL_MANTLE_THICKNESS);
+                  if (bedrockTop < minBedrockTop) {
+                    minBedrockTop = bedrockTop;
+                  }
                 }
               }
             }
-          }
 
-          // Only mark whole chunks uniform when this chunk starts strictly inside the hill span.
-          const uniformLayers = isFullChunkX ? Math.floor(minBedrockTop / cs) : 0;
-          for (let cy = 0; cy < uniformLayers; cy += 1) {
-            world.fillUniformChunk?.(cx, cy, cz, MaterialId.Stone);
-          }
+            // Only mark whole chunks uniform when this chunk starts strictly inside the hill span.
+            const uniformLayers = isFullChunkX ? Math.floor(minBedrockTop / cs) : 0;
+            for (let cy = 0; cy < uniformLayers; cy += 1) {
+              world.fillUniformChunk?.(cx, cy, cz, MaterialId.Stone);
+            }
 
-          const uniformBaseY = uniformLayers * cs;
-          for (let tz = 0; tz < spanZ; tz += 1) {
-            const z = z0 + tz;
-            const rowOff = (tz + 1) * paddedStride;
-            for (let tx = 0; tx < spanX; tx += 1) {
-              const x = x0 + tx;
-              const colSurfaceY = paddedTileSurfaceY[rowOff + tx + 1] ?? corridor.surfaceY;
-              const powderStable = chunkHasExtreme
-                ? isMobilePowderStableInTile(
-                    tx,
-                    tz,
-                    colSurfaceY,
-                    paddedTileSurfaceY,
-                    paddedStride,
-                    x,
-                    z,
-                    world.width,
-                    world.depth,
-                  )
-                : undefined;
-              const surfaceMaterial = sampleHillSurfaceMaterial(
-                x,
-                z,
-                colSurfaceY,
-                layout,
-                world.width,
-                world.height,
-                world.depth,
-                powderStable,
-              );
-              const layerConfig =
-                surfaceMaterial === MaterialId.Sand
-                  ? hillSandLayerConfig
-                  : surfaceMaterial === MaterialId.Snow
-                    ? hillSnowLayerConfig
-                    : COURSE_HILL_LAYER_CONFIG;
-              fillColumnFromUniformBase(
-                world,
-                x,
-                z,
-                uniformBaseY,
-                colSurfaceY + 1,
-                surfaceMaterial,
-                strataFreq,
-                seed,
-                layerConfig,
-                profileScratch,
-              );
+            const uniformBaseY = uniformLayers * cs;
+            for (let tz = 0; tz < spanZ; tz += 1) {
+              const z = z0 + tz;
+              const rowOff = (tz + 1) * paddedStride;
+              for (let tx = 0; tx < spanX; tx += 1) {
+                const x = x0 + tx;
+                const colSurfaceY = paddedTileSurfaceY[rowOff + tx + 1] ?? corridor.surfaceY;
+                const powderStable = chunkHasExtreme
+                  ? isMobilePowderStableInTile(
+                      tx,
+                      tz,
+                      colSurfaceY,
+                      paddedTileSurfaceY,
+                      paddedStride,
+                      x,
+                      z,
+                      world.width,
+                      world.depth,
+                    )
+                  : undefined;
+                const surfaceMaterial = sampleHillSurfaceMaterial(
+                  x,
+                  z,
+                  colSurfaceY,
+                  layout,
+                  world.width,
+                  world.height,
+                  world.depth,
+                  powderStable,
+                );
+                const layerConfig =
+                  surfaceMaterial === MaterialId.Sand
+                    ? hillSandLayerConfig
+                    : surfaceMaterial === MaterialId.Snow
+                      ? hillSnowLayerConfig
+                      : COURSE_HILL_LAYER_CONFIG;
+                fillColumnFromUniformBase(
+                  world,
+                  x,
+                  z,
+                  uniformBaseY,
+                  colSurfaceY + 1,
+                  surfaceMaterial,
+                  strataFreq,
+                  seed,
+                  layerConfig,
+                  profileScratch,
+                );
+              }
             }
           }
         }
-      }
-    } else {
-      for (let z = 0; z < world.depth; z += 1) {
-        for (let x = flatEndX; x < world.width; x += 1) {
-          const colSurfaceY = sampleDrivingCourseSurfaceY(x, z, layout, world.height);
-          const surfaceMaterial = sampleHillSurfaceMaterial(
-            x,
-            z,
-            colSurfaceY,
-            layout,
-            world.width,
-            world.height,
-            world.depth,
-          );
-          const layerConfig =
-            surfaceMaterial === MaterialId.Sand
-              ? hillSandLayerConfig
-              : surfaceMaterial === MaterialId.Snow
-                ? hillSnowLayerConfig
-                : COURSE_HILL_LAYER_CONFIG;
-          fillColumnFromUniformBase(
-            world,
-            x,
-            z,
-            0,
-            colSurfaceY + 1,
-            surfaceMaterial,
-            strataFreq,
-            seed,
-            layerConfig,
-            profileScratch,
-          );
+      } else {
+        for (let z = 0; z < world.depth; z += 1) {
+          for (let x = flatEndX; x < world.width; x += 1) {
+            const colSurfaceY = sampleDrivingCourseSurfaceY(
+              x,
+              z,
+              layout,
+              world.height,
+              roughOffsets,
+            );
+            const surfaceMaterial = sampleHillSurfaceMaterial(
+              x,
+              z,
+              colSurfaceY,
+              layout,
+              world.width,
+              world.height,
+              world.depth,
+            );
+            const layerConfig =
+              surfaceMaterial === MaterialId.Sand
+                ? hillSandLayerConfig
+                : surfaceMaterial === MaterialId.Snow
+                  ? hillSnowLayerConfig
+                  : COURSE_HILL_LAYER_CONFIG;
+            fillColumnFromUniformBase(
+              world,
+              x,
+              z,
+              0,
+              colSurfaceY + 1,
+              surfaceMaterial,
+              strataFreq,
+              seed,
+              layerConfig,
+              profileScratch,
+            );
+          }
         }
       }
-    }
 
-    if (postFlatRngState !== undefined) {
-      world.resetRng(postFlatRngState);
+      if (postFlatRngState !== undefined) {
+        world.resetRng(postFlatRngState);
+      }
     }
+  } finally {
+    bulkWorld.endBulkSeed?.();
   }
 
   return layout;

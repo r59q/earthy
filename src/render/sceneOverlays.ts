@@ -39,6 +39,16 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
     }
   }
 
+  setVisible(visible: boolean): void {
+    if (!this.disposed) {
+      this.group.visible = visible;
+    }
+  }
+
+  get visible(): boolean {
+    return this.group.visible;
+  }
+
   update(world: VoxelWorld, _alpha: number, _elapsedSeconds: number): void {
     if (this.disposed) {
       return;
@@ -175,9 +185,13 @@ export class BuildPlateOverlay implements VoxelSceneOverlay {
 export class BrushPreviewOverlay implements VoxelSceneOverlay {
   readonly group: THREE.Group;
   private readonly fillGeo: THREE.BufferGeometry;
-  private readonly fillMat: THREE.MeshBasicMaterial;
+  private readonly fillMat: THREE.ShaderMaterial;
+  private readonly fillColorUniform = { value: new THREE.Color(MATERIALS[MaterialId.Sand].swatch) };
+  private readonly fillTimeUniform = { value: 0 };
   private readonly wireGeo: THREE.BufferGeometry;
   private readonly wireMat: THREE.LineBasicMaterial;
+  private readonly ringGeo: THREE.RingGeometry;
+  private readonly ringMat: THREE.MeshBasicMaterial;
   private currentMaterialId: MaterialId | null = null;
   private disposed = false;
 
@@ -188,11 +202,37 @@ export class BrushPreviewOverlay implements VoxelSceneOverlay {
     this.group.renderOrder = 4;
 
     this.fillGeo = new THREE.IcosahedronGeometry(1, 2);
-    this.fillMat = new THREE.MeshBasicMaterial({
-      color: MATERIALS[MaterialId.Sand].swatch,
+    this.fillMat = new THREE.ShaderMaterial({
       transparent: true,
-      opacity: 0.16,
       depthWrite: false,
+      uniforms: {
+        uColor: this.fillColorUniform,
+        uTime: this.fillTimeUniform,
+      },
+      vertexShader: `
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mvPos.xyz;
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform float uTime;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          vec3 n = normalize(vNormalView);
+          vec3 v = normalize(vViewPos);
+          float fresnel = pow(1.0 - abs(dot(n, v)), 2.2);
+          float pulse = 0.88 + 0.12 * sin(uTime * 4.5);
+          float alpha = clamp((0.06 + fresnel * 0.44) * pulse, 0.04, 0.55);
+          gl_FragColor = vec4(uColor * (1.1 + fresnel * 0.45), alpha);
+        }
+      `,
     });
     const fillMesh = new THREE.Mesh(this.fillGeo, this.fillMat);
     fillMesh.renderOrder = 4;
@@ -203,13 +243,25 @@ export class BrushPreviewOverlay implements VoxelSceneOverlay {
     this.wireMat = new THREE.LineBasicMaterial({
       color: MATERIALS[MaterialId.Sand].swatch,
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.45,
       depthWrite: false,
     });
     const wireLines = new THREE.LineSegments(this.wireGeo, this.wireMat);
     wireLines.renderOrder = 5;
 
-    this.group.add(fillMesh, wireLines);
+    this.ringGeo = new THREE.RingGeometry(0.94, 1.02, 32);
+    this.ringGeo.rotateX(-Math.PI * 0.5);
+    this.ringMat = new THREE.MeshBasicMaterial({
+      color: MATERIALS[MaterialId.Sand].swatch,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+    });
+    const ringMesh = new THREE.Mesh(this.ringGeo, this.ringMat);
+    ringMesh.renderOrder = 5;
+
+    this.group.add(fillMesh, wireLines, ringMesh);
   }
 
   attach(context: VoxelSceneContext): void {
@@ -241,13 +293,14 @@ export class BrushPreviewOverlay implements VoxelSceneOverlay {
         preview.material === MaterialId.Empty
           ? ERASE_PREVIEW_HEX
           : MATERIALS[preview.material].swatch;
-      this.fillMat.color.set(colorHex);
+      this.fillColorUniform.value.set(colorHex);
       this.wireMat.color.set(colorHex);
+      this.ringMat.color.set(colorHex);
     }
   }
 
-  update(_world: VoxelWorld, _alpha: number, _elapsedSeconds: number): void {
-    // Driven reactively by pointer hover via `setPreview`.
+  update(_world: VoxelWorld, _alpha: number, elapsedSeconds: number): void {
+    this.fillTimeUniform.value = elapsedSeconds;
   }
 
   dispose(): void {
@@ -261,6 +314,8 @@ export class BrushPreviewOverlay implements VoxelSceneOverlay {
     this.fillMat.dispose();
     this.wireGeo.dispose();
     this.wireMat.dispose();
+    this.ringGeo.dispose();
+    this.ringMat.dispose();
     this.currentMaterialId = null;
   }
 }

@@ -552,6 +552,68 @@ describe("ChunkRebuildQueue — incremental dirty-chunk invalidation", () => {
     expect(queue.sync(world, () => {})).toBe(0);
   });
 
+  it("finishes all dirty chunks inside focusSyncRadius atomically and prevents starvation of deferred chunks", () => {
+    const world = new VoxelWorld(48, 8, 8, 321, 8);
+    const queue = new ChunkRebuildQueue();
+    queue.sync(world, () => {});
+
+    // Dirty 5 interior chunks along X: centers at x = 4, 12, 20, 28, 36.
+    world.set(4, 4, 4, MaterialId.Sand);
+    world.set(12, 4, 4, MaterialId.Sand);
+    world.set(20, 4, 4, MaterialId.Sand);
+    world.set(28, 4, 4, MaterialId.Sand);
+    world.set(36, 4, 4, MaterialId.Sand);
+
+    // Tiny time budget (0.0001 ms) with focusSyncRadius = 15 around x = 4:
+    // chunks (0,0,0) (dist 0) and (1,0,0) (dist 8) must BOTH rebuild in the same frame,
+    // while chunks beyond radius 15 defer once the time budget expires.
+    const syncFrame: string[] = [];
+    const rebuiltCount = queue.sync(
+      world,
+      (cx, cy, cz) => {
+        syncFrame.push(`${cx},${cy},${cz}`);
+        // Burn a tiny amount of time so performance.now() advances past 0.0001 ms.
+        const t0 = performance.now();
+        while (performance.now() - t0 < 0.05) {
+          // busy wait
+        }
+      },
+      {
+        maxRebuilds: 10,
+        maxTimeMs: 0.0001,
+        focusX: 4,
+        focusY: 4,
+        focusZ: 4,
+        focusSyncRadius: 15,
+      },
+    );
+    expect(rebuiltCount).toBe(2);
+    expect(syncFrame).toEqual(["0,0,0", "1,0,0"]);
+    expect(queue.pendingChunkCount).toBe(3);
+
+    // Anti-starvation: repeatedly dirty a closer chunk (1,0,0) (dist 8) every frame under maxRebuilds = 1;
+    // the deferred far chunk (4,0,0) (dist 32) must age up and get rebuilt instead of starving forever.
+    let farRebuiltOnFrame = -1;
+    for (let frame = 1; frame <= 8; frame += 1) {
+      world.set(12, 4, 4, frame % 2 === 0 ? MaterialId.Stone : MaterialId.Sand);
+      queue.sync(
+        world,
+        (cx, cy, cz) => {
+          if (cx === 4 && cy === 0 && cz === 0 && farRebuiltOnFrame < 0) {
+            farRebuiltOnFrame = frame;
+          }
+        },
+        {
+          maxRebuilds: 1,
+          focusX: 4,
+          focusY: 4,
+          focusZ: 4,
+        },
+      );
+    }
+    expect(farRebuiltOnFrame).toBeGreaterThan(0);
+  });
+
   it("supports cullBottomBoundary and greedy opaque meshing with valid CCW winding and shade/AO fidelity", () => {
     const world = new VoxelWorld(8, 8, 8, 77, 8);
     // Flat 4x1x4 slab of Stone resting on y=0 with uniform shade=0.

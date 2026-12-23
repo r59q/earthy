@@ -64,3 +64,40 @@ export function uploadAttributeRange(
   attr.array.set(source.subarray(0, count), start);
   markAttributeUploadRange(attr, count, start);
 }
+
+/**
+ * A local terrain edit often leaves most of an attribute intact. Trim both ends
+ * after the previous upload has landed. A culled mesh can still have outstanding
+ * writes. Keep the pending tail even if the latest edit shrinks the draw range.
+ *
+ * When `prevCount` is supplied and differs from `count` (e.g. a Surface Nets chunk
+ * whose vertex/index count changed so subsequent indices shifted), skip the linear
+ * diff scan and upload `[0..count)` directly.
+ */
+export function updateChangedRange(
+  attr: THREE.BufferAttribute,
+  source: THREE.TypedArray,
+  count: number,
+  prevCount?: number,
+): void {
+  if (count <= 0) return;
+  const current = attr.array;
+  if (attr.version === 0 || attr.updateRanges.length > 0) {
+    current.set(source.subarray(0, count));
+    let end = count;
+    for (const range of attr.updateRanges) end = Math.max(end, range.start + range.count);
+    markAttributeUploadRange(attr, end);
+    return;
+  }
+  if (prevCount !== undefined && prevCount !== count) {
+    uploadAttributeRange(attr, source, count, 0);
+    return;
+  }
+  let start = 0;
+  while (start < count && current[start] === source[start]) start++;
+  if (start === count) return;
+  let end = count;
+  while (end > start && current[end - 1] === source[end - 1]) end--;
+  current.set(source.subarray(start, end), start);
+  markAttributeUploadRange(attr, end - start, start);
+}

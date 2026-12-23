@@ -9,6 +9,12 @@ export interface VoxelCoord {
   readonly z: number;
 }
 
+export interface MutableVoxelCoord {
+  x: number;
+  y: number;
+  z: number;
+}
+
 export interface VoxelRaycastHit {
   /** Hit voxel coordinates (the occupied voxel struck, or target-plane voxel on fallback). */
   readonly voxel: VoxelCoord;
@@ -22,6 +28,14 @@ export interface VoxelRaycastHit {
   readonly kind: "voxel" | "plane";
 }
 
+export interface MutableVoxelRaycastHit {
+  voxel: MutableVoxelCoord;
+  normal: MutableVoxelCoord;
+  adjacent: MutableVoxelCoord;
+  distance: number;
+  kind: "voxel" | "plane";
+}
+
 export interface VoxelRaycastOptions {
   /** Horizontal Y plane used when the ray misses all occupied voxels (default `0`). */
   fallbackPlaneY?: number;
@@ -31,6 +45,43 @@ export interface VoxelRaycastOptions {
 
 const EPSILON = 1e-6;
 const ENTRY_NUDGE = 1e-4;
+
+function writeRaycastHit(
+  out: MutableVoxelRaycastHit | undefined,
+  vx: number,
+  vy: number,
+  vz: number,
+  nx: number,
+  ny: number,
+  nz: number,
+  adjX: number,
+  adjY: number,
+  adjZ: number,
+  distance: number,
+  kind: "voxel" | "plane",
+): VoxelRaycastHit {
+  if (out) {
+    out.voxel.x = vx;
+    out.voxel.y = vy;
+    out.voxel.z = vz;
+    out.normal.x = nx;
+    out.normal.y = ny;
+    out.normal.z = nz;
+    out.adjacent.x = adjX;
+    out.adjacent.y = adjY;
+    out.adjacent.z = adjZ;
+    out.distance = distance;
+    out.kind = kind;
+    return out;
+  }
+  return {
+    voxel: { x: vx, y: vy, z: vz },
+    normal: { x: nx, y: ny, z: nz },
+    adjacent: { x: adjX, y: adjY, z: adjZ },
+    distance,
+    kind,
+  };
+}
 
 function clampInt(value: number, min: number, max: number): number {
   return clamp(Math.floor(value), min, max);
@@ -44,6 +95,7 @@ export function intersectHorizontalPlane(
   world: WorldDimensions,
   ray: Ray3D,
   planeY = 0,
+  out?: MutableVoxelRaycastHit,
 ): VoxelRaycastHit | null {
   const dy = ray.direction.y;
   if (Math.abs(dy) < EPSILON) {
@@ -64,15 +116,8 @@ export function intersectHorizontalPlane(
   const vx = clampInt(hx, 0, world.width - 1);
   const vy = clampInt(planeY, 0, world.height - 1);
   const vz = clampInt(hz, 0, world.depth - 1);
-  const coord: VoxelCoord = { x: vx, y: vy, z: vz };
 
-  return {
-    voxel: coord,
-    normal: { x: 0, y: 1, z: 0 },
-    adjacent: coord,
-    distance: t,
-    kind: "plane",
-  };
+  return writeRaycastHit(out, vx, vy, vz, 0, 1, 0, vx, vy, vz, t, "plane");
 }
 
 interface SlabIntersection {
@@ -81,6 +126,13 @@ interface SlabIntersection {
   normalAxis: -1 | 0 | 1 | 2;
   normalSign: number;
 }
+
+const slabScratch: SlabIntersection = {
+  tMin: 0,
+  tMax: Number.POSITIVE_INFINITY,
+  normalAxis: -1,
+  normalSign: 0,
+};
 
 function clipRayToSlab(
   slab: SlabIntersection,
@@ -115,19 +167,22 @@ function clipRayToSlab(
   return slab.tMin <= slab.tMax;
 }
 
-function raycastOccupiedVoxel(world: VoxelGridReadonly, ray: Ray3D): VoxelRaycastHit | null {
+function raycastOccupiedVoxel(
+  world: VoxelGridReadonly,
+  ray: Ray3D,
+  out?: MutableVoxelRaycastHit,
+): VoxelRaycastHit | null {
   const { origin, direction } = ray;
   const dx = direction.x;
   const dy = direction.y;
   const dz = direction.z;
 
   // Slab intersection against world AABB [0, width] x [0, height] x [0, depth].
-  const slab: SlabIntersection = {
-    tMin: 0,
-    tMax: Number.POSITIVE_INFINITY,
-    normalAxis: -1,
-    normalSign: 0,
-  };
+  const slab = slabScratch;
+  slab.tMin = 0;
+  slab.tMax = Number.POSITIVE_INFINITY;
+  slab.normalAxis = -1;
+  slab.normalSign = 0;
   if (
     !clipRayToSlab(slab, origin.x, dx, world.width, 0) ||
     !clipRayToSlab(slab, origin.y, dy, world.height, 1) ||
@@ -162,9 +217,10 @@ function raycastOccupiedVoxel(world: VoxelGridReadonly, ray: Ray3D): VoxelRaycas
   let tMaxZ =
     stepZ > 0 ? (z + 1 - startZ) / dz : stepZ < 0 ? (startZ - z) / -dz : Number.POSITIVE_INFINITY;
 
-  let nx = slab.normalAxis === 0 ? slab.normalSign : 0;
-  let ny = slab.normalAxis === 1 ? slab.normalSign : 0;
-  let nz = slab.normalAxis === 2 ? slab.normalSign : 0;
+  const normalAxis: number = slab.normalAxis;
+  let nx = normalAxis === 0 ? slab.normalSign : 0;
+  let ny = normalAxis === 1 ? slab.normalSign : 0;
+  let nz = normalAxis === 2 ? slab.normalSign : 0;
   let tTravel = 0;
 
   const maxSteps = world.width + world.height + world.depth + 4;
@@ -178,13 +234,7 @@ function raycastOccupiedVoxel(world: VoxelGridReadonly, ray: Ray3D): VoxelRaycas
       const adjX = clamp(x + nx, 0, world.width - 1);
       const adjY = clamp(y + ny, 0, world.height - 1);
       const adjZ = clamp(z + nz, 0, world.depth - 1);
-      return {
-        voxel: { x, y, z },
-        normal: { x: nx, y: ny, z: nz },
-        adjacent: { x: adjX, y: adjY, z: adjZ },
-        distance: tStart + tTravel,
-        kind: "voxel",
-      };
+      return writeRaycastHit(out, x, y, z, nx, ny, nz, adjX, adjY, adjZ, tStart + tTravel, "voxel");
     }
 
     if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
@@ -223,13 +273,14 @@ export function raycastVoxelWorld(
   world: VoxelGridReadonly,
   ray: Ray3D,
   options: VoxelRaycastOptions = {},
+  out?: MutableVoxelRaycastHit,
 ): VoxelRaycastHit | null {
   const { direction } = ray;
   if (!(Math.hypot(direction.x, direction.y, direction.z) > EPSILON)) {
     return null;
   }
 
-  const voxelHit = raycastOccupiedVoxel(world, ray);
+  const voxelHit = raycastOccupiedVoxel(world, ray, out);
   if (voxelHit) {
     return voxelHit;
   }
@@ -237,7 +288,7 @@ export function raycastVoxelWorld(
   if (!(options.allowPlaneFallback ?? true)) {
     return null;
   }
-  return intersectHorizontalPlane(world, ray, options.fallbackPlaneY ?? 0);
+  return intersectHorizontalPlane(world, ray, options.fallbackPlaneY ?? 0, out);
 }
 
 /**

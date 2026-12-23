@@ -1693,4 +1693,207 @@ describe("Buggy deep self-dug rut trapping", () => {
     expect(maxBermDrop).toBeLessThan(8);
     expect(bermBuggy.chassis.x).toBeGreaterThan(145);
   });
+
+  it("keeps wheel hubs smooth without vertical chatter or grounded flicker while sinking and driving across loose Sand", () => {
+    const runSandDrive = (throttle: number, steer: number) => {
+      const world = new VoxelWorld(512, 40, 180, 42, 32);
+      const surfaceY = 18;
+      for (let z = 0; z < world.depth; z += 1) {
+        for (let x = 0; x < world.width; x += 1) {
+          world.fillColumnRange(x, z, 0, surfaceY - 5, MaterialId.Earth);
+          world.fillColumnRange(x, z, surfaceY - 5, surfaceY + 1, MaterialId.Sand);
+        }
+      }
+      const start = { x: 80.5, y: surfaceY + 1, z: 90.5, heading: 0 };
+      const buggy = new Buggy(world, start);
+      const tracks = new WheelTracks(world);
+
+      const prevY = buggy.wheels.map((w) => w.y);
+      const prevDy = [0, 0, 0, 0];
+      let maxAbsDy = 0;
+      let bigSignReversals = 0;
+      let groundedFlips = 0;
+      let maxSink = 0;
+      const prevGrounded = buggy.wheels.map((w) => w.grounded);
+
+      for (let tick = 0; tick < 160; tick += 1) {
+        world.step(1 / 60);
+        buggy.step({ throttle, brake: 0, steer }, 1 / 60, tracks.onRoll);
+        if (tick > 10) {
+          for (let i = 0; i < buggy.wheels.length; i += 1) {
+            const wheel = buggy.wheels[i];
+            if (!wheel) continue;
+            const dy = wheel.y - (prevY[i] ?? wheel.y);
+            const absDy = Math.abs(dy);
+            if (absDy > maxAbsDy) maxAbsDy = absDy;
+            if (
+              tick > 11 &&
+              dy * (prevDy[i] ?? 0) < 0 &&
+              Math.min(absDy, Math.abs(prevDy[i] ?? 0)) > 0.25
+            ) {
+              bigSignReversals += 1;
+            }
+            if (wheel.grounded !== prevGrounded[i]) {
+              groundedFlips += 1;
+            }
+            const sink = surfaceY + 1 - wheel.contact.contactY;
+            if (sink > maxSink) maxSink = sink;
+            prevDy[i] = dy;
+          }
+        }
+        for (let i = 0; i < buggy.wheels.length; i += 1) {
+          const wheel = buggy.wheels[i];
+          if (!wheel) continue;
+          prevY[i] = wheel.y;
+          prevGrounded[i] = wheel.grounded;
+        }
+      }
+      return {
+        maxAbsDy,
+        bigSignReversals,
+        groundedFlips,
+        maxSink,
+        finalY: buggy.wheels.map((w) => w.y),
+      };
+    };
+
+    const straight = runSandDrive(0.65, 0);
+    const replay = runSandDrive(0.65, 0);
+    const turning = runSandDrive(0.55, 0.35);
+
+    // Smooth vertical hub tracking with zero >0.25-voxel sign-reversal jitter and zero grounded flicker.
+    expect(straight.maxAbsDy).toBeLessThan(0.5);
+    expect(straight.bigSignReversals).toBe(0);
+    expect(straight.groundedFlips).toBe(0);
+    expect(straight.maxSink).toBeGreaterThan(2.0);
+    expect(replay.finalY).toStrictEqual(straight.finalY);
+
+    expect(turning.maxAbsDy).toBeLessThan(0.5);
+    expect(turning.bigSignReversals).toBe(0);
+    expect(turning.groundedFlips).toBe(0);
+    expect(turning.maxSink).toBeGreaterThan(2.0);
+  });
+
+  it("escapes a tiny soft dirt crest at the rear axle and narrow belly ridge instead of getting high-centered, while hard Stone still resists", () => {
+    // 1. Pitched-up buggy with rear wheels in a dip behind a thin 3-voxel Grass/Earth crest
+    //    sticking up at the rear axle & rear tire face (matching real uneven terrain snagging).
+    const runRearAxleCrestEscape = (crestMat: MaterialId) => {
+      const world = new VoxelWorld(240, 32, 140, 909, 16);
+      // Base trough floor at y = 6 (surfaceTop = 7), gentle mound ahead for the front axle (y = 10..11).
+      for (let z = 0; z < world.depth; z += 1) {
+        for (let x = 0; x < world.width; x += 1) {
+          let topY = 6;
+          if (x >= 96 && x <= 145) {
+            const u = (x - 96) / 49;
+            topY = 6 + Math.round(Math.sin(u * Math.PI) * 4);
+          }
+          for (let y = 0; y <= topY; y += 1) {
+            world.set(x, y, z, y === topY ? MaterialId.Sand : MaterialId.Earth);
+          }
+        }
+      }
+      // Build a narrow 3-voxel-thick dirt crest right ahead of the rear axle/tires (x = 74..76)
+      // rising 7 voxels above the rear trough floor (above BUGGY_MAX_CLIMB_STEP = 5).
+      const crestXMin = 74;
+      const crestXMax = 76;
+      const crestTopY = 13;
+      const crestZMin = 52;
+      const crestZMax = 88;
+      for (let z = crestZMin; z <= crestZMax; z += 1) {
+        for (let x = crestXMin; x <= crestXMax; x += 1) {
+          for (let y = 7; y <= crestTopY; y += 1) {
+            world.set(x, y, z, y >= crestTopY - 1 ? crestMat : MaterialId.Earth);
+          }
+        }
+      }
+      // Settle loose sand bed briefly before spawning.
+      for (let i = 0; i < 60 && world.activeChunkCount > 0; i += 1) {
+        world.step(1 / 60);
+      }
+
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      // Rear axle at x ≈ 65, front axle at x ≈ 115 (sitting on the mound), crest at x = 74..76.
+      const buggy = new Buggy(world, { x: 90.5, y: 11, z: 70.5, heading: 0 });
+      const tracks = new WheelTracks(world);
+      const startX = buggy.chassis.x;
+
+      let crestInitialVoxels = 0;
+      for (let z = crestZMin; z <= crestZMax; z += 1) {
+        for (let x = crestXMin; x <= crestXMax; x += 1) {
+          crestInitialVoxels += Math.max(0, world.getSurfaceY(x, z) - 6);
+        }
+      }
+
+      for (let tick = 0; tick < 180; tick += 1) {
+        world.step(1 / 60);
+        buggy.step(FORWARD, 1 / 60, tracks.onRoll);
+        expectValidPose(buggy);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+
+      let crestRemainingVoxels = 0;
+      for (let z = crestZMin; z <= crestZMax; z += 1) {
+        for (let x = crestXMin; x <= crestXMax; x += 1) {
+          crestRemainingVoxels += Math.max(0, world.getSurfaceY(x, z) - 6);
+        }
+      }
+
+      return {
+        world,
+        travel: buggy.chassis.x - startX,
+        finalChassis: { ...buggy.chassis },
+        crushedVoxels: crestInitialVoxels - crestRemainingVoxels,
+      };
+    };
+
+    const grassA = runRearAxleCrestEscape(MaterialId.Grass);
+    const grassB = runRearAxleCrestEscape(MaterialId.Grass);
+    expect(grassA.travel).toBeGreaterThan(35);
+    expect(grassA.crushedVoxels).toBeGreaterThan(15);
+    expect(grassA.finalChassis).toStrictEqual(grassB.finalChassis);
+    expect(grassA.world.matchesWorld(grassB.world, true)).toBe(true);
+
+    // 2. Narrow 3-voxel-wide center spine under the belly: soft Grass fails in bearing shear
+    //    instead of upholding the buggy, whereas solid Stone resists and carries higher belly load.
+    const runNarrowSpine = (spineMat: MaterialId) => {
+      const world = flatWorld(MaterialId.Stone, 220, 24, 140);
+      fillBox(world, 0, world.width - 1, 1, 5, 0, world.depth - 1, MaterialId.Earth);
+      // Narrow 3-voxel-wide spine along the centerline (hits only nr = 0 -> underbodyContact ≈ 0.33).
+      fillBox(world, 55, 115, 6, 12, 69, 71, spineMat);
+      const buggy = new Buggy(world, { x: 80.5, y: 12, z: 70.5, heading: 0 });
+      const tracks = new WheelTracks(world);
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      let peakBellyLoad = 0;
+      for (let tick = 0; tick < 45; tick += 1) {
+        world.step(1 / 60);
+        buggy.step(IDLE, 1 / 60, tracks.onRoll);
+        peakBellyLoad = Math.max(peakBellyLoad, buggy.suspension.bellyLoad);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+      const startX = buggy.chassis.x;
+      for (let tick = 0; tick < 120; tick += 1) {
+        world.step(1 / 60);
+        buggy.step(FORWARD, 1 / 60, tracks.onRoll);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+      return {
+        peakBellyLoad,
+        travel: buggy.chassis.x - startX,
+        stoneIntact: world.get(80, 12, 70) === MaterialId.Stone,
+      };
+    };
+
+    const softSpine = runNarrowSpine(MaterialId.Grass);
+    const stoneSpine = runNarrowSpine(MaterialId.Stone);
+    expect(softSpine.peakBellyLoad).toBeLessThan(0.35);
+    expect(softSpine.travel).toBeGreaterThan(40);
+    expect(stoneSpine.peakBellyLoad).toBeGreaterThan(softSpine.peakBellyLoad + 0.15);
+    expect(stoneSpine.stoneIntact).toBe(true);
+  });
 });

@@ -10,7 +10,11 @@ import type { HullContactPoint } from "./buggySuspension.ts";
 import { BuggyTuning } from "./buggyTuning.ts";
 import { MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
-import { findSupportSurfaceY, type TerrainReadTarget } from "./voxelTypes.ts";
+import {
+  findSupportSurface,
+  type SupportSurfaceHit,
+  type TerrainReadTarget,
+} from "./voxelTypes.ts";
 
 /** Scale-true compact tracked skid-steer loader constants (`20 vx = 1 m`). */
 export const SKID_STEER_TRACK_LENGTH = 36;
@@ -87,6 +91,10 @@ export const SKID_STEER_VEHICLE_SPEC: VehicleSpec = {
   driveMode: "skid",
   skidMaxSpeed: MAX_DRIVE_SPEED,
   skidMaxYawRate: MAX_YAW_RATE,
+  rollPitchInertiaScale: 2.8,
+  springScale: 1.35,
+  dampingScale: 1.65,
+  groundCrushScale: 1.85,
 };
 
 export interface SkidSteerCommand extends Omit<DrivingCommand, "brake"> {
@@ -136,6 +144,10 @@ export interface SkidSteerBucketPose {
   supportingNose: boolean;
   /** Normalized upward hydraulic load carried by the bucket in `[0, 1]`. */
   liftLoad: number;
+  /** Normalized weight of world dirt resting on top of / inside the bucket floor in `[0, 1]`. */
+  overburdenLoad: number;
+  /** Normalized clamping/anchor load in `[0, 1]` when dirt above and subsoil below squeeze the bucket. */
+  anchorLoad: number;
   /** Number of voxels currently held inside the scoop. */
   cargoCount: number;
   /** Maximum voxel cargo capacity of the scoop. */
@@ -197,11 +209,17 @@ export class SkidSteer extends Buggy {
     SKID_STEER_CARGO_GRID_X * SKID_STEER_CARGO_GRID_Z,
   );
   private readonly cargoColMaxHeights = buildBucketCargoMaxHeights();
+  private readonly bestGxForZ = new Int8Array(SKID_STEER_CARGO_GRID_Z);
+  private readonly bestScoreForZ = new Float64Array(SKID_STEER_CARGO_GRID_Z);
   private autoLeveling = false;
   private cargoColorSumR = 0;
   private cargoColorSumG = 0;
   private cargoColorSumB = 0;
   private readonly bucketVecScratch = { x: 0, y: 0, z: 0 };
+  private readonly bucketSupportScratch: SupportSurfaceHit = {
+    cellY: -1,
+    material: MaterialId.Empty,
+  };
   private readonly edgeLeftSamples = new Float32Array(4);
   private readonly edgeRightSamples = new Float32Array(4);
   private readonly heelLeftSamples = new Float32Array(4);
@@ -238,19 +256,43 @@ export class SkidSteer extends Buggy {
       groundHardness: 0,
       supportingNose: false,
       liftLoad: 0,
+      overburdenLoad: 0,
+      anchorLoad: 0,
       cargoCount: 0,
       cargoCapacity: SKID_STEER_BUCKET_CAPACITY,
       cargoColorR: 130,
       cargoColorG: 100,
       cargoColorB: 72,
     };
+    for (let gz = 0; gz < SKID_STEER_CARGO_GRID_Z; gz += 1) {
+      this.recomputeCargoZSlice(gz);
+    }
     this.updateBucketKinematics();
-    this.syncBucketAuxContacts(false);
+    this.syncBucketAuxContacts();
   }
 
   /** Alias for the 4 shared track contact stations (`FL, FR, RL, RR`). */
   get tracks() {
     return this.wheels;
+  }
+
+  private recomputeCargoZSlice(gz: number): void {
+    let bestGx = -1;
+    let bestBase = Number.POSITIVE_INFINITY;
+    for (let gx = 0; gx < SKID_STEER_CARGO_GRID_X; gx += 1) {
+      const idx = gx * SKID_STEER_CARGO_GRID_Z + gz;
+      const h = this.cargoColHeights[idx] ?? 0;
+      const maxH = this.cargoColMaxHeights[idx] ?? 0;
+      if (h >= maxH) continue;
+      const jitter = ((gx * 37 + gz * 17 + h * 13) & 7) * 0.08;
+      const base = h * 2.15 + gx * 0.52 + jitter;
+      if (base < bestBase) {
+        bestBase = base;
+        bestGx = gx;
+      }
+    }
+    this.bestGxForZ[gz] = bestGx;
+    this.bestScoreForZ[gz] = bestBase;
   }
 
   /**
@@ -270,26 +312,19 @@ export class SkidSteer extends Buggy {
     );
     let bestGx = -1;
     let bestGz = -1;
-    let bestGy = 0;
     let bestScore = Number.POSITIVE_INFINITY;
 
-    for (let gx = 0; gx < SKID_STEER_CARGO_GRID_X; gx += 1) {
-      const rowOff = gx * SKID_STEER_CARGO_GRID_Z;
-      for (let gz = 0; gz < SKID_STEER_CARGO_GRID_Z; gz += 1) {
-        const idx = rowOff + gz;
-        const h = this.cargoColHeights[idx] ?? 0;
-        const maxH = this.cargoColMaxHeights[idx] ?? 0;
-        if (h >= maxH) continue;
-        // Favor packing against the floor/back wall near the incoming `targetGz`, spilling
-        // naturally sideways & forward as columns rise (organic angle-of-repose voxel heap).
-        const jitter = ((gx * 37 + gz * 17 + count * 13) & 7) * 0.08;
-        const score = h * 2.15 + gx * 0.52 + Math.abs(gz - targetGz) * 0.65 + jitter;
-        if (score < bestScore) {
-          bestScore = score;
-          bestGx = gx;
-          bestGz = gz;
-          bestGy = h;
-        }
+    for (let gz = 0; gz < SKID_STEER_CARGO_GRID_Z; gz += 1) {
+      const gx = this.bestGxForZ[gz] ?? -1;
+      if (gx < 0) continue;
+      // Favor packing against the floor/back wall near the incoming `targetGz`, spilling
+      // naturally sideways & forward as columns rise (organic angle-of-repose voxel heap).
+      const score =
+        (this.bestScoreForZ[gz] ?? Number.POSITIVE_INFINITY) + Math.abs(gz - targetGz) * 0.65;
+      if (score < bestScore || (score === bestScore && gx < bestGx)) {
+        bestScore = score;
+        bestGx = gx;
+        bestGz = gz;
       }
     }
 
@@ -298,7 +333,9 @@ export class SkidSteer extends Buggy {
     }
 
     const cellIdx = bestGx * SKID_STEER_CARGO_GRID_Z + bestGz;
+    const bestGy = this.cargoColHeights[cellIdx] ?? 0;
     this.cargoColHeights[cellIdx] = bestGy + 1;
+    this.recomputeCargoZSlice(bestGz);
     this.cargoMaterials[count] = material;
     this.cargoShades[count] = shade;
     this.cargoCellX[count] = bestGx;
@@ -331,6 +368,7 @@ export class SkidSteer extends Buggy {
     const curH = this.cargoColHeights[cellIdx] ?? 0;
     if (curH > 0) {
       this.cargoColHeights[cellIdx] = curH - 1;
+      this.recomputeCargoZSlice(gz);
     }
     this.bucket.cargoCount = next;
     this.cargoRevision += 1;
@@ -347,6 +385,30 @@ export class SkidSteer extends Buggy {
     return true;
   }
 
+  /**
+   * Test whether bucket-local coordinate `(bX, bY, bZ)` intersects the discrete cargo pile
+   * currently carried inside the scoop (`O(1)`, zero allocations).
+   */
+  hasCargoAt(bX: number, bY: number, bZ: number): boolean {
+    if (this.bucket.cargoCount <= 0) {
+      return false;
+    }
+    const gx = Math.floor(bX - SKID_STEER_CARGO_ORIGIN_X + 0.5);
+    if (gx < 0 || gx >= SKID_STEER_CARGO_GRID_X) {
+      return false;
+    }
+    const gz = Math.floor(bZ - SKID_STEER_CARGO_ORIGIN_Z + 0.5);
+    if (gz < 0 || gz >= SKID_STEER_CARGO_GRID_Z) {
+      return false;
+    }
+    const gy = Math.floor(bY - SKID_STEER_CARGO_ORIGIN_Y + 0.5);
+    if (gy < 0) {
+      return false;
+    }
+    const colH = this.cargoColHeights[gx * SKID_STEER_CARGO_GRID_Z + gz] ?? 0;
+    return gy < colH;
+  }
+
   /** Transform a chassis-local point `(lx, ly, lz)` into world offset from chassis origin. */
   rotateLocalToWorld(
     lx: number,
@@ -358,11 +420,16 @@ export class SkidSteer extends Buggy {
   }
 
   /**
-   * Apply smooth horizontal carving/plowing resistance from the loader bucket biting into terrain.
-   * Scales translational velocity gently without reversing direction or clobbering steering yaw.
+   * Apply smooth horizontal carving/plowing resistance from the loader bucket biting into terrain
+   * or being anchored/squeezed between overburden dirt above and subsoil below.
+   * Optionally damps yaw rotation (`yawDragFactor`) when buried deep in a heavy mound.
    */
-  applyBucketResistance(dragFactor: number): void {
-    const drag = clamp(dragFactor, 0, 0.35);
+  applyBucketResistance(dragFactor: number, yawDragFactor = 0): void {
+    const drag = clamp(dragFactor, 0, 0.7);
+    const yawDrag = clamp(yawDragFactor, 0, 0.6);
+    if (yawDrag > 1e-6) {
+      this.suspension.wy *= 1 - yawDrag;
+    }
     if (drag <= 1e-6) {
       return;
     }
@@ -379,6 +446,8 @@ export class SkidSteer extends Buggy {
       this.speed = nextSpeed;
       this.suspension.vx = prevVx;
       this.suspension.vz = prevVz;
+    } else {
+      this.speed = 0;
     }
   }
 
@@ -399,9 +468,10 @@ export class SkidSteer extends Buggy {
     const tiltInput = clamp(command.bucketTilt ?? 0, -1, 1);
 
     // 1. Articulate hydraulic boom & bucket tilt (with one-tap auto-level and soft level detent).
-    const prevBoom = this.bucket.boomAngle;
+    //    Heavy overburden resting on top of a buried bucket strains upward hydraulic lift realistically.
+    const liftStrain = boomInput > 0 ? 1 - clamp(this.bucket.overburdenLoad, 0, 1) * 0.55 : 1;
     this.bucket.boomAngle = clamp(
-      this.bucket.boomAngle + boomInput * BOOM_SPEED * dt,
+      this.bucket.boomAngle + boomInput * BOOM_SPEED * liftStrain * dt,
       SKID_STEER_BOOM_MIN,
       SKID_STEER_BOOM_MAX,
     );
@@ -447,8 +517,16 @@ export class SkidSteer extends Buggy {
 
     // 2. Sample bucket ground contacts & feed hydraulic support into shared `BuggySuspension.auxContacts`.
     this.updateBucketKinematics();
-    const loweringBoom = boomInput < -0.05 || this.bucket.boomAngle < prevBoom - 1e-4;
-    this.syncBucketAuxContacts(loweringBoom);
+    this.syncBucketAuxContacts();
+
+    const preEdgeX = this.bucket.edgeWorldX;
+    const preEdgeY = this.bucket.edgeWorldY;
+    const preEdgeZ = this.bucket.edgeWorldZ;
+    const preHeelX = this.bucket.heelWorldX;
+    const preHeelY = this.bucket.heelWorldY;
+    const preHeelZ = this.bucket.heelWorldZ;
+    const preOverburden = this.bucket.overburdenLoad;
+    const preCargoCount = this.bucket.cargoCount;
 
     // 3. Step the shared 3D rigid-body vehicle, terrain contacts, wall impacts, and WheelTracks!
     const norm = this.normalizedCommandScratch;
@@ -462,11 +540,20 @@ export class SkidSteer extends Buggy {
     this.updateBucketKinematics();
     if (dt > 0 && onBucketTerrain?.(this, command, dt)) {
       this.updateContacts(true, 0);
-      this.syncBucketAuxContacts(loweringBoom);
+      this.syncBucketAuxContacts();
       this.suspension.enforceBumpStops(this, this.spec.rideHeight);
       this.updateBucketKinematics();
-    } else {
-      this.syncBucketAuxContacts(loweringBoom);
+    } else if (
+      Math.abs(this.bucket.edgeWorldX - preEdgeX) > 1e-6 ||
+      Math.abs(this.bucket.edgeWorldY - preEdgeY) > 1e-6 ||
+      Math.abs(this.bucket.edgeWorldZ - preEdgeZ) > 1e-6 ||
+      Math.abs(this.bucket.heelWorldX - preHeelX) > 1e-6 ||
+      Math.abs(this.bucket.heelWorldY - preHeelY) > 1e-6 ||
+      Math.abs(this.bucket.heelWorldZ - preHeelZ) > 1e-6 ||
+      this.bucket.overburdenLoad !== preOverburden ||
+      this.bucket.cargoCount !== preCargoCount
+    ) {
+      this.syncBucketAuxContacts();
     }
 
     // 5. Derive live belt scroll from actual left & right track station rolling speeds!
@@ -545,15 +632,16 @@ export class SkidSteer extends Buggy {
   }
 
   /**
-   * Sample terrain beneath the left & right halves of the loader scoop and populate
-   * `this.suspension.auxContacts` so the shared 3D rigid-body solver naturally lifts the nose
-   * when pressing the scoop down onto solid ground, bedrock, or an elevated ramp.
+   * Sample terrain strictly BENEATH the left & right halves of the loader scoop underside and
+   * populate `this.suspension.auxContacts` (upward support ONLY from unyielding stone/bedrock/ramps)
+   * and `this.suspension.auxDownLoad` (downward anchoring weight from overburden & cargo resting
+   * ABOVE the steel floor plate).
    *
-   * Evaluates cutting edge and rear heel against their own world heights independently and filters
-   * isolated 1-voxel clod spikes (2nd-highest of 4 samples per side) so single fallen dirt voxels
-   * never jerk the skid-steer upward.
+   * Separating what is BELOW the steel floor from what sits ABOVE/INSIDE it prevents buried dirt
+   * from falsely jacking the skid-steer nose into a wheelie while still lifting crisply off stone
+   * ramps and bedrock.
    */
-  private syncBucketAuxContacts(loweringBoom: boolean): void {
+  private syncBucketAuxContacts(): void {
     const b = this.bucket;
     const halfW = SKID_STEER_BUCKET_WIDTH * 0.44;
     const samplesPerSide = 4;
@@ -571,7 +659,6 @@ export class SkidSteer extends Buggy {
     for (let row = 0; row < 2; row += 1) {
       const lx = row === 0 ? b.edgeLocalX : b.heelLocalX;
       const ly = row === 0 ? b.edgeLocalY : b.heelLocalY;
-      const rowWorldY = row === 0 ? b.edgeWorldY : b.heelWorldY;
       for (let side = 0; side < 2; side += 1) {
         const zStart = side === 0 ? -halfW : 2;
         const zEnd = side === 0 ? -2 : halfW;
@@ -579,47 +666,85 @@ export class SkidSteer extends Buggy {
           const lz = zStart + (i / (samplesPerSide - 1)) * (zEnd - zStart);
           this.rotateLocalToWorld(lx, ly, lz, this.bucketVecScratch);
           const ix = Math.floor(this.chassis.x + this.bucketVecScratch.x);
+          const sampleWorldY = this.chassis.y + this.bucketVecScratch.y;
           const iz = Math.floor(this.chassis.z + this.bucketVecScratch.z);
-          const cellY = findSupportSurfaceY(this.terrain, ix, iz);
-          if (cellY < 0) continue;
-          const topY = cellY + 1;
-          const mat = this.terrain.get(ix, cellY, iz);
-          if (mat === MaterialId.Empty || MATERIALS[mat].phase === "liquid") continue;
-          const hardness = MATERIALS[mat].hardness;
-          // On hard ground/ramps, ignore only ceilings high above the chassis. On soft soil,
-          // clamp tall dirt walls above the cutting teeth instead of dropping the floor to -Infinity
-          // so ground contact never vanishes and snaps back while digging.
+
+          // 1. Check hard unyielding stone/ramps/bedrock: either rising up to meet the descending
+          //    bucket (ramps) or directly beneath the steel floor underside (subsoil bedrock).
+          let hardTopY = Number.NEGATIVE_INFINITY;
+          let hardValue = 0;
+
+          const skyY = findSupportSurface(this.terrain, ix, iz, this.bucketSupportScratch);
+          if (skyY < 0) continue;
+
+          const skyMat = this.bucketSupportScratch.material;
+          const skyHard =
+            skyMat !== MaterialId.Empty && MATERIALS[skyMat].phase !== "liquid"
+              ? MATERIALS[skyMat].hardness
+              : 0;
           if (
-            hardness >= HARDNESS_LIFT_THRESHOLD &&
-            topY > Math.max(this.chassis.y + 4, rowWorldY + 14)
+            skyHard >= HARDNESS_LIFT_THRESHOLD &&
+            skyY + 1 <= Math.max(this.chassis.y + 4, sampleWorldY + 14)
           ) {
+            hardTopY = skyY + 1;
+            hardValue = skyHard;
+          }
+
+          // Also probe downward from just above the steel floor underside so soft overburden
+          // sitting ON TOP of the bucket never hides solid bedrock directly underneath!
+          // Skip when the bucket sample is raised in the air above the column surface.
+          if (!Number.isFinite(hardTopY) && sampleWorldY - 1 <= skyY) {
+            const probeTop = Math.min(skyY, Math.floor(sampleWorldY + 0.5));
+            const probeMin = Math.max(0, probeTop - 3);
+            for (let py = probeTop; py >= probeMin; py -= 1) {
+              const pMat = this.terrain.get(ix, py, iz);
+              if (pMat === MaterialId.Empty || MATERIALS[pMat].phase === "liquid") continue;
+              const pHard = MATERIALS[pMat].hardness;
+              if (pHard >= HARDNESS_LIFT_THRESHOLD) {
+                hardTopY = py + 1;
+                hardValue = pHard;
+              }
+              break;
+            }
+          }
+
+          // When curled steeply upward (`worldPitch > 0.45`, teeth pointed skyward — NOT digging),
+          // the broad closed rear heel (`row === 1`) skis along firm ground below track grade instead
+          // of sinking straight through the earth — while digging with the cutting edge never wheelies!
+          if (!Number.isFinite(hardTopY) && row === 1 && b.worldPitch > 0.45) {
+            const trackGradeY = this.chassis.y - SKID_STEER_RIDE_HEIGHT;
+            if (skyHard >= 0.25 && skyY + 1 <= trackGradeY + 0.5) {
+              hardTopY = Math.min(skyY + 1, trackGradeY + 0.25);
+              hardValue = skyHard;
+            }
+          }
+
+          if (!Number.isFinite(hardTopY)) {
             continue;
           }
-          const effectiveTopY =
-            hardness >= HARDNESS_LIFT_THRESHOLD ? topY : Math.min(topY, rowWorldY + 3.5);
 
           if (row === 0) {
             if (side === 0) {
-              this.edgeLeftSamples[edgeLeftCount] = effectiveTopY;
+              this.edgeLeftSamples[edgeLeftCount] = hardTopY;
               edgeLeftCount += 1;
             } else {
-              this.edgeRightSamples[edgeRightCount] = effectiveTopY;
+              this.edgeRightSamples[edgeRightCount] = hardTopY;
               edgeRightCount += 1;
             }
-            if (effectiveTopY >= rowWorldY - 1.5) {
-              edgeHardSum += hardness;
+            if (hardTopY >= sampleWorldY - 1.5) {
+              edgeHardSum += hardValue;
               edgeHits += 1;
             }
           } else {
             if (side === 0) {
-              this.heelLeftSamples[heelLeftCount] = effectiveTopY;
+              this.heelLeftSamples[heelLeftCount] = hardTopY;
               heelLeftCount += 1;
             } else {
-              this.heelRightSamples[heelRightCount] = effectiveTopY;
+              this.heelRightSamples[heelRightCount] = hardTopY;
               heelRightCount += 1;
             }
-            if (effectiveTopY >= rowWorldY - 1.5) {
-              heelHardSum += hardness;
+            if (hardTopY >= sampleWorldY - 1.5) {
+              heelHardSum += hardValue;
               heelHits += 1;
             }
           }
@@ -632,8 +757,8 @@ export class SkidSteer extends Buggy {
     const heelLeftMax = robustSupportHeight(this.heelLeftSamples, heelLeftCount);
     const heelRightMax = robustSupportHeight(this.heelRightSamples, heelRightCount);
 
-    // Choose whichever contact line (cutting edge vs rear heel) has the deeper actual terrain
-    // penetration relative to its own world elevation (falling back to the lower line in air).
+    // Choose whichever contact line (cutting edge vs rear heel) has the deeper actual penetration
+    // against unyielding hard ground/ramps relative to its own world elevation.
     const edgeMax = Math.max(edgeLeftMax, edgeRightMax);
     const heelMax = Math.max(heelLeftMax, heelRightMax);
     const edgePen = Number.isFinite(edgeMax) ? edgeMax - b.edgeWorldY : Number.NEGATIVE_INFINITY;
@@ -652,20 +777,16 @@ export class SkidSteer extends Buggy {
     b.groundY = overallMax;
     b.groundHardness = hitCount > 0 ? hardSum / hitCount : 0;
 
-    // Continuous normalized hydraulic compliance in `[0, 1]` (zero binary switches!):
-    // - On hard ground / stone / ramps (`hardness >= 0.65`), full solid hydraulic support (`1.0`).
-    // - On soft soil, smoothly ramps reaction only when pushed below track grade or actively
-    //   pressing the boom down — so scooping at grade slices smoothly with zero chatter!
-    const depthBelowTracks = -SKID_STEER_RIDE_HEIGHT - supportLocalY;
+    // Hard ground/stone/bedrock/ramps exert full upward hydraulic lift (`1.0`).
+    // Soft soil NEVER lifts the nose while digging — only the broad closed heel when curled skyward
+    // (`worldPitch > 0.45`) receives gentle ground-skimming support.
     let stiffness = 0;
     if (Number.isFinite(overallMax)) {
       if (b.groundHardness >= HARDNESS_LIFT_THRESHOLD) {
         stiffness = 1.0;
-      } else {
-        const pushBlend = clamp((depthBelowTracks - 0.8) / 2.6, 0, 1);
-        const pressBoost = loweringBoom ? clamp((depthBelowTracks + 0.6) / 2.2, 0, 0.75) : 0;
-        const soilFirmness = 0.5 + b.groundHardness * 0.5;
-        stiffness = clamp(Math.max(pushBlend * 0.9, pressBoost) * soilFirmness, 0, 0.9);
+      } else if (!useEdge && b.worldPitch > 0.45) {
+        const depthBelowTracks = -SKID_STEER_RIDE_HEIGHT - supportLocalY;
+        stiffness = clamp(((depthBelowTracks - 0.8) / 2.2) * 0.7, 0, 0.7);
       }
     }
     const canLift = stiffness > 0.04;
@@ -685,6 +806,15 @@ export class SkidSteer extends Buggy {
     auxR.groundY = rightMax;
     auxR.active = canLift && Number.isFinite(rightMax);
     auxR.stiffnessScale = stiffness;
+
+    // Apply real downward anchoring weight from overburden dirt resting ABOVE the steel floor
+    // plus carried cargo inside the scoop so buried mounds plant the nose firmly onto the ground.
+    const cargoRatio = b.cargoCount / Math.max(1, b.cargoCapacity);
+    const downWeight = clamp(b.overburdenLoad * 0.34 + cargoRatio * 0.08, 0, 0.42);
+    this.suspension.auxDownLoad.localX = (b.heelLocalX + b.edgeLocalX) * 0.5;
+    this.suspension.auxDownLoad.localY = (b.heelLocalY + b.edgeLocalY) * 0.5;
+    this.suspension.auxDownLoad.localZ = 0;
+    this.suspension.auxDownLoad.weightRatio = downWeight;
   }
 
   private refreshCargoColor(): void {

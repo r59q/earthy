@@ -1,5 +1,10 @@
 import { FixedTimestepLoop, type LoopStats } from "../engine/loop.ts";
 import {
+  LIGHTING_PRESET_LABELS,
+  LIGHTING_PRESET_ORDER,
+  type LightingPresetId,
+} from "../render/studioEnvironment.ts";
+import {
   getDevicePixelRatio,
   type MutableRay3D,
   type TerrainStyle,
@@ -10,8 +15,18 @@ import {
 import type { Buggy } from "../sim/buggy.ts";
 import type { CourseBallSystem } from "../sim/courseBalls.ts";
 import type { CoursePropSystem } from "../sim/courseProps.ts";
+import {
+  type CraterMapLayout,
+  DEFAULT_CRATER_MAP_CHUNK_SIZE,
+  DEFAULT_CRATER_MAP_DEPTH,
+  DEFAULT_CRATER_MAP_HEIGHT,
+  DEFAULT_CRATER_MAP_WIDTH,
+} from "../sim/craterMap.ts";
+import type { CraterObjectiveState, CraterObjectiveTracker } from "../sim/craterObjective.ts";
+import type { Excavator } from "../sim/excavator.ts";
 import { BRUSH_MATERIALS, isMobileMaterial, MaterialId } from "../sim/materials.ts";
 import { clamp } from "../sim/math.ts";
+import type { PlayerCharacter } from "../sim/player.ts";
 import type { SkidSteer } from "../sim/skidSteer.ts";
 import {
   DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
@@ -32,6 +47,7 @@ import { EngineSound } from "./engineSound.ts";
 import {
   type BuggyFactory,
   DriveGameMode,
+  type DriveMapId,
   type DriveTelemetry,
   type DriveVehicleId,
   type GameMode,
@@ -40,8 +56,10 @@ import {
   type GameModeId,
   type ResolvedWorldSizeConfig,
   SandboxGameMode,
+  VEHICLE_LABELS,
 } from "./gameMode.ts";
 import {
+  type MutableVoxelRaycastHit,
   raycastVoxelWorld,
   resolveBrushTarget,
   type VoxelCoord,
@@ -50,15 +68,21 @@ import {
 
 export type {
   BuggyFactory,
+  CraterMapLayout,
+  CraterObjectiveState,
+  DriveMapId,
   DriveTelemetry,
   DriveVehicleId,
   GameModeCapabilities,
   GameModeId,
+  LightingPresetId,
   TerrainStyle,
 };
+export { LIGHTING_PRESET_LABELS, VEHICLE_LABELS };
 
 export interface GameHudSnapshot {
   mode: GameModeId;
+  driveMap: DriveMapId;
   capabilities: GameModeCapabilities;
   fps: number;
   activeParticles: number;
@@ -69,6 +93,7 @@ export interface GameHudSnapshot {
   material: MaterialId;
   brushRadius: number;
   terrainStyle: TerrainStyle;
+  lightingPreset: LightingPresetId;
   drive: DriveTelemetry | null;
   rendererFallback: string | null;
 }
@@ -89,8 +114,14 @@ export interface EarthyGameOptions {
   depth?: number;
   /** Optional initial game mode on startup (defaults to `"sandbox"`). */
   initialMode?: GameModeId;
+  /** Optional initial Drive map on startup (defaults to `"proving-ground"`). */
+  initialDriveMap?: DriveMapId;
+  /** Optional initial terrain meshing/shading style (`"smooth"` or `"blocky"`). */
+  terrainStyle?: TerrainStyle;
   /** Optional dimensions for the Drive buggy scene (defaults to the expanded course unless sandbox dimensions are customized). */
   driveWorld?: WorldSizeConfig;
+  /** Optional dimensions for the Crater Escape map (defaults to the large 1536×224×1536 crater world). */
+  craterWorld?: WorldSizeConfig;
   seed?: number;
   stepHz?: number;
   /** Optional injected 3D renderer (decouples headless tests from WebGL). */
@@ -146,10 +177,23 @@ export class EarthyGame {
     radius: DEFAULT_BRUSH_RADIUS,
     material: MaterialId.Sand as MaterialId,
   };
+  private readonly raycastHitScratch: MutableVoxelRaycastHit = {
+    voxel: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 0, z: 0 },
+    adjacent: { x: 0, y: 0, z: 0 },
+    distance: 0,
+    kind: "voxel",
+  };
+  private readonly lastStrokeCoordScratch = { x: 0, y: 0, z: 0 };
+  private hasLastStrokeTarget = false;
+  private hoverPreviewDirty = false;
+  private pausedPaintHudDirty = false;
 
   private selectedMaterial: MaterialId = MaterialId.Sand;
   private brushRadius = DEFAULT_BRUSH_RADIUS;
   private activeTerrainStyle: TerrainStyle = "smooth";
+  private activeLightingPreset: LightingPresetId = "daylight";
+  private prevSandboxClods = 0;
   private interactionMode: InteractionMode = "none";
   private activePointerId: number | null = null;
   private pointerHovering = false;
@@ -157,7 +201,6 @@ export class EarthyGame {
   private hoverClientY = 0;
   private lastPointerX = 0;
   private lastPointerY = 0;
-  private lastStrokeTarget: VoxelCoord | null = null;
   private lastStrokeKind: VoxelRaycastHit["kind"] | null = null;
   private lastHudPushMs = 0;
   private fallbackNotified = false;
@@ -201,6 +244,20 @@ export class EarthyGame {
             chunkSize: DEFAULT_DRIVING_COURSE_CHUNK_SIZE,
           };
 
+    const craterWorldConfig: ResolvedWorldSizeConfig = options.craterWorld
+      ? {
+          width: options.craterWorld.width,
+          height: options.craterWorld.height,
+          depth: options.craterWorld.depth,
+          chunkSize: options.craterWorld.chunkSize ?? DEFAULT_CRATER_MAP_CHUNK_SIZE,
+        }
+      : {
+          width: DEFAULT_CRATER_MAP_WIDTH,
+          height: DEFAULT_CRATER_MAP_HEIGHT,
+          depth: DEFAULT_CRATER_MAP_DEPTH,
+          chunkSize: DEFAULT_CRATER_MAP_CHUNK_SIZE,
+        };
+
     if (options.onHudUpdate) {
       this.onHudUpdate = options.onHudUpdate;
     }
@@ -212,6 +269,9 @@ export class EarthyGame {
       dpr: getDevicePixelRatio(),
       onFallback: (reason) => this.notifyRendererFallback(reason),
     };
+    if (options.terrainStyle !== undefined) {
+      rendererOptions.terrainStyle = options.terrainStyle;
+    }
     const initialSize = this.measureCanvasCssSize();
     if (initialSize) {
       rendererOptions.width = initialSize.width;
@@ -230,11 +290,19 @@ export class EarthyGame {
       this.notifyRendererFallback(this.renderer.fallbackReason ?? DEFAULT_FALLBACK_REASON);
     }
     this.activeTerrainStyle = this.renderer.getTerrainStyle?.() ?? "smooth";
+    this.activeLightingPreset = this.renderer.getLightingPreset?.() ?? "daylight";
 
     this.camera = new OrbitCameraController(this.sandboxWorld);
     this.modes = {
       sandbox: new SandboxGameMode(this.sandboxWorld),
-      drive: new DriveGameMode(this.sandboxWorld, driveWorldConfig, options.createBuggy),
+      drive: new DriveGameMode(
+        this.sandboxWorld,
+        driveWorldConfig,
+        options.createBuggy,
+        undefined,
+        craterWorldConfig,
+        options.initialDriveMap ?? "proving-ground",
+      ),
     };
     this.modeContext = {
       renderer: this.renderer,
@@ -259,6 +327,7 @@ export class EarthyGame {
     this.activeMode = this.modes[initialMode];
     const worldBeforeEnter = this.activeWorld;
     this.activeMode.enter(this.modeContext);
+    this.renderer.setBuildPlateVisible?.(this.activeMode.capabilities.brush);
     if (this.activeWorld === worldBeforeEnter) {
       this.renderer.frameWorld(this.activeWorld);
     }
@@ -362,6 +431,29 @@ export class EarthyGame {
     return this.activeTerrainStyle;
   }
 
+  get lightingPreset(): LightingPresetId {
+    return this.activeLightingPreset;
+  }
+
+  setLightingPreset(preset: LightingPresetId): void {
+    if (this.disposed || this.activeLightingPreset === preset) {
+      return;
+    }
+    this.activeLightingPreset = preset;
+    this.renderer.setLightingPreset?.(preset);
+    if (this.loop.isPaused) {
+      this.renderer.render(this.world, 1);
+    }
+    this.emitHudSnapshot(0, true);
+  }
+
+  cycleLightingPreset(): LightingPresetId {
+    const idx = LIGHTING_PRESET_ORDER.indexOf(this.activeLightingPreset);
+    const next = LIGHTING_PRESET_ORDER[(idx + 1) % LIGHTING_PRESET_ORDER.length] ?? "daylight";
+    this.setLightingPreset(next);
+    return this.activeLightingPreset;
+  }
+
   togglePaused(): boolean {
     if (this.disposed) {
       return this.loop.isPaused;
@@ -386,8 +478,24 @@ export class EarthyGame {
     return this.activeMode.id;
   }
 
+  get driveMap(): DriveMapId {
+    return this.modes.drive.mapId;
+  }
+
+  get craterLayout(): CraterMapLayout | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.craterLayout : null;
+  }
+
+  get craterObjective(): CraterObjectiveTracker | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.craterObjective : null;
+  }
+
   get modeCapabilities(): GameModeCapabilities {
     return this.activeMode.capabilities;
+  }
+
+  get player(): PlayerCharacter | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.player : null;
   }
 
   get buggy(): Buggy | null {
@@ -398,28 +506,49 @@ export class EarthyGame {
     return this.activeMode.id === "drive" ? this.modes.drive.skidSteer : null;
   }
 
-  get vehicle(): DriveVehicleId {
-    return this.modes.drive.vehicle;
+  get excavator(): Excavator | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.excavator : null;
   }
 
-  setVehicle(vehicleId: DriveVehicleId): void {
-    if (this.disposed) {
-      return;
-    }
-    this.modes.drive.setVehicle(this.modeContext, vehicleId);
-    if (this.activeMode.id === "drive") {
-      this.refreshSceneAfterWorldChange(false);
-    }
+  get mountedVehicle(): DriveVehicleId | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.mountedVehicle : null;
   }
 
-  toggleVehicle(): void {
-    if (this.disposed) {
-      return;
+  get nearbyVehicle(): DriveVehicleId | null {
+    return this.activeMode.id === "drive" ? this.modes.drive.nearbyVehicle : null;
+  }
+
+  enterVehicle(vehicleId?: DriveVehicleId, immediateCamera = false): boolean {
+    if (this.disposed || this.activeMode.id !== "drive") {
+      return false;
     }
-    this.modes.drive.toggleVehicle(this.modeContext);
-    if (this.activeMode.id === "drive") {
+    const entered = this.modes.drive.enterVehicle(this.modeContext, vehicleId, immediateCamera);
+    if (entered) {
       this.refreshSceneAfterWorldChange(false);
     }
+    return entered;
+  }
+
+  exitVehicle(immediateCamera = false): boolean {
+    if (this.disposed || this.activeMode.id !== "drive") {
+      return false;
+    }
+    const exited = this.modes.drive.exitVehicle(this.modeContext, immediateCamera);
+    if (exited) {
+      this.refreshSceneAfterWorldChange(false);
+    }
+    return exited;
+  }
+
+  toggleVehicleMount(immediateCamera = false): boolean {
+    if (this.disposed || this.activeMode.id !== "drive") {
+      return false;
+    }
+    const changed = this.modes.drive.toggleVehicleMount(this.modeContext, immediateCamera);
+    if (changed) {
+      this.refreshSceneAfterWorldChange(false);
+    }
+    return changed;
   }
 
   get courseBalls(): CourseBallSystem | null {
@@ -441,7 +570,7 @@ export class EarthyGame {
   async toggleEngineSound(): Promise<void> {
     if (this.engineSound) {
       this.stopEngineSound();
-    } else if ((this.buggy || this.skidSteer) && !this.disposed) {
+    } else if ((this.buggy || this.skidSteer || this.excavator) && !this.disposed) {
       const sound = new EngineSound();
       this.engineSound = sound;
       try {
@@ -469,11 +598,30 @@ export class EarthyGame {
     this.activeMode.exit(this.modeContext);
     this.activeMode = this.modes[modeId];
     this.activeMode.enter(this.modeContext);
+    this.renderer.setBuildPlateVisible?.(this.activeMode.capabilities.brush);
     this.refreshSceneAfterWorldChange(false);
   }
 
   toggleDrive(): void {
     this.setMode(this.activeMode.id === "drive" ? "sandbox" : "drive");
+  }
+
+  /** Switch to a Drive map (`"crater"` or `"proving-ground"`), entering Drive mode if needed. */
+  setDriveMap(mapId: DriveMapId): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.activeMode.id !== "drive") {
+      this.modes.drive.setMap(this.modeContext, mapId);
+      this.setMode("drive");
+      return;
+    }
+    this.loop.setPaused(false);
+    this.stopEngineSound();
+    this.modeContext.clearInteraction();
+    if (this.modes.drive.setMap(this.modeContext, mapId)) {
+      this.refreshSceneAfterWorldChange(false);
+    }
   }
 
   resetDemo(): void {
@@ -552,12 +700,12 @@ export class EarthyGame {
         }
         this.clearWorld();
         return true;
-      case "tab":
+      case "enter":
         if (this.activeMode.id !== "drive") {
           return false;
         }
         if (!repeat) {
-          this.toggleVehicle();
+          return this.toggleVehicleMount();
         }
         return true;
       case "v":
@@ -567,6 +715,11 @@ export class EarthyGame {
       case "m":
         if (!repeat) {
           this.toggleTerrainStyle();
+        }
+        return true;
+      case "l":
+        if (!repeat) {
+          this.cycleLightingPreset();
         }
         return true;
       default:
@@ -614,21 +767,47 @@ export class EarthyGame {
       this.applyBrushAtClient(this.lastPointerX, this.lastPointerY, false);
     }
     this.world.step(dtSeconds);
+    if (this.activeMode.id === "sandbox") {
+      const clods = this.world.clodCount;
+      if (clods > this.prevSandboxClods + 8) {
+        this.camera.addImpulse(Math.min(1.6, (clods - this.prevSandboxClods) * 0.06));
+      }
+      this.prevSandboxClods = clods;
+    } else {
+      this.prevSandboxClods = 0;
+    }
     this.activeMode.step(this.modeContext, dtSeconds);
   }
 
   private onRender(alpha: number, stats: LoopStats): void {
+    if (this.hoverPreviewDirty) {
+      this.hoverPreviewDirty = false;
+      if (this.pointerHovering && this.interactionMode === "none") {
+        this.updateBrushPreviewAtClient(this.hoverClientX, this.hoverClientY);
+      }
+    }
     if (this.engineSound) {
-      if (this.buggy) {
+      const mounted = this.mountedVehicle;
+      if (mounted === "buggy" && this.buggy) {
         const { rpm, torque } = this.buggy.drivetrain;
         this.engineSound.update(rpm, torque, stats.paused);
-      } else if (this.skidSteer) {
+      } else if (mounted === "skidsteer" && this.skidSteer) {
         this.engineSound.update(this.skidSteer.rpm, this.skidSteer.torque, stats.paused);
+      } else if (mounted === "excavator" && this.excavator) {
+        this.engineSound.update(this.excavator.rpm, this.excavator.torque, stats.paused);
+      } else {
+        this.engineSound.update(0, 0, true);
       }
     }
     const frameDt = stats.frameDeltaSeconds > 0 ? stats.frameDeltaSeconds : 1 / this.stepHz;
     this.camera.update(frameDt, this.renderer);
     this.renderer.render(this.world, alpha);
+
+    if (this.pausedPaintHudDirty) {
+      this.pausedPaintHudDirty = false;
+      this.emitHudSnapshot(stats.fps, true);
+      return;
+    }
 
     const now = performance.now();
     if (now - this.lastHudPushMs >= HUD_UPDATE_INTERVAL_MS) {
@@ -646,6 +825,7 @@ export class EarthyGame {
     }
     this.onHudUpdate({
       mode: this.activeMode.id,
+      driveMap: this.modes.drive.mapId,
       capabilities: this.activeMode.capabilities,
       fps,
       activeParticles: this.world.activeParticles,
@@ -656,6 +836,7 @@ export class EarthyGame {
       material: this.selectedMaterial,
       brushRadius: this.brushRadius,
       terrainStyle: this.activeTerrainStyle,
+      lightingPreset: this.activeLightingPreset,
       drive: this.activeMode.getDriveTelemetry(),
       rendererFallback: this.renderer.isFallback
         ? (this.renderer.fallbackReason ?? DEFAULT_FALLBACK_REASON)
@@ -781,11 +962,12 @@ export class EarthyGame {
 
     this.activePointerId = event.pointerId;
     this.pointerHovering = true;
+    this.hoverPreviewDirty = false;
     this.hoverClientX = event.clientX;
     this.hoverClientY = event.clientY;
     this.lastPointerX = event.clientX;
     this.lastPointerY = event.clientY;
-    this.lastStrokeTarget = null;
+    this.hasLastStrokeTarget = false;
     this.lastStrokeKind = null;
 
     if (isOrbitTrigger) {
@@ -810,8 +992,12 @@ export class EarthyGame {
     this.hoverClientY = event.clientY;
 
     if (this.activePointerId !== event.pointerId) {
-      if (this.interactionMode === "none") {
-        this.updateBrushPreviewAtClient(event.clientX, event.clientY);
+      if (this.interactionMode === "none" && this.activeMode.capabilities.brush) {
+        if (this.loop.isRunning) {
+          this.hoverPreviewDirty = true;
+        } else {
+          this.updateBrushPreviewAtClient(event.clientX, event.clientY);
+        }
       }
       return;
     }
@@ -829,8 +1015,12 @@ export class EarthyGame {
     if (this.interactionMode === "paint") {
       const edited = this.applyBrushAtClient(event.clientX, event.clientY, true);
       if (edited && this.loop.isPaused) {
-        this.renderer.render(this.world, 1);
-        this.emitHudSnapshot(0, true);
+        if (this.loop.isRunning) {
+          this.pausedPaintHudDirty = true;
+        } else {
+          this.renderer.render(this.world, 1);
+          this.emitHudSnapshot(0, true);
+        }
       }
     }
   };
@@ -851,11 +1041,13 @@ export class EarthyGame {
     }
     this.clearInteractionState();
     this.pointerHovering = false;
+    this.hoverPreviewDirty = false;
     this.renderer.setBrushPreview?.(null);
   };
 
   private readonly onPointerLeave = (): void => {
     this.pointerHovering = false;
+    this.hoverPreviewDirty = false;
     if (this.interactionMode === "none") {
       this.renderer.setBrushPreview?.(null);
     }
@@ -867,8 +1059,9 @@ export class EarthyGame {
     }
     this.activePointerId = null;
     this.interactionMode = "none";
-    this.lastStrokeTarget = null;
+    this.hasLastStrokeTarget = false;
     this.lastStrokeKind = null;
+    this.hoverPreviewDirty = false;
     this.setCanvasInteractionState(null);
   }
 
@@ -883,10 +1076,7 @@ export class EarthyGame {
     }
   }
 
-  private raycastBrushAtClient(
-    clientX: number,
-    clientY: number,
-  ): { target: VoxelCoord; kind: VoxelRaycastHit["kind"] } | null {
+  private raycastBrushAtClient(clientX: number, clientY: number): VoxelRaycastHit | null {
     const ray = this.renderer.clientToRay(clientX, clientY, this.rayScratch);
     if (!ray) {
       this.renderer.setBrushPreview?.(null);
@@ -894,10 +1084,15 @@ export class EarthyGame {
     }
 
     const material = this.selectedMaterial;
-    const hit = raycastVoxelWorld(this.world, ray, {
-      allowPlaneFallback: material !== MaterialId.Empty,
-      fallbackPlaneY: 0,
-    });
+    const hit = raycastVoxelWorld(
+      this.world,
+      ray,
+      {
+        allowPlaneFallback: material !== MaterialId.Empty,
+        fallbackPlaneY: 0,
+      },
+      this.raycastHitScratch,
+    );
     if (!hit) {
       this.renderer.setBrushPreview?.(null);
       return null;
@@ -905,7 +1100,7 @@ export class EarthyGame {
 
     const target = resolveBrushTarget(hit, material);
     this.pushBrushPreview(target);
-    return { target, kind: hit.kind };
+    return hit;
   }
 
   private applyBrushAtClient(
@@ -913,31 +1108,32 @@ export class EarthyGame {
     clientY: number,
     interpolateStroke: boolean,
   ): boolean {
-    const brushHit = this.raycastBrushAtClient(clientX, clientY);
-    if (!brushHit) {
-      this.lastStrokeTarget = null;
+    const hit = this.raycastBrushAtClient(clientX, clientY);
+    if (!hit) {
+      this.hasLastStrokeTarget = false;
       this.lastStrokeKind = null;
       return false;
     }
 
-    const { target, kind } = brushHit;
     const material = this.selectedMaterial;
+    const target = resolveBrushTarget(hit, material);
+    const kind = hit.kind;
     const maxStrokeJump = Math.max(24, this.brushRadius * 6);
 
     if (
       interpolateStroke &&
-      this.lastStrokeTarget !== null &&
+      this.hasLastStrokeTarget &&
       this.lastStrokeKind === kind &&
       Math.hypot(
-        target.x - this.lastStrokeTarget.x,
-        target.y - this.lastStrokeTarget.y,
-        target.z - this.lastStrokeTarget.z,
+        target.x - this.lastStrokeCoordScratch.x,
+        target.y - this.lastStrokeCoordScratch.y,
+        target.z - this.lastStrokeCoordScratch.z,
       ) <= maxStrokeJump
     ) {
       this.world.paintStroke(
-        this.lastStrokeTarget.x,
-        this.lastStrokeTarget.y,
-        this.lastStrokeTarget.z,
+        this.lastStrokeCoordScratch.x,
+        this.lastStrokeCoordScratch.y,
+        this.lastStrokeCoordScratch.z,
         target.x,
         target.y,
         target.z,
@@ -948,7 +1144,10 @@ export class EarthyGame {
       this.world.paintSphere(target.x, target.y, target.z, this.brushRadius, material);
     }
 
-    this.lastStrokeTarget = target;
+    this.lastStrokeCoordScratch.x = target.x;
+    this.lastStrokeCoordScratch.y = target.y;
+    this.lastStrokeCoordScratch.z = target.z;
+    this.hasLastStrokeTarget = true;
     this.lastStrokeKind = kind;
     return true;
   }

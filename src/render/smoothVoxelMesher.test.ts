@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MaterialId } from "../sim/materials.ts";
 import { VoxelWorld } from "../sim/voxelWorld.ts";
+import { ChunkRebuildQueue } from "./chunkRebuildQueue.ts";
 import { DEFAULT_MATERIAL_PALETTE } from "./materialPalette.ts";
 import { meshSmoothVoxelChunk } from "./smoothVoxelMesher.ts";
 import { ChunkMeshScratch, type LayerMeshBuffer } from "./voxelMeshBuffers.ts";
@@ -765,5 +766,187 @@ describe("smoothVoxelMesher — Surface Nets geometry, winding, alignment, and s
     expect(flatChecked).toBeGreaterThan(30);
     expect(rutSlopeChecked).toBeGreaterThan(4);
     expect(rutFloorChecked).toBeGreaterThan(2);
+  });
+
+  it("keeps shared chunk seam vertices aligned after incremental rebuilds of PAD=2 edits at lx=1", () => {
+    const world = new VoxelWorld(32, 16, 16, 101, 16);
+    for (let z = 0; z < 16; z += 1) {
+      for (let x = 0; x < 32; x += 1) {
+        for (let y = 0; y <= 3; y += 1) {
+          world.set(x, y, z, MaterialId.Sand);
+        }
+      }
+    }
+    for (let z = 0; z < 16; z += 1) {
+      for (let x = 16; x < 32; x += 1) {
+        for (let y = 4; y <= 6; y += 1) {
+          world.set(x, y, z, MaterialId.Sand);
+        }
+      }
+    }
+
+    const meshes = new Map<string, [number, number, number][]>();
+    const scratch = new ChunkMeshScratch(16);
+    const rebuild = (cx: number, cy: number, cz: number): void => {
+      meshSmoothVoxelChunk(world, cx, cy, cz, scratch, DEFAULT_MATERIAL_PALETTE, {
+        cullBottomBoundary: true,
+      });
+      const seamVerts: [number, number, number][] = [];
+      for (let i = 0; i < scratch.opaque.vertexCount; i += 1) {
+        const v = readVertex(scratch.opaque, i);
+        if (Math.abs(v.x - 16) < 0.501 && Math.abs(v.z - 8) < 0.501) {
+          seamVerts.push([v.x, v.y, v.z]);
+        }
+      }
+      meshes.set(`${cx},${cy},${cz}`, seamVerts);
+    };
+
+    const queue = new ChunkRebuildQueue();
+    queue.sync(world, rebuild);
+
+    // Remove only lx = 1 (x = 17) inside chunk (1,0,0), flipping detectSharpCrease on the x = 16 seam.
+    for (let z = 0; z < 16; z += 1) {
+      for (let y = 4; y <= 6; y += 1) {
+        world.set(17, y, z, MaterialId.Empty);
+      }
+    }
+    const rebuiltKeys: string[] = [];
+    queue.sync(world, (cx, cy, cz) => {
+      rebuiltKeys.push(`${cx},${cy},${cz}`);
+      rebuild(cx, cy, cz);
+    });
+
+    expect(rebuiltKeys.sort()).toEqual(["0,0,0", "1,0,0"]);
+    const leftVerts = meshes.get("0,0,0") ?? [];
+    const rightVerts = meshes.get("1,0,0") ?? [];
+    expect(leftVerts.length).toBeGreaterThan(0);
+    for (const lv of leftVerts) {
+      if (Math.abs(lv[0] - 16) >= 0.499) continue;
+      let nearest = Number.POSITIVE_INFINITY;
+      for (const rv of rightVerts) {
+        const d = Math.hypot(lv[0] - rv[0], lv[1] - rv[1], lv[2] - rv[2]);
+        if (d < nearest) nearest = d;
+      }
+      expect(nearest).toBeLessThan(1e-4);
+    }
+  });
+
+  it("blends mixed organic soils (Grass, Earth, Clay) seamlessly without harsh per-voxel split seams", () => {
+    const world = new VoxelWorld(16, 16, 16, 137, 16);
+    for (let z = 0; z < 16; z += 1) {
+      for (let x = 0; x < 16; x += 1) {
+        for (let y = 0; y <= 3; y += 1) {
+          world.set(x, y, z, MaterialId.Earth);
+          world.setShade(x, y, z, 0);
+        }
+        // Intermixed Grass, Earth, and Clay across the top surface (like a dug/dumped dirt pile).
+        const topMat =
+          (x + z) % 3 === 0
+            ? MaterialId.Grass
+            : (x + z) % 3 === 1
+              ? MaterialId.Clay
+              : MaterialId.Earth;
+        world.set(x, 4, z, topMat);
+        world.setShade(x, 4, z, 0);
+      }
+    }
+
+    const scratch = new ChunkMeshScratch(16);
+    meshSmoothVoxelChunk(world, 0, 0, 0, scratch, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+    });
+
+    const grassOff = DEFAULT_MATERIAL_PALETTE.colorOffset(MaterialId.Grass, 0);
+    const clayOff = DEFAULT_MATERIAL_PALETTE.colorOffset(MaterialId.Clay, 0);
+    const grassR = DEFAULT_MATERIAL_PALETTE.linearRgbLut[grassOff] ?? 0;
+    const clayR = DEFAULT_MATERIAL_PALETTE.linearRgbLut[clayOff] ?? 0;
+
+    // Collect interior top-surface vertices by rounded XZ position: there must be NO duplicated
+    // material-split vertices at the same position, and colors must blend smoothly between Grass & Clay.
+    const byPos = new Map<string, VertexData[]>();
+    let intermediateBlendedCount = 0;
+    for (let i = 0; i < scratch.opaque.vertexCount; i += 1) {
+      const v = readVertex(scratch.opaque, i);
+      if (v.x > 2 && v.x < 14 && v.z > 2 && v.z < 14 && Math.abs(v.y - 5) < 0.1) {
+        const key = `${Math.round(v.x * 100)}_${Math.round(v.z * 100)}`;
+        const list = byPos.get(key) ?? [];
+        list.push(v);
+        byPos.set(key, list);
+        if (v.r > Math.min(grassR, clayR) + 0.01 && v.r < Math.max(grassR, clayR) - 0.01) {
+          intermediateBlendedCount += 1;
+        }
+      }
+    }
+
+    expect(byPos.size).toBeGreaterThan(50);
+    for (const verts of byPos.values()) {
+      expect(verts).toHaveLength(1);
+    }
+    expect(intermediateBlendedCount).toBeGreaterThan(40);
+  });
+
+  it("blends steep vertical excavated soil berms (Grass, Earth, Clay) smoothly without pixelated 1x1 squares or harsh 90-degree edges", () => {
+    const world = new VoxelWorld(16, 16, 16, 193, 16);
+    for (let z = 0; z < 16; z += 1) {
+      for (let x = 0; x < 16; x += 1) {
+        for (let y = 0; y <= 3; y += 1) {
+          world.set(x, y, z, y === 3 ? MaterialId.Grass : MaterialId.Earth);
+          world.setShade(x, y, z, 0);
+        }
+      }
+    }
+    // Raise a 4-voxel-tall dug soil berm at z = 8..11 mixing Grass, Earth, and Clay across its vertical face.
+    for (let z = 8; z <= 11; z += 1) {
+      for (let x = 3; x <= 12; x += 1) {
+        for (let y = 4; y <= 7; y += 1) {
+          const mat =
+            (x + y + z) % 3 === 0
+              ? MaterialId.Grass
+              : (x + y + z) % 3 === 1
+                ? MaterialId.Clay
+                : MaterialId.Earth;
+          world.set(x, y, z, mat);
+          world.setShade(x, y, z, 0);
+        }
+      }
+    }
+
+    const scratch = new ChunkMeshScratch(16);
+    meshSmoothVoxelChunk(world, 0, 0, 0, scratch, DEFAULT_MATERIAL_PALETTE, {
+      cullBottomBoundary: true,
+    });
+
+    const grassOff = DEFAULT_MATERIAL_PALETTE.colorOffset(MaterialId.Grass, 0);
+    const clayOff = DEFAULT_MATERIAL_PALETTE.colorOffset(MaterialId.Clay, 0);
+    const grassR = DEFAULT_MATERIAL_PALETTE.linearRgbLut[grassOff] ?? 0;
+    const clayR = DEFAULT_MATERIAL_PALETTE.linearRgbLut[clayOff] ?? 0;
+
+    // Every vertex along the vertical front face of the dug berm (z ≈ 8, y in [4.5..7.5]) must
+    // stay smoothly merged (no duplicated material-split seams) and carry blended soil colors.
+    const byPos = new Map<string, VertexData[]>();
+    let blendedCount = 0;
+    let curvedCrestCount = 0;
+    for (let i = 0; i < scratch.opaque.vertexCount; i += 1) {
+      const v = readVertex(scratch.opaque, i);
+      if (v.x > 4 && v.x < 11 && v.z > 7.4 && v.z < 8.6 && v.y > 4.4 && v.y < 8.1) {
+        const key = `${Math.round(v.x * 100)}_${Math.round(v.y * 100)}_${Math.round(v.z * 100)}`;
+        const list = byPos.get(key) ?? [];
+        list.push(v);
+        byPos.set(key, list);
+        if (v.r > Math.min(grassR, clayR) + 0.008 && v.r < Math.max(grassR, clayR) - 0.008) {
+          blendedCount += 1;
+        }
+        if (v.y > 7.2 && v.ny > 0.15 && v.ny < 0.98) {
+          curvedCrestCount += 1;
+        }
+      }
+    }
+
+    expect(byPos.size).toBeGreaterThan(15);
+    for (const verts of byPos.values()) {
+      expect(verts).toHaveLength(1);
+    }
+    expect(blendedCount).toBeGreaterThan(10);
+    expect(curvedCrestCount).toBeGreaterThan(3);
   });
 });

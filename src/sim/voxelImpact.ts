@@ -54,7 +54,10 @@ export interface VoxelDemoOptions extends TerrainSeedOptions {
 }
 
 /** Minimal host contract implemented by {@link VoxelWorld} for cratering, boulder, and demo orchestration. */
-export interface VoxelImpactHost extends VoxelDebrisHost, TerrainWriteTarget, TerrainReadTarget {
+export interface VoxelImpactHost
+  extends Omit<VoxelDebrisHost, "getSurfaceY">,
+    TerrainWriteTarget,
+    TerrainReadTarget {
   readonly isSettling: boolean;
   excavateCellRaw(x: number, y: number, z: number): void;
   compactVoxel(x: number, y: number, z: number): boolean;
@@ -76,6 +79,15 @@ export class VoxelImpactController {
   // Bound scratch references used during `stepBoulder` so `handleBoulderPenetration` allocates nothing per step.
   private stepHost: VoxelImpactHost | null = null;
   private stepDebris: VoxelDebrisSystem | null = null;
+  private pendingRimHasBounds = false;
+  private pendingRimMinX = 0;
+  private pendingRimMaxX = 0;
+  private pendingRimMinY = 0;
+  private pendingRimMaxY = 0;
+  private pendingRimMinZ = 0;
+  private pendingRimMaxZ = 0;
+  private colHorizDist = new Float32Array(0);
+  private colLobe = new Float32Array(0);
   private readonly blockScan: BlockingScanScratch = {
     normX: 0,
     normY: 0,
@@ -294,11 +306,24 @@ export class VoxelImpactController {
 
     this.stepHost = host;
     this.stepDebris = debris;
+    this.pendingRimHasBounds = false;
     try {
       const prevState = rock.state;
       const impact = rock.step(host, dtSeconds, this.handleBoulderPenetration);
       if (impact) {
         this.impactSurfaceY = impact.cellY;
+      }
+      if (this.pendingRimHasBounds) {
+        enqueueRimOverhangs(
+          host,
+          debris,
+          this.pendingRimMinX,
+          this.pendingRimMaxX,
+          this.pendingRimMinY,
+          this.pendingRimMaxY,
+          this.pendingRimMinZ,
+          this.pendingRimMaxZ,
+        );
       }
       if (
         (prevState !== "landed" && rock.state === "landed") ||
@@ -309,6 +334,7 @@ export class VoxelImpactController {
     } finally {
       this.stepHost = null;
       this.stepDebris = null;
+      this.pendingRimHasBounds = false;
     }
   }
 
@@ -345,10 +371,13 @@ export class VoxelImpactController {
 
     // Pass 2: excavate yieldable core voxels and carve an irregular, layered 3D bowl shock rim.
     const rSq = radius * radius;
-    const speed = Math.hypot(vx, vy, vz);
+    const speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
     const speedFactor = Math.min(1.25, speed / 68);
     const maxShock = Math.min(5.2, speedFactor * (1.7 + radius * 0.68));
     const outerRadius = radius + maxShock + 1.2;
+    const maxCompRadius = radius + 1.45 + speedFactor * 2.15;
+    const cullRadius = Math.max(outerRadius, maxCompRadius);
+    const cullRadiusSq = cullRadius * cullRadius;
 
     const minX = Math.max(0, Math.floor(bx - outerRadius));
     const maxX = Math.min(host.width - 1, Math.floor(bx + outerRadius));
@@ -361,6 +390,39 @@ export class VoxelImpactController {
     const phase1 = (host.initialSeed & 0xff) * 0.02454369;
     const phase2 = ((host.initialSeed >> 8) & 0xff) * 0.02454369;
     const chipSeed = host.initialSeed ^ 0x9e3779b9;
+
+    // Precompute per-(z, x) horizontal distance and polar lobe modulation once for all Y slices.
+    const spanX = maxX - minX + 1;
+    const spanZ = maxZ - minZ + 1;
+    const colCount = spanX * spanZ;
+    if (this.colHorizDist.length < colCount) {
+      this.colHorizDist = new Float32Array(colCount);
+      this.colLobe = new Float32Array(colCount);
+    }
+    const colHorizDist = this.colHorizDist;
+    const colLobe = this.colLobe;
+    const minShockHoriz = radius * 0.25;
+    for (let z = minZ, rz = 0; z <= maxZ; z += 1, rz += spanX) {
+      const oz = z + 0.5 - bz;
+      const ozSq = oz * oz;
+      for (let x = minX, rx = 0; x <= maxX; x += 1, rx += 1) {
+        const ox = x + 0.5 - bx;
+        const hSq = ox * ox + ozSq;
+        if (hSq > cullRadiusSq) {
+          colHorizDist[rz + rx] = -1;
+          continue;
+        }
+        const hDist = Math.sqrt(hSq);
+        colHorizDist[rz + rx] = hDist;
+        if (hDist > minShockHoriz) {
+          const theta = Math.atan2(oz, ox);
+          colLobe[rz + rx] =
+            1 + 0.28 * Math.sin(3 * theta + phase1) + 0.16 * Math.cos(5 * theta + phase2);
+        } else {
+          colLobe[rz + rx] = 0;
+        }
+      }
+    }
 
     debris.beginExcavationBatch(
       bx,
@@ -388,25 +450,39 @@ export class VoxelImpactController {
     const dirVx = vx * invSpeed;
     const dirVy = vy * invSpeed;
     const dirVz = vz * invSpeed;
+    const shockMinOy = -radius * 0.45;
+    const shockMaxOy = radius * 1.5;
 
     for (let y = minY; y <= maxY; y += 1) {
       const oy = y + 0.5 - by;
       const oySq = oy * oy;
+      if (oySq > cullRadiusSq) {
+        continue;
+      }
+      const inShockY = oy >= shockMinOy && oy <= shockMaxOy;
       const depthBelow = Math.max(0, this.impactSurfaceY - y);
       const surfaceFactor = Math.max(0, 1 - depthBelow / funnelDepth);
+      const shockScale = maxShock * (0.24 + 0.76 * surfaceFactor);
 
-      for (let z = minZ; z <= maxZ; z += 1) {
+      for (let z = minZ, rz = 0; z <= maxZ; z += 1, rz += spanX) {
         const oz = z + 0.5 - bz;
         const oyzSq = oySq + oz * oz;
+        if (oyzSq > cullRadiusSq) {
+          continue;
+        }
 
-        for (let x = minX; x <= maxX; x += 1) {
+        for (let x = minX, rx = 0; x <= maxX; x += 1, rx += 1) {
+          const ox = x + 0.5 - bx;
+          const distSq = ox * ox + oyzSq;
+          if (distSq > cullRadiusSq) {
+            continue;
+          }
+
           const mat = host.getCell(x, y, z);
           if (mat === MaterialId.Empty) {
             continue;
           }
 
-          const ox = x + 0.5 - bx;
-          const distSq = ox * ox + oyzSq;
           const spec = MATERIALS[mat];
 
           if (distSq <= rSq) {
@@ -429,20 +505,14 @@ export class VoxelImpactController {
             debris.addExcavatedVoxel(host, x, y, z, mat, shade);
           } else {
             let shockExcavated = false;
-            if (
-              spec.phase === "solid" &&
-              spec.hardness < 0.85 &&
-              oy >= -radius * 0.45 &&
-              oy <= radius * 1.5
-            ) {
-              const horizDist = Math.hypot(ox, oz);
-              if (horizDist > radius * 0.25) {
-                const theta = Math.atan2(oz, ox);
-                const lobe =
-                  1 + 0.28 * Math.sin(3 * theta + phase1) + 0.16 * Math.cos(5 * theta + phase2);
+            if (inShockY && spec.phase === "solid" && spec.hardness < 0.85) {
+              const colIdx = rz + rx;
+              const horizDist = colHorizDist[colIdx] as number;
+              if (horizDist > minShockHoriz) {
+                const lobe = colLobe[colIdx] as number;
                 const chip = (hash3D(x, y, z, chipSeed) - 0.5) * (1.2 + spec.hardness * 1.05);
                 const softness = Math.max(0, 1 - spec.hardness * 1.12);
-                const lateralBoost = maxShock * (0.24 + 0.76 * surfaceFactor) * softness * lobe;
+                const lateralBoost = shockScale * softness * lobe;
                 const shockRadius = radius + lateralBoost + chip;
 
                 if (distSq <= shockRadius * shockRadius) {
@@ -489,19 +559,31 @@ export class VoxelImpactController {
       out.torqueZ = torqueSumZ * invNorm;
     }
 
-    // Pass 3: fracture and slump unsupported Grass/Earth/Clay overhangs along the newly carved wall.
+    // Pass 3: accumulate union bounds for once-per-tick overhang slumping in `stepBoulder`.
     if (excavatedCount > 0) {
       debris.bumpSettlingSteps(110);
-      enqueueRimOverhangs(
-        host,
-        debris,
-        Math.max(0, minX - 1),
-        Math.min(host.width - 1, maxX + 1),
-        Math.max(1, minY),
-        Math.min(host.height - 1, maxY + 4),
-        Math.max(0, minZ - 1),
-        Math.min(host.depth - 1, maxZ + 1),
-      );
+      const rMinX = Math.max(0, minX - 1);
+      const rMaxX = Math.min(host.width - 1, maxX + 1);
+      const rMinY = Math.max(1, minY);
+      const rMaxY = Math.min(host.height - 1, maxY + 4);
+      const rMinZ = Math.max(0, minZ - 1);
+      const rMaxZ = Math.min(host.depth - 1, maxZ + 1);
+      if (!this.pendingRimHasBounds) {
+        this.pendingRimHasBounds = true;
+        this.pendingRimMinX = rMinX;
+        this.pendingRimMaxX = rMaxX;
+        this.pendingRimMinY = rMinY;
+        this.pendingRimMaxY = rMaxY;
+        this.pendingRimMinZ = rMinZ;
+        this.pendingRimMaxZ = rMaxZ;
+      } else {
+        if (rMinX < this.pendingRimMinX) this.pendingRimMinX = rMinX;
+        if (rMaxX > this.pendingRimMaxX) this.pendingRimMaxX = rMaxX;
+        if (rMinY < this.pendingRimMinY) this.pendingRimMinY = rMinY;
+        if (rMaxY > this.pendingRimMaxY) this.pendingRimMaxY = rMaxY;
+        if (rMinZ < this.pendingRimMinZ) this.pendingRimMinZ = rMinZ;
+        if (rMaxZ > this.pendingRimMaxZ) this.pendingRimMaxZ = rMaxZ;
+      }
     }
   };
 }
@@ -517,25 +599,35 @@ export function enqueueRimOverhangs(
   maxZ: number,
 ): void {
   const strideY = host.strideY;
+  const strideZ = host.strideZ;
   for (let z = minZ; z <= maxZ; z += 1) {
-    const zOffset = z * host.strideZ;
+    const zOffset = z * strideZ;
     for (let x = minX; x <= maxX; x += 1) {
+      const surfaceY = host.getSurfaceY(x, z);
+      const colMaxY = Math.min(surfaceY, maxY);
+      if (colMaxY < minY) {
+        continue;
+      }
       let columnUndercut = false;
-      for (let y = minY; y <= maxY; y += 1) {
+      let belowEmpty = host.getCell(x, minY - 1, z) === MaterialId.Empty;
+      for (let y = minY; y <= colMaxY; y += 1) {
         const mat = host.getCell(x, y, z);
         if (mat === MaterialId.Empty) {
           columnUndercut = false;
+          belowEmpty = true;
           continue;
         }
         const spec = MATERIALS[mat];
         if (spec.phase !== "solid" || spec.hardness >= UNYIELDING_HARDNESS) {
           columnUndercut = false;
+          belowEmpty = false;
           continue;
         }
-        if (columnUndercut || host.getCell(x, y - 1, z) === MaterialId.Empty) {
+        if (columnUndercut || belowEmpty) {
           debris.enqueueDebrisCell(y * strideY + zOffset + x, true);
           columnUndercut = true;
         }
+        belowEmpty = false;
       }
     }
   }

@@ -2,7 +2,7 @@ import type { Buggy, BuggyWheel } from "./buggy.ts";
 import { clamp } from "./math.ts";
 import { integrateQuaternion, normalizeQuaternion, rotateVectorByQuaternion } from "./quat.ts";
 
-export const SUSPENSION_GRAVITY = 96;
+export const SUSPENSION_GRAVITY = 106;
 const REFERENCE_GRAVITY = 180;
 export const MAX_PITCH_RISE = 18;
 /** Minimum `up.y` (`cos(tilt)`) for tire treads to maintain rolling ground contact (~72° tilt). */
@@ -120,7 +120,7 @@ export interface SuspensionStepInput {
   /** Optional handbrake demand in `[0, 1]`. */
   readonly handbrake: number;
   /** Optional target yaw rate in rad/s (`+` right) for differential skid-steer belt turning. */
-  readonly skidYawRateTarget?: number;
+  readonly skidYawRateTarget?: number | undefined;
 }
 
 export interface SuspensionStepResult {
@@ -177,6 +177,10 @@ class WhipJoint {
   angle = 0;
   private velocity = 0;
 
+  get isSettled(): boolean {
+    return Math.abs(this.angle) < 1e-4 && Math.abs(this.velocity) < 1e-3;
+  }
+
   step(force: number, dt: number): void {
     this.velocity += (force - 92 * this.angle - 4.5 * this.velocity) * dt;
     this.angle = clamp(this.angle + this.velocity * dt, -0.75, 0.75);
@@ -198,6 +202,13 @@ export class BuggySuspension {
   hullLoad = 0;
   /** Normalized share of static vehicle weight currently carried by auxiliary hydraulic contacts (e.g. loader scoop) in `[0, 1]`. */
   auxLoad = 0;
+  /** Optional downward overburden / cargo weight applied at a chassis-local point (multiples of `MASS * gravity`). */
+  readonly auxDownLoad = {
+    localX: 0,
+    localY: 0,
+    localZ: 0,
+    weightRatio: 0,
+  };
   /** Optional auxiliary rigid-body ground contacts (e.g. skid-steer front scoop cutting edge). */
   readonly auxContacts: readonly [AuxGroundContact, AuxGroundContact] = [
     {
@@ -237,6 +248,9 @@ export class BuggySuspension {
   private rideHeight = 0;
   private halfWheelbase = 25;
   private halfTrack = 16.6667;
+  private invInertiaX = INV_INERTIA_X;
+  private invInertiaY = INV_INERTIA_Y;
+  private invInertiaZ = INV_INERTIA_Z;
   private lastHeading = 0;
   private selfRighting = false;
 
@@ -250,6 +264,7 @@ export class BuggySuspension {
   private readonly wheelRy = new Float32Array(4);
   private readonly wheelRz = new Float32Array(4);
   private readonly wheelComp = new Float32Array(4);
+  private readonly wheelBumpPen = new Float32Array(4);
   private readonly stepOut: SuspensionStepResult = {
     dx: 0,
     dz: 0,
@@ -333,8 +348,17 @@ export class BuggySuspension {
     out.z = this.fwd.z * lx + this.up.z * ly + this.right.z * lz;
   }
 
+  /** Sync per-vehicle roll/pitch rotational inertia from `buggy.spec.rollPitchInertiaScale`. */
+  private syncInertia(buggy: Buggy): void {
+    const scale = Math.max(0.25, buggy.spec.rollPitchInertiaScale);
+    this.invInertiaX = INV_INERTIA_X / scale;
+    this.invInertiaY = INV_INERTIA_Y;
+    this.invInertiaZ = INV_INERTIA_Z / scale;
+  }
+
   /** Spawn at rest on the supporting plane, including previously cut ruts. */
   place(buggy: Buggy, rideHeight: number): void {
+    this.syncInertia(buggy);
     this.rideHeight = rideHeight;
     this.halfWheelbase = Math.abs(buggy.wheels[0].forward) || 25;
     this.halfTrack = Math.abs(buggy.wheels[1].right) || 16.6667;
@@ -368,7 +392,7 @@ export class BuggySuspension {
     if (buggy.underbodyContact >= 0.5 && buggy.underbodyFloor > buggy.chassis.y) {
       buggy.chassis.y = buggy.underbodyFloor;
       const gravity = SUSPENSION_GRAVITY * buggy.tuning.gravity;
-      const k = buggy.tuning.stiffness * 110;
+      const k = buggy.tuning.stiffness * 110 * buggy.spec.springScale;
       let lift = 0;
       for (const wheel of buggy.wheels) {
         if (!wheel.grounded) continue;
@@ -388,9 +412,9 @@ export class BuggySuspension {
 
   /** Apply world-space angular impulse `(jx, jy, jz)` through the rotated 3D inverse inertia tensor. */
   private applyAngularImpulse(tx: number, ty: number, tz: number): void {
-    const lx = (tx * this.fwd.x + ty * this.fwd.y + tz * this.fwd.z) * INV_INERTIA_X;
-    const ly = (tx * this.up.x + ty * this.up.y + tz * this.up.z) * INV_INERTIA_Y;
-    const lz = (tx * this.right.x + ty * this.right.y + tz * this.right.z) * INV_INERTIA_Z;
+    const lx = (tx * this.fwd.x + ty * this.fwd.y + tz * this.fwd.z) * this.invInertiaX;
+    const ly = (tx * this.up.x + ty * this.up.y + tz * this.up.z) * this.invInertiaY;
+    const lz = (tx * this.right.x + ty * this.right.y + tz * this.right.z) * this.invInertiaZ;
     this.wx += this.fwd.x * lx + this.up.x * ly + this.right.x * lz;
     this.wy += this.fwd.y * lx + this.up.y * ly + this.right.y * lz;
     this.wz += this.fwd.z * lx + this.up.z * ly + this.right.z * lz;
@@ -401,7 +425,7 @@ export class BuggySuspension {
     const lx = vx * this.fwd.x + vy * this.fwd.y + vz * this.fwd.z;
     const ly = vx * this.up.x + vy * this.up.y + vz * this.up.z;
     const lz = vx * this.right.x + vy * this.right.y + vz * this.right.z;
-    return lx * lx * INV_INERTIA_X + ly * ly * INV_INERTIA_Y + lz * lz * INV_INERTIA_Z;
+    return lx * lx * this.invInertiaX + ly * ly * this.invInertiaY + lz * lz * this.invInertiaZ;
   }
 
   /** Extract horizontal forward unit vector `(cosH, sinH)` cleanly even when pitched/rolled. */
@@ -414,12 +438,14 @@ export class BuggySuspension {
   }
 
   step(buggy: Buggy, input: SuspensionStepInput, dt: number): SuspensionStepResult {
+    this.syncInertia(buggy);
     const { chassis, tuning, underbodyFloor, underbodyContact, hullGroundY } = buggy;
     this.rideHeight = input.rideHeight;
     this.halfWheelbase = Math.abs(buggy.wheels[0].forward) || 25;
     this.halfTrack = Math.abs(buggy.wheels[1].right) || 16.6667;
 
     // Resync quaternion if external caller mutated heading/pitch/bank directly.
+    this.refreshBasis();
     const curHeading = this.readHeading(this.lastHeading);
     if (Math.abs(chassis.heading - curHeading) > 1e-5) {
       eulerToBuggyQuat(chassis.heading, chassis.pitch, chassis.bank, this);
@@ -428,8 +454,8 @@ export class BuggySuspension {
 
     const gravity = SUSPENSION_GRAVITY * tuning.gravity;
     const gravityRatio = gravity / REFERENCE_GRAVITY;
-    const k = tuning.stiffness * 110;
-    const damping = 2 * Math.sqrt(k) * tuning.damping;
+    const k = tuning.stiffness * 110 * buggy.spec.springScale;
+    const damping = 2 * Math.sqrt(k) * tuning.damping * buggy.spec.dampingScale;
     const steps = Math.max(1, Math.ceil(dt * 180));
     const h = dt / steps;
 
@@ -444,7 +470,6 @@ export class BuggySuspension {
     let cgY = chassis.y + this.up.y * CG_LOCAL_Y;
 
     for (let s = 0; s < steps; s += 1) {
-      this.refreshBasis();
       const heading = this.readHeading(this.lastHeading);
       this.lastHeading = heading;
       const cosH = Math.cos(heading);
@@ -563,11 +588,11 @@ export class BuggySuspension {
         const vRoll = localWxPre * armRoll;
         const vContactY = vHeavePitch + vRoll * ROLL_DAMPING_RATIO;
         const loose = wheel.contact.looseFraction;
-        // Loose granular sand cushions positive bump compression and dissipates downward
+        // Loose granular sand cushions positive bump compression deeply and dissipates downward
         // impact energy instead of rebounding sharply like packed dirt or stone.
         const sandStiffnessScale =
-          loose > 0 ? (effComp > 0 ? 1 - loose * 0.22 : 1 - loose * 0.06) : 1;
-        const sandDampScale = loose > 0 ? (vContactY < 0 ? 1 + loose * 0.26 : 1 + loose * 0.08) : 1;
+          loose > 0 ? (effComp > 0 ? 1 - loose * 0.14 : 1 - loose * 0.04) : 1;
+        const sandDampScale = loose > 0 ? (vContactY < 0 ? 1 + loose * 0.14 : 1 + loose * 0.05) : 1;
         const bumpBlend = vContactY < 0 ? clamp(-vContactY / FAST_BUMP_VELOCITY, 0, 1) : 0;
         const bypassReduction = bumpBlend * (1 - FAST_BUMP_DAMPING_SCALE) * (1 - loose * 0.4);
         const wheelDamp = damping * (1 - bypassReduction) * sandDampScale;
@@ -598,9 +623,13 @@ export class BuggySuspension {
       const localWzNow = this.wx * this.right.x + this.wy * this.right.y + this.wz * this.right.z;
       const vCgUpStop = this.vx * this.up.x + this.vy * this.up.y + this.vz * this.up.z;
       let activeStopCount = 0;
+      const invUpYStop = 1 / Math.max(0.25, this.up.y);
       for (let i = 0; i < 4; i += 1) {
         const wheel = buggy.wheels[i];
-        if (!wheel?.grounded) continue;
+        if (!wheel?.grounded) {
+          this.wheelBumpPen[i] = 0;
+          continue;
+        }
         const maxLocalHubY = -(this.rideHeight - wheel.radius) + MAX_BUMP;
         const localHubY =
           (wheel.x - buggy.chassis.x) * this.up.x +
@@ -608,8 +637,9 @@ export class BuggySuspension {
           (wheel.z - buggy.chassis.z) * this.up.z;
         const bumpPen = Math.max(
           (this.wheelComp[i] ?? 0) - MAX_BUMP,
-          (localHubY - maxLocalHubY) / Math.max(0.25, this.up.y),
+          (localHubY - maxLocalHubY) * invUpYStop,
         );
+        this.wheelBumpPen[i] = bumpPen;
         if (bumpPen > 0) activeStopCount += 1;
       }
       if (activeStopCount > 0 && treadSupportScale > 0) {
@@ -618,23 +648,15 @@ export class BuggySuspension {
         let stopLocalTx = 0;
         let stopLocalTz = 0;
         for (let i = 0; i < 4; i += 1) {
-          const wheel = buggy.wheels[i];
-          if (!wheel?.grounded) continue;
-          const maxLocalHubY = -(this.rideHeight - wheel.radius) + MAX_BUMP;
-          const localHubY =
-            (wheel.x - buggy.chassis.x) * this.up.x +
-            (wheel.contact.contactY + wheel.radius - stopChassisY) * this.up.y +
-            (wheel.z - buggy.chassis.z) * this.up.z;
-          const bumpPen = Math.max(
-            (this.wheelComp[i] ?? 0) - MAX_BUMP,
-            (localHubY - maxLocalHubY) / Math.max(0.25, this.up.y),
-          );
+          const bumpPen = this.wheelBumpPen[i] ?? 0;
           if (bumpPen <= 0) continue;
+          const wheel = buggy.wheels[i];
+          if (!wheel) continue;
           const vCloseUp = vCgUpStop + localWzNow * wheel.forward - localWxNow * wheel.right;
           const invMassUp =
             INV_MASS +
-            wheel.right * wheel.right * INV_INERTIA_X +
-            wheel.forward * wheel.forward * INV_INERTIA_Z;
+            wheel.right * wheel.right * this.invInertiaX +
+            wheel.forward * wheel.forward * this.invInertiaZ;
           const jStop = Math.max(0, -vCloseUp / invMassUp) * treadSupportScale * stopShare;
           if (jStop > 0) {
             stopJ += jStop;
@@ -646,8 +668,8 @@ export class BuggySuspension {
           this.vx += stopJ * INV_MASS * this.up.x;
           this.vy += stopJ * INV_MASS * this.up.y;
           this.vz += stopJ * INV_MASS * this.up.z;
-          const dLocalWx = stopLocalTx * INV_INERTIA_X;
-          const dLocalWz = stopLocalTz * INV_INERTIA_Z;
+          const dLocalWx = stopLocalTx * this.invInertiaX;
+          const dLocalWz = stopLocalTz * this.invInertiaZ;
           this.wx += this.fwd.x * dLocalWx + this.right.x * dLocalWz;
           this.wy += this.fwd.y * dLocalWx + this.right.y * dLocalWz;
           this.wz += this.fwd.z * dLocalWx + this.right.z * dLocalWz;
@@ -803,14 +825,18 @@ export class BuggySuspension {
       }
 
       // 5. Underbody belly support when high-centered upright.
-      //    Light grazes on soft soil yield progressively rather than spiking to full belly load,
-      //    while sustained high-centering across deep ruts firmly supports the chassis and unloads tires.
+      //    Light or narrow grazes on soft soil fail in bearing shear rather than holding up the
+      //    entire vehicle, while broad crowns across deep ruts or hard stone firmly support the
+      //    chassis and unload tires.
       let bellyForce = 0;
       const bodyYNow = cgY - this.up.y * CG_LOCAL_Y;
       const bellyHardness = clamp(buggy.underbodyHardness, 0, 1);
       const horizSpeedNow = Math.hypot(this.vx, this.vz);
       const softSpeedYield =
         bellyHardness < 0.9 ? 1 / (1 + horizSpeedNow * 0.014 * (1 - bellyHardness)) : 1;
+      const hardBearing = smoothstep(0.5, 0.85, bellyHardness);
+      const softAreaStrength = smoothstep(0.18, 0.72, underbodyContact);
+      const areaBearingScale = softAreaStrength + (1 - softAreaStrength) * hardBearing;
       if (underbodyContact > 0 && bodyYNow < underbodyFloor && this.up.y > 0.35) {
         const penetration = underbodyFloor - bodyYNow;
         const engage = smoothstep(0, 1.35, penetration) * (0.45 + 0.55 * underbodyContact);
@@ -822,6 +848,7 @@ export class BuggySuspension {
             underbodyContact *
             gravityRatio *
             hardnessScale *
+            areaBearingScale *
             softSpeedYield *
             engage *
             (k * 2.2 * penetration - damping * 1.2 * this.vy),
@@ -829,53 +856,78 @@ export class BuggySuspension {
         this.vy += bellyForce * INV_MASS * h;
       }
       if (underbodyContact >= 0.5 && this.up.y > 0.35) {
+        const softCrestSink =
+          (1 - hardBearing) * (1 - smoothstep(0.5, 0.8, underbodyContact)) * 2.5;
         const sinkAllowance =
-          MAX_BELLY_SINK + (1 - bellyHardness) * clamp(horizSpeedNow / 40, 0, 1.5);
+          MAX_BELLY_SINK + softCrestSink + (1 - bellyHardness) * clamp(horizSpeedNow / 40, 0, 1.5);
         const bellyStop = underbodyFloor - sinkAllowance;
         if (bodyYNow < bellyStop) {
           cgY = bellyStop + this.up.y * CG_LOCAL_Y;
           this.vy = Math.max(0, this.vy);
           bellyForce = Math.max(
             bellyForce,
-            Math.max(0, MASS * gravity - totalWheelLift) * softSpeedYield,
+            Math.max(0, MASS * gravity - totalWheelLift) * areaBearingScale * softSpeedYield,
           );
         }
       }
       lastBellyLoad = clamp(bellyForce / (MASS * gravity), 0, 1);
 
-      // 5b. Auxiliary rigid-body hydraulic ground contacts (e.g., skid-steer front scoop pressing
+      // 5.4 Downward overburden / cargo weight applied at an articulated attachment (e.g. dirt
+      //     resting on top of a buried skid-steer bucket anchors the front tracks firmly down).
+      if (this.auxDownLoad.weightRatio > 1e-4) {
+        this.rotateLocalToWorld(
+          this.auxDownLoad.localX,
+          this.auxDownLoad.localY - CG_LOCAL_Y,
+          this.auxDownLoad.localZ,
+          this.tmpVec,
+        );
+        const jDown = -clamp(this.auxDownLoad.weightRatio, 0, 0.8) * MASS * gravity * h;
+        this.vy += jDown * INV_MASS;
+        this.applyAngularImpulse(-this.tmpVec.z * jDown, 0, this.tmpVec.x * jDown);
+      }
+
       // 5.5 Effective-mass sequential impulse solver for auxiliary hydraulic ground contacts
       //     (e.g. skid-steer loader scoop pressing against ground or an elevated ramp to lift the
       //     front nose smoothly with zero explicit-Euler chatter or positional teleportation).
       let auxImpulseSum = 0;
-      for (let iter = 0; iter < 3; iter += 1) {
-        for (let a = 0; a < this.auxContacts.length; a += 1) {
-          const pt = this.auxContacts[a];
-          if (!pt?.active || pt.stiffnessScale <= 0 || !Number.isFinite(pt.groundY)) continue;
-          this.rotateLocalToWorld(pt.localX, pt.localY - CG_LOCAL_Y, pt.localZ, this.tmpVec);
-          const rx = this.tmpVec.x;
-          const ry = this.tmpVec.y;
-          const rz = this.tmpVec.z;
-          const pen = pt.groundY - (cgY + ry);
-          if (pen <= 0) continue;
-          const vPy = this.vy + (this.wz * rx - this.wx * rz);
-          const invMassN = INV_MASS + this.invInertiaQuadratic(-rz, 0, rx);
-          const compliance = clamp(pt.stiffnessScale, 0, 1);
-          const bias = Math.min(pen * 14 * compliance, 22 * compliance);
-          const jn = Math.max(0, (bias - vPy) / invMassN) * compliance;
-          if (jn <= 0) continue;
-          auxImpulseSum += jn;
-          this.vy += jn * INV_MASS;
-          this.applyAngularImpulse(-rz * jn, 0, rx * jn);
+      const [aux0, aux1] = this.auxContacts;
+      const hasActiveAux =
+        (aux0.active && aux0.stiffnessScale > 0 && Number.isFinite(aux0.groundY)) ||
+        (aux1.active && aux1.stiffnessScale > 0 && Number.isFinite(aux1.groundY));
+      if (hasActiveAux) {
+        for (let iter = 0; iter < 3; iter += 1) {
+          let iterImpulse = 0;
+          for (let a = 0; a < this.auxContacts.length; a += 1) {
+            const pt = this.auxContacts[a];
+            if (!pt?.active || pt.stiffnessScale <= 0 || !Number.isFinite(pt.groundY)) continue;
+            this.rotateLocalToWorld(pt.localX, pt.localY - CG_LOCAL_Y, pt.localZ, this.tmpVec);
+            const rx = this.tmpVec.x;
+            const ry = this.tmpVec.y;
+            const rz = this.tmpVec.z;
+            const pen = pt.groundY - (cgY + ry);
+            if (pen <= 0) continue;
+            const vPy = this.vy + (this.wz * rx - this.wx * rz);
+            const invMassN = INV_MASS + this.invInertiaQuadratic(-rz, 0, rx);
+            const compliance = clamp(pt.stiffnessScale, 0, 1);
+            const bias = Math.min(pen * 14 * compliance, 22 * compliance);
+            const jn = Math.max(0, (bias - vPy) / invMassN) * compliance;
+            if (jn <= 0) continue;
+            iterImpulse += jn;
+            auxImpulseSum += jn;
+            this.vy += jn * INV_MASS;
+            this.applyAngularImpulse(-rz * jn, 0, rx * jn);
+          }
+          if (iterImpulse === 0) break;
         }
       }
-      lastAuxLoad = clamp(auxImpulseSum / (MASS * gravity * h), 0, 1);
+      lastAuxLoad = auxImpulseSum > 0 ? clamp(auxImpulseSum / (MASS * gravity * h), 0, 1) : 0;
 
       // 6. Continuous 3D rigid-body roll-cage / chassis / tire-sidewall impulse solver with Coulomb
       //    friction (always active with smooth sidewall normal gating — never snaps on mid-roll).
       const hullPoints = buggy.hullPoints;
       let hullImpulseSum = 0;
       for (let iter = 0; iter < HULL_SOLVER_ITERATIONS; iter += 1) {
+        let iterImpulse = 0;
         for (let p = 0; p < hullPoints.length; p += 1) {
           const groundY = hullGroundY[p] ?? Number.NEGATIVE_INFINITY;
           if (!Number.isFinite(groundY)) continue;
@@ -904,6 +956,7 @@ export class BuggySuspension {
           const jn = Math.max(0, (-(1 + restitution) * vPy + bias) / invMassN) * contactWeight;
           if (jn <= 0) continue;
 
+          iterImpulse += jn;
           hullImpulseSum += jn;
           this.vy += jn * INV_MASS;
           this.applyAngularImpulse(-rz * jn, 0, rx * jn);
@@ -925,30 +978,34 @@ export class BuggySuspension {
             this.applyAngularImpulse(rcX * jt, rcY * jt, rcZ * jt);
           }
         }
+        if (iterImpulse === 0) break;
       }
-      lastHullLoad = clamp(hullImpulseSum / (MASS * gravity * h), 0, 1);
+      lastHullLoad = hullImpulseSum > 0 ? clamp(hullImpulseSum / (MASS * gravity * h), 0, 1) : 0;
 
       // 7. Smooth aerodynamic & partial-air pitch damping (zero artificial drag when all 4 wheels are planted).
-      const localWx = this.wx * this.fwd.x + this.wy * this.fwd.y + this.wz * this.fwd.z;
-      const localWy = this.wx * this.up.x + this.wy * this.up.y + this.wz * this.up.z;
-      const localWz = this.wx * this.right.x + this.wy * this.right.y + this.wz * this.right.z;
+      if (groundedCount < 4 || lastBellyLoad > 0) {
+        const localWx = this.wx * this.fwd.x + this.wy * this.fwd.y + this.wz * this.fwd.z;
+        const localWy = this.wx * this.up.x + this.wy * this.up.y + this.wz * this.up.z;
+        const localWz = this.wx * this.right.x + this.wy * this.right.y + this.wz * this.right.z;
 
-      const airFraction = (4 - groundedCount) * 0.25;
-      const airRollYawDamp = AIR_ANGULAR_DAMPING * airFraction;
-      const uprightBlend = smoothstep(0.55, 0.85, this.up.y);
-      const airPitchDamp =
-        groundedCount === 0
-          ? AIR_PITCH_DAMPING
-          : groundedCount < 4
-            ? PARTIAL_AIR_PITCH_DAMPING * airFraction * uprightBlend
-            : 0;
-      const bellyDamp = lastBellyLoad * damping * 0.4;
-      const dWx = localWx * Math.exp(-(airRollYawDamp + bellyDamp) * h);
-      const dWy = localWy * Math.exp(-(airRollYawDamp + bellyDamp) * h);
-      const dWz = localWz * Math.exp(-(airPitchDamp + bellyDamp) * h);
-      this.wx = this.fwd.x * dWx + this.up.x * dWy + this.right.x * dWz;
-      this.wy = this.fwd.y * dWx + this.up.y * dWy + this.right.y * dWz;
-      this.wz = this.fwd.z * dWx + this.up.z * dWy + this.right.z * dWz;
+        const airFraction = (4 - groundedCount) * 0.25;
+        const airRollYawDamp = AIR_ANGULAR_DAMPING * airFraction;
+        const uprightBlend = smoothstep(0.55, 0.85, this.up.y);
+        const airPitchDamp =
+          groundedCount === 0
+            ? AIR_PITCH_DAMPING
+            : groundedCount < 4
+              ? PARTIAL_AIR_PITCH_DAMPING * airFraction * uprightBlend
+              : 0;
+        const bellyDamp = lastBellyLoad * damping * 0.4;
+        const rollYawDecay = Math.exp(-(airRollYawDamp + bellyDamp) * h);
+        const dWx = localWx * rollYawDecay;
+        const dWy = localWy * rollYawDecay;
+        const dWz = localWz * Math.exp(-(airPitchDamp + bellyDamp) * h);
+        this.wx = this.fwd.x * dWx + this.up.x * dWy + this.right.x * dWz;
+        this.wy = this.fwd.y * dWx + this.up.y * dWy + this.right.y * dWz;
+        this.wz = this.fwd.z * dWx + this.up.z * dWy + this.right.z * dWz;
+      }
 
       // Gentle self-righting rock latches ONLY once fully settled at rest on side/roof,
       // and releases as soon as the buggy clears the tipping crest or steer is released.
@@ -1043,6 +1100,7 @@ export class BuggySuspension {
     if (this.up.y <= ROLL_WHEEL_GROUND_MIN_COS) {
       return false;
     }
+    this.syncInertia(buggy);
     this.rideHeight = rideHeight;
     let needsProjection = false;
     const baseX = buggy.chassis.x;
@@ -1132,9 +1190,9 @@ export class BuggySuspension {
         // World angular displacement: I_world^-1 * (-rz * pStop, 0, rx * pStop).
         const tx = -rz * pStop;
         const tz = rx * pStop;
-        const lx = (tx * this.fwd.x + tz * this.fwd.z) * INV_INERTIA_X;
-        const ly = (tx * this.up.x + tz * this.up.z) * INV_INERTIA_Y;
-        const lz = (tx * this.right.x + tz * this.right.z) * INV_INERTIA_Z;
+        const lx = (tx * this.fwd.x + tz * this.fwd.z) * this.invInertiaX;
+        const ly = (tx * this.up.x + tz * this.up.z) * this.invInertiaY;
+        const lz = (tx * this.right.x + tz * this.right.z) * this.invInertiaZ;
         sumWx += this.fwd.x * lx + this.up.x * ly + this.right.x * lz;
         sumWy += this.fwd.y * lx + this.up.y * ly + this.right.y * lz;
         sumWz += this.fwd.z * lx + this.up.z * ly + this.right.z * lz;

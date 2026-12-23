@@ -18,7 +18,18 @@
             <span class="brand-dot" aria-hidden="true"></span>
             Earthy
           </span>
-          <button id="btn-scene" class="action-btn" type="button">Boulder demo</button>
+          <fieldset class="scene-switcher">
+            <legend class="sr-only">Maps and scenes</legend>
+            <button id="btn-map-crater" class="action-btn is-active" type="button" aria-pressed="true">
+              Crater Escape
+            </button>
+            <button id="btn-map-course" class="action-btn" type="button" aria-pressed="false">
+              Proving Ground
+            </button>
+            <button id="btn-scene" class="action-btn" type="button" aria-pressed="false">
+              Boulder Demo
+            </button>
+          </fieldset>
           <span class="brand-subtitle">Press R to reset</span>
         </div>
         <span id="hud-stats" class="stats-pill" aria-live="off">-- FPS</span>
@@ -32,7 +43,7 @@
             aria-label="Earthy interactive 3D voxel simulation canvas"
           ></canvas>
           <div id="buggy-hud">
-            <div class="drive-gauge" aria-live="off">
+            <div id="drive-gauge" class="drive-gauge" aria-live="off" hidden>
               <div class="drive-speed">
                 <strong id="drive-speed">0</strong>
                 <span class="drive-speed-unit">km/h</span>
@@ -48,10 +59,10 @@
             </div>
             <div class="drive-setup">
               <div class="setup-actions">
-                <button id="btn-vehicle" class="action-btn" type="button" title="Swap vehicle (Tab)">
-                  Skid-steer
+                <button id="btn-vehicle-mount" class="action-btn" type="button" title="Enter or exit vehicle (Enter)" hidden>
+                  Exit vehicle
                 </button>
-                <button id="btn-tune" class="action-btn" type="button" aria-expanded="false" aria-controls="tuning-panel">
+                <button id="btn-tune" class="action-btn" type="button" aria-expanded="false" aria-controls="tuning-panel" hidden>
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                     <path d="M1 4h3m4 0h7M1 12h7m4 0h3" />
                     <circle cx="6" cy="4" r="2" /><circle cx="10" cy="12" r="2" />
@@ -67,7 +78,26 @@
                 <button id="btn-defaults" class="action-btn" type="button">Restore defaults</button>
               </section>
             </div>
+            <section id="crater-objective" class="crater-objective" aria-label="Crater Escape objective" hidden>
+              <div class="crater-obj-header">
+                <span class="crater-obj-title">Crater Escape</span>
+                <span id="crater-obj-count" class="crater-obj-count">0 / 3</span>
+                <span id="crater-obj-nav" class="crater-obj-nav">-- m</span>
+              </div>
+              <div class="crater-obj-chips">
+                <span id="crater-chip-excavator" class="crater-chip">Excavator</span>
+                <span id="crater-chip-skidsteer" class="crater-chip">Skid-steer</span>
+                <span id="crater-chip-buggy" class="crater-chip">Buggy</span>
+              </div>
+              <p id="crater-obj-hint" class="crater-obj-hint">
+                Dig a ramp up the crater wall to the roadside Collection Point.
+              </p>
+            </section>
           </div>
+          <button id="vehicle-prompt" class="vehicle-prompt" type="button" hidden>
+            <kbd>Enter</kbd>
+            <span id="vehicle-prompt-label">Enter Buggy</span>
+          </button>
           <div id="webgl-fallback" class="stage-fallback" role="alert" hidden>
             <div class="stage-fallback-card">
               <h2 class="stage-fallback-title">3D WebGL Renderer Unavailable</h2>
@@ -100,13 +130,19 @@
             <span id="brush-size-value" class="brush-value">3 vx</span>
           </label>
         </div>
-        <div id="drive-controls" class="dock-group">
+        <div id="player-controls" class="dock-group">
+          <span><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> Move</span>
+          <span><kbd>Shift</kbd> Sprint</span>
+          <span><kbd>Space</kbd> Jump</span>
+          <span><kbd>Enter</kbd> Enter vehicle</span>
+        </div>
+        <div id="drive-controls" class="dock-group" hidden>
           <span><kbd>W</kbd> Accelerate</span>
           <span><kbd>B</kbd> Brake</span>
           <span><kbd>Space</kbd> Handbrake</span>
           <span><kbd>S</kbd> Reverse</span>
           <span><kbd>A</kbd> <kbd>D</kbd> Steer</span>
-          <span><kbd>Tab</kbd> Skid-steer</span>
+          <span><kbd>Enter</kbd> Exit</span>
         </div>
         <div id="skidsteer-controls" class="dock-group" hidden>
           <span><kbd>W</kbd> <kbd>S</kbd> Drive</span>
@@ -114,7 +150,17 @@
           <span><kbd>E</kbd> <kbd>Q</kbd> Scoop up / down</span>
           <span><kbd>F</kbd> <kbd>G</kbd> Curl / Dump</span>
           <span><kbd>C</kbd> Level</span>
-          <span><kbd>Tab</kbd> Buggy</span>
+          <span><kbd>Enter</kbd> Exit</span>
+        </div>
+        <div id="excavator-controls" class="dock-group" hidden>
+          <span><kbd>W</kbd> <kbd>S</kbd> Drive</span>
+          <span><kbd>A</kbd> <kbd>D</kbd> Turn</span>
+          <span><kbd>Q</kbd> <kbd>E</kbd> Swing</span>
+          <span><kbd>I</kbd> <kbd>K</kbd> Boom</span>
+          <span><kbd>U</kbd> <kbd>O</kbd> Stick</span>
+          <span><kbd>F</kbd> <kbd>G</kbd> Curl / Dump</span>
+          <span><kbd>C</kbd> Stow</span>
+          <span><kbd>Enter</kbd> Exit</span>
         </div>
 
         <span class="dock-divider" aria-hidden="true"></span>
@@ -149,6 +195,23 @@
             title="Toggle smooth or blocky voxel terrain (M)"
           >
             Smooth
+          </button>
+          <button
+            id="btn-lighting"
+            class="action-btn"
+            type="button"
+            title="Cycle atmosphere & lighting preset (L)"
+          >
+            Daylight
+          </button>
+          <button
+            id="btn-immersive"
+            class="action-btn"
+            type="button"
+            aria-pressed="false"
+            title="Toggle full-viewport canvas"
+          >
+            Expand
           </button>
         </fieldset>
       </div>

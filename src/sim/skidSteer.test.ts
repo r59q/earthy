@@ -6,6 +6,7 @@ import {
   SKID_STEER_BOOM_GROUND,
   SKID_STEER_BOOM_MAX,
   SKID_STEER_BOOM_MIN,
+  SKID_STEER_BUCKET_BOTTOM_OFFSET,
   SKID_STEER_BUCKET_CAPACITY,
   SKID_STEER_BUCKET_CURL_MAX,
   SKID_STEER_BUCKET_DUMP_MIN,
@@ -903,5 +904,298 @@ describe("SkidSteer tracked loader & scoop terrain interaction", () => {
       digWorld.step(1 / 60);
     }
     expect(digLoader.bucket.cargoCount).toBeGreaterThan(80);
+  });
+
+  it("lets dirt physically enter the hollow bucket interior against the steel walls, scoops it on curl, collapses cleanly on release, and keeps heavy pushing planted", () => {
+    const world = buildStratifiedArena(200, 64, 120);
+    // Asymmetric 7-voxel dirt mound ahead of the skid-steer.
+    for (let x = 88; x <= 116; x += 1) {
+      for (let z = 44; z <= 74; z += 1) {
+        const dx = (x - 102) / 14;
+        const dz = (z - 58) / 15;
+        const h = Math.round(7 * Math.max(0, 1 - dx * dx - dz * dz));
+        for (let y = 10; y < 10 + h; y += 1) {
+          world.set(x, y, z, MaterialId.Earth);
+        }
+      }
+    }
+    const initialTotal = world.gridParticles;
+    const tracks = new WheelTracks(world);
+    const terrain = new SkidSteerTerrain(world);
+    const loader = new SkidSteer(world, { x: 48.5, y: 10, z: 60.5, heading: 0 });
+    loader.bucket.boomAngle = -0.35;
+    loader.bucket.bucketAngle = -0.82;
+
+    let maxAbsPitch = 0;
+    let maxAbsBank = 0;
+    let maxDy = 0;
+    let prevY = loader.chassis.y;
+
+    for (let i = 0; i < 65; i += 1) {
+      loader.step({ throttle: 0.7, steer: 0 }, 1 / 60, tracks.onRoll, undefined, terrain.onStep);
+      world.step(1 / 60);
+      maxAbsPitch = Math.max(maxAbsPitch, Math.abs(loader.chassis.pitch));
+      maxAbsBank = Math.max(maxAbsBank, Math.abs(loader.chassis.bank));
+      maxDy = Math.max(maxDy, Math.abs(loader.chassis.y - prevY));
+      prevY = loader.chassis.y;
+    }
+
+    // Transform world voxels near the bucket into bucket-local coordinates to verify dirt actually
+    // fills the open hollow interior rather than stopping at an invisible front box plane.
+    const b = loader.bucket;
+    const fwd = { x: 0, y: 0, z: 0 };
+    const up = { x: 0, y: 0, z: 0 };
+    const right = { x: 0, y: 0, z: 0 };
+    loader.rotateLocalToWorld(1, 0, 0, fwd);
+    loader.rotateLocalToWorld(0, 1, 0, up);
+    loader.rotateLocalToWorld(0, 0, 1, right);
+    const cosB = Math.cos(b.bucketAngle);
+    const sinB = Math.sin(b.bucketAngle);
+    const bFwd = {
+      x: fwd.x * cosB + up.x * sinB,
+      y: fwd.y * cosB + up.y * sinB,
+      z: fwd.z * cosB + up.z * sinB,
+    };
+    const bUp = {
+      x: -fwd.x * sinB + up.x * cosB,
+      y: -fwd.y * sinB + up.y * cosB,
+      z: -fwd.z * sinB + up.z * cosB,
+    };
+
+    let hollowInteriorDirt = 0;
+    let behindBackWallDirt = 0;
+    const minX = Math.floor(b.hingeWorldX - 6);
+    const maxX = Math.floor(b.hingeWorldX + 24);
+    for (let x = minX; x <= maxX; x += 1) {
+      for (let y = 10; y <= 26; y += 1) {
+        if (world.get(x, y, 60) === MaterialId.Empty) continue;
+        const dx = x + 0.5 - b.hingeWorldX;
+        const dy = y + 0.5 - b.hingeWorldY;
+        const dz = 60.5 - b.hingeWorldZ;
+        const bX = dx * bFwd.x + dy * bFwd.y + dz * bFwd.z;
+        const bY = dx * bUp.x + dy * bUp.y + dz * bUp.z;
+        if (bY > -1.6 && bY <= 7.2 && bX > 2.4 && bX <= 12.5) {
+          hollowInteriorDirt += 1;
+        }
+        if (bY >= -3.2 && bY <= 9.5 && bX >= -7 && bX < -1.2) {
+          behindBackWallDirt += 1;
+        }
+      }
+    }
+
+    expect(hollowInteriorDirt).toBeGreaterThan(25);
+    expect(behindBackWallDirt).toBe(0);
+    // Heavy steel tracked loader stays planted while pushing an asymmetric mound (no wild pitch/roll).
+    expect(maxAbsPitch).toBeLessThan(0.08);
+    expect(maxAbsBank).toBeLessThan(0.04);
+    expect(maxDy).toBeLessThan(0.12);
+
+    // Curling the bucket upward from the pushed mound scoops the interior dirt into cargo!
+    for (let i = 0; i < 60; i += 1) {
+      loader.step(
+        { throttle: 0, steer: 0, bucketTilt: 1 },
+        1 / 60,
+        tracks.onRoll,
+        undefined,
+        terrain.onStep,
+      );
+      world.step(1 / 60);
+    }
+    expect(loader.bucket.cargoCount).toBeGreaterThan(150);
+    expect(loader.hasCargoAt(3.0, -1.3, 0)).toBe(true);
+    expect(loader.hasCargoAt(16.0, 5.0, 0)).toBe(false);
+
+    // Raising the boom & backing away lets all remaining terrain settle cleanly with zero floating voxels.
+    for (let i = 0; i < 60; i += 1) {
+      loader.step(
+        { throttle: -0.6, steer: 0, boom: 1 },
+        1 / 60,
+        tracks.onRoll,
+        undefined,
+        terrain.onStep,
+      );
+      world.step(1 / 60);
+    }
+    for (let i = 0; i < 120; i += 1) {
+      loader.step({ throttle: 0, steer: 0 }, 1 / 60, tracks.onRoll, undefined, terrain.onStep);
+      world.step(1 / 60);
+    }
+    let floatingVoxels = 0;
+    for (let x = 50; x <= 160; x += 1) {
+      for (let z = 35; z <= 85; z += 1) {
+        for (let y = 10; y <= 32; y += 1) {
+          if (
+            world.get(x, y, z) !== MaterialId.Empty &&
+            world.get(x, y - 1, z) === MaterialId.Empty
+          ) {
+            floatingVoxels += 1;
+          }
+        }
+      }
+    }
+    expect(floatingVoxels).toBe(0);
+    expect(
+      world.gridParticles +
+        world.airborneVoxelCount +
+        world.exitedDebrisVoxelCount +
+        loader.bucket.cargoCount,
+    ).toBe(initialTotal);
+    terrain.dispose();
+  });
+
+  it("digs without wheelies or floor phasing, anchors under heavy mound overburden, and spills excess when lifting out", () => {
+    // 1. Digging downward into deep grass/earth must keep front tracks planted (no wheelie)
+    //    and clear the steel floor plate cleanly so dirt sits ABOVE or BELOW, never phasing through.
+    const digWorld = new VoxelWorld(180, 64, 120, 0x5512_8821, 16);
+    for (let x = 0; x < 180; x += 1) {
+      for (let z = 0; z < 120; z += 1) {
+        for (let y = 0; y < 3; y += 1) digWorld.set(x, y, z, MaterialId.Stone);
+        for (let y = 3; y < 13; y += 1) digWorld.set(x, y, z, MaterialId.Earth);
+        digWorld.set(x, 13, z, MaterialId.Grass);
+      }
+    }
+    const digInitTotal = digWorld.gridParticles;
+    const digTracks = new WheelTracks(digWorld);
+    const digTerrain = new SkidSteerTerrain(digWorld);
+    const digLoader = new SkidSteer(digWorld, { x: 48.5, y: 14, z: 60.5, heading: 0 });
+    digLoader.bucket.bucketAngle = -0.35;
+
+    let digMaxPitch = Number.NEGATIVE_INFINITY;
+    let frontAirTicks = 0;
+    for (let i = 0; i < 150; i += 1) {
+      digLoader.step(
+        { throttle: 0.75, steer: 0, boom: i < 45 ? -1 : 0 },
+        1 / 60,
+        digTracks.onRoll,
+        undefined,
+        digTerrain.onStep,
+      );
+      digWorld.step(1 / 60);
+      digMaxPitch = Math.max(digMaxPitch, digLoader.chassis.pitch);
+      if (!digLoader.tracks[0].grounded || !digLoader.tracks[1].grounded) {
+        frontAirTicks += 1;
+      }
+    }
+
+    // Count diggable voxels remaining inside the solid steel floor plate (must be zero!).
+    const db = digLoader.bucket;
+    const fwd = { x: 0, y: 0, z: 0 };
+    const up = { x: 0, y: 0, z: 0 };
+    const right = { x: 0, y: 0, z: 0 };
+    digLoader.rotateLocalToWorld(1, 0, 0, fwd);
+    digLoader.rotateLocalToWorld(0, 1, 0, up);
+    digLoader.rotateLocalToWorld(0, 0, 1, right);
+    const cosB = Math.cos(db.bucketAngle);
+    const sinB = Math.sin(db.bucketAngle);
+    const bFwd = {
+      x: fwd.x * cosB + up.x * sinB,
+      y: fwd.y * cosB + up.y * sinB,
+      z: fwd.z * cosB + up.z * sinB,
+    };
+    const bUp = {
+      x: -fwd.x * sinB + up.x * cosB,
+      y: -fwd.y * sinB + up.y * cosB,
+      z: -fwd.z * sinB + up.z * cosB,
+    };
+    let floorPhasingVoxels = 0;
+    let dirtAboveFloor = 0;
+    for (let x = Math.floor(db.hingeWorldX - 4); x <= Math.floor(db.hingeWorldX + 20); x += 1) {
+      for (let z = Math.floor(db.hingeWorldZ - 20); z <= Math.floor(db.hingeWorldZ + 20); z += 1) {
+        for (let y = 3; y <= 24; y += 1) {
+          if (digWorld.get(x, y, z) === MaterialId.Empty) continue;
+          const dx = x + 0.5 - db.hingeWorldX;
+          const dy = y + 0.5 - db.hingeWorldY;
+          const dz = z + 0.5 - db.hingeWorldZ;
+          const bX = dx * bFwd.x + dy * bFwd.y + dz * bFwd.z;
+          const bY = dx * bUp.x + dy * bUp.y + dz * bUp.z;
+          const bZ = dx * right.x + dy * right.y + dz * right.z;
+          if (bX >= 1 && bX <= 16.5 && Math.abs(bZ) <= 17) {
+            // Visual steel floor plate spans `[BOTTOM_OFFSET, BOTTOM_OFFSET + 1.4]` (`skidSteerParts.ts`).
+            const floorTop = SKID_STEER_BUCKET_BOTTOM_OFFSET + 1.4;
+            if (bY >= SKID_STEER_BUCKET_BOTTOM_OFFSET && bY <= floorTop) {
+              floorPhasingVoxels += 1;
+            } else if (bY > floorTop && bY <= 14) {
+              dirtAboveFloor += 1;
+            }
+          }
+        }
+      }
+    }
+
+    expect(frontAirTicks).toBe(0);
+    expect(digMaxPitch).toBeLessThan(0.12);
+    expect(floorPhasingVoxels).toBe(0);
+    expect(dirtAboveFloor).toBeGreaterThan(200);
+    expect(
+      digWorld.gridParticles +
+        digWorld.airborneVoxelCount +
+        digWorld.exitedDebrisVoxelCount +
+        digLoader.bucket.cargoCount,
+    ).toBe(digInitTotal);
+    digTerrain.dispose();
+
+    // 2. Plunging into a huge 14-voxel mound anchors the skid-steer via above/below squeeze,
+    //    resists pitching upward, and lifts out with full cargo while excess dirt spills back down.
+    const moundWorld = buildStratifiedArena(220, 64, 120);
+    for (let x = 90; x <= 140; x += 1) {
+      for (let z = 36; z <= 84; z += 1) {
+        const dx = (x - 115) / 25;
+        const dz = (z - 60) / 24;
+        const h = Math.round(14 * Math.max(0, 1 - dx * dx - dz * dz));
+        for (let y = 10; y < 10 + h; y += 1) {
+          moundWorld.set(x, y, z, MaterialId.Earth);
+        }
+      }
+    }
+    const moundInitTotal = moundWorld.gridParticles;
+    const moundTracks = new WheelTracks(moundWorld);
+    const moundTerrain = new SkidSteerTerrain(moundWorld);
+    const moundLoader = new SkidSteer(moundWorld, { x: 48.5, y: 10, z: 60.5, heading: 0 });
+    moundLoader.bucket.boomAngle = -0.56;
+    moundLoader.bucket.bucketAngle = -0.15;
+
+    let peakOverburden = 0;
+    let peakAnchor = 0;
+    let moundMaxPitch = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < 120; i += 1) {
+      moundLoader.step(
+        { throttle: 0.85, steer: 0 },
+        1 / 60,
+        moundTracks.onRoll,
+        undefined,
+        moundTerrain.onStep,
+      );
+      moundWorld.step(1 / 60);
+      peakOverburden = Math.max(peakOverburden, moundLoader.bucket.overburdenLoad);
+      peakAnchor = Math.max(peakAnchor, moundLoader.bucket.anchorLoad);
+      moundMaxPitch = Math.max(moundMaxPitch, moundLoader.chassis.pitch);
+    }
+
+    // Anchored firmly under the mound: high overburden & anchor load, heavily damped speed, no wheelie!
+    expect(peakOverburden).toBeGreaterThan(0.75);
+    expect(peakAnchor).toBeGreaterThan(0.75);
+    expect(moundLoader.speed).toBeLessThan(4.5);
+    expect(moundMaxPitch).toBeLessThan(0.06);
+
+    // Lifting and curling out fills the scoop cleanly while excess overburden tumbles back down.
+    for (let i = 0; i < 90; i += 1) {
+      moundLoader.step(
+        { throttle: 0, steer: 0, boom: 1, bucketTilt: 0.6 },
+        1 / 60,
+        moundTracks.onRoll,
+        undefined,
+        moundTerrain.onStep,
+      );
+      moundWorld.step(1 / 60);
+    }
+    expect(moundLoader.bucket.cargoCount).toBeGreaterThan(1500);
+    expect(moundLoader.bucket.overburdenLoad).toBeLessThan(0.1);
+    expect(
+      moundWorld.gridParticles +
+        moundWorld.airborneVoxelCount +
+        moundWorld.exitedDebrisVoxelCount +
+        moundLoader.bucket.cargoCount,
+    ).toBe(moundInitTotal);
+    moundTerrain.dispose();
   });
 });

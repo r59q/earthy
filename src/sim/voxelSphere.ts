@@ -115,7 +115,7 @@ export function normalizeOutwardNormal<T extends MutableNormal3>(
   nz: number,
   out: T,
 ): T {
-  const len = Math.hypot(nx, ny, nz);
+  const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
   if (len > NORMAL_EPSILON) {
     const inv = 1 / len;
     out.normalX = nx * inv;

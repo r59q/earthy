@@ -98,8 +98,18 @@ export class SoaPool<S extends SoaSchema, StridedS extends SoaSchema = typeof EM
   readonly stride: number;
   readonly data: SoaBuffers<S>;
   readonly strided: SoaBuffers<StridedS>;
-  private readonly columns: readonly NumericTypedArray[];
-  private readonly stridedColumns: readonly NumericTypedArray[];
+  private readonly f32Cols: readonly Float32Array[];
+  private readonly u16Cols: readonly Uint16Array[];
+  private readonly u8Cols: readonly Uint8Array[];
+  private readonly i16Cols: readonly Int16Array[];
+  private readonly i32Cols: readonly Int32Array[];
+  private readonly u32Cols: readonly Uint32Array[];
+  private readonly f32Strided: readonly Float32Array[];
+  private readonly u16Strided: readonly Uint16Array[];
+  private readonly u8Strided: readonly Uint8Array[];
+  private readonly i16Strided: readonly Int16Array[];
+  private readonly i32Strided: readonly Int32Array[];
+  private readonly u32Strided: readonly Uint32Array[];
   count = 0;
 
   constructor(capacity: number, schema: S, stridedSchema?: StridedS, stride = 0) {
@@ -107,27 +117,57 @@ export class SoaPool<S extends SoaSchema, StridedS extends SoaSchema = typeof EM
     this.stride = stride;
 
     const dataRecord: Record<string, NumericTypedArray> = {};
-    const columns: NumericTypedArray[] = [];
+    const f32Cols: Float32Array[] = [];
+    const u16Cols: Uint16Array[] = [];
+    const u8Cols: Uint8Array[] = [];
+    const i16Cols: Int16Array[] = [];
+    const i32Cols: Int32Array[] = [];
+    const u32Cols: Uint32Array[] = [];
     for (const [key, Ctor] of Object.entries(schema)) {
       const array = new Ctor(capacity);
       dataRecord[key] = array;
-      columns.push(array);
+      if (array instanceof Float32Array) f32Cols.push(array);
+      else if (array instanceof Uint16Array) u16Cols.push(array);
+      else if (array instanceof Uint8Array) u8Cols.push(array);
+      else if (array instanceof Int16Array) i16Cols.push(array);
+      else if (array instanceof Int32Array) i32Cols.push(array);
+      else if (array instanceof Uint32Array) u32Cols.push(array);
     }
     this.data = dataRecord as SoaBuffers<S>;
-    this.columns = columns;
+    this.f32Cols = f32Cols;
+    this.u16Cols = u16Cols;
+    this.u8Cols = u8Cols;
+    this.i16Cols = i16Cols;
+    this.i32Cols = i32Cols;
+    this.u32Cols = u32Cols;
 
     const stridedRecord: Record<string, NumericTypedArray> = {};
-    const stridedColumns: NumericTypedArray[] = [];
+    const f32Strided: Float32Array[] = [];
+    const u16Strided: Uint16Array[] = [];
+    const u8Strided: Uint8Array[] = [];
+    const i16Strided: Int16Array[] = [];
+    const i32Strided: Int32Array[] = [];
+    const u32Strided: Uint32Array[] = [];
     if (stridedSchema !== undefined && stride > 0) {
       const totalLength = capacity * stride;
       for (const [key, Ctor] of Object.entries(stridedSchema)) {
         const array = new Ctor(totalLength);
         stridedRecord[key] = array;
-        stridedColumns.push(array);
+        if (array instanceof Float32Array) f32Strided.push(array);
+        else if (array instanceof Uint16Array) u16Strided.push(array);
+        else if (array instanceof Uint8Array) u8Strided.push(array);
+        else if (array instanceof Int16Array) i16Strided.push(array);
+        else if (array instanceof Int32Array) i32Strided.push(array);
+        else if (array instanceof Uint32Array) u32Strided.push(array);
       }
     }
     this.strided = stridedRecord as SoaBuffers<StridedS>;
-    this.stridedColumns = stridedColumns;
+    this.f32Strided = f32Strided;
+    this.u16Strided = u16Strided;
+    this.u8Strided = u8Strided;
+    this.i16Strided = i16Strided;
+    this.i32Strided = i32Strided;
+    this.u32Strided = u32Strided;
   }
 
   /** Claim the next free slot index, or `-1` when the pool is at capacity. */
@@ -139,29 +179,89 @@ export class SoaPool<S extends SoaSchema, StridedS extends SoaSchema = typeof EM
   }
 
   /** Remove the item at `index` in O(1) by moving the last active slot into its place. */
-  swapRemove(index: number): void {
+  swapRemove(index: number, activeStride?: number): void {
     if (index < 0 || index >= this.count) {
       return;
     }
     const last = this.count - 1;
     if (index !== last) {
-      const cols = this.columns;
-      for (let c = 0; c < cols.length; c += 1) {
-        const col = cols[c];
-        if (col !== undefined) {
-          col[index] = col[last] ?? 0;
-        }
+      const f32Cols = this.f32Cols;
+      for (let c = 0; c < f32Cols.length; c += 1) {
+        const col = f32Cols[c] as Float32Array;
+        col[index] = col[last] as number;
       }
+      const u16Cols = this.u16Cols;
+      for (let c = 0; c < u16Cols.length; c += 1) {
+        const col = u16Cols[c] as Uint16Array;
+        col[index] = col[last] as number;
+      }
+      const u8Cols = this.u8Cols;
+      for (let c = 0; c < u8Cols.length; c += 1) {
+        const col = u8Cols[c] as Uint8Array;
+        col[index] = col[last] as number;
+      }
+      const i16Cols = this.i16Cols;
+      for (let c = 0; c < i16Cols.length; c += 1) {
+        const col = i16Cols[c] as Int16Array;
+        col[index] = col[last] as number;
+      }
+      const i32Cols = this.i32Cols;
+      for (let c = 0; c < i32Cols.length; c += 1) {
+        const col = i32Cols[c] as Int32Array;
+        col[index] = col[last] as number;
+      }
+      const u32Cols = this.u32Cols;
+      for (let c = 0; c < u32Cols.length; c += 1) {
+        const col = u32Cols[c] as Uint32Array;
+        col[index] = col[last] as number;
+      }
+
       const stride = this.stride;
       if (stride > 0) {
-        const dstBase = index * stride;
-        const srcBase = last * stride;
-        const strided = this.stridedColumns;
-        for (let c = 0; c < strided.length; c += 1) {
-          const col = strided[c];
-          if (col !== undefined) {
-            for (let k = 0; k < stride; k += 1) {
-              col[dstBase + k] = col[srcBase + k] ?? 0;
+        const copyCount = activeStride !== undefined ? Math.min(activeStride, stride) : stride;
+        if (copyCount > 0) {
+          const dstBase = index * stride;
+          const srcBase = last * stride;
+          const f32Strided = this.f32Strided;
+          for (let c = 0; c < f32Strided.length; c += 1) {
+            const col = f32Strided[c] as Float32Array;
+            for (let k = 0; k < copyCount; k += 1) {
+              col[dstBase + k] = col[srcBase + k] as number;
+            }
+          }
+          const u16Strided = this.u16Strided;
+          for (let c = 0; c < u16Strided.length; c += 1) {
+            const col = u16Strided[c] as Uint16Array;
+            for (let k = 0; k < copyCount; k += 1) {
+              col[dstBase + k] = col[srcBase + k] as number;
+            }
+          }
+          const u8Strided = this.u8Strided;
+          for (let c = 0; c < u8Strided.length; c += 1) {
+            const col = u8Strided[c] as Uint8Array;
+            for (let k = 0; k < copyCount; k += 1) {
+              col[dstBase + k] = col[srcBase + k] as number;
+            }
+          }
+          const i16Strided = this.i16Strided;
+          for (let c = 0; c < i16Strided.length; c += 1) {
+            const col = i16Strided[c] as Int16Array;
+            for (let k = 0; k < copyCount; k += 1) {
+              col[dstBase + k] = col[srcBase + k] as number;
+            }
+          }
+          const i32Strided = this.i32Strided;
+          for (let c = 0; c < i32Strided.length; c += 1) {
+            const col = i32Strided[c] as Int32Array;
+            for (let k = 0; k < copyCount; k += 1) {
+              col[dstBase + k] = col[srcBase + k] as number;
+            }
+          }
+          const u32Strided = this.u32Strided;
+          for (let c = 0; c < u32Strided.length; c += 1) {
+            const col = u32Strided[c] as Uint32Array;
+            for (let k = 0; k < copyCount; k += 1) {
+              col[dstBase + k] = col[srcBase + k] as number;
             }
           }
         }
@@ -448,8 +548,10 @@ export class ClodPool {
     if (index < 0 || index >= this.pool.count) {
       return;
     }
+    const last = this.pool.count - 1;
+    const lastVoxelCount = this.data.voxelCount[last] ?? 0;
     this.activeVoxels -= this.data.voxelCount[index] ?? 0;
-    this.pool.swapRemove(index);
+    this.pool.swapRemove(index, lastVoxelCount);
   }
 
   reset(): void {

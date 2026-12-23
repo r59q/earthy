@@ -146,4 +146,22 @@ describe("VoxelChunkTracker", () => {
     expect(spanTracker.mobileCellCount).toBe(0);
     expect(spanTracker.chunkMobileCellCounts.every((v) => v === 0)).toBe(true);
   });
+
+  it("invalidates neighbor chunks within the 2-voxel smooth-mesher halo without over-dirtying deep interiors", () => {
+    const tracker = new VoxelChunkTracker(32, 32, 32, 16);
+
+    // Voxel at lx = 1 (x = 17) lies within PAD = 2 of the x = 16 seam and must mark chunk (0,0,0) dirty.
+    tracker.markDirtyForVoxel(17, 8, 8);
+    expect(tracker.isChunkDirty(1, 0, 0)).toBe(true);
+    expect(tracker.isChunkDirty(0, 0, 0)).toBe(true);
+    expect(tracker.dirtyChunkCount).toBe(2);
+
+    tracker.clearDirtyChunks();
+
+    // Voxel at lx = 2 (x = 18) is outside the 2-voxel halo and must only mark its own chunk.
+    tracker.markDirtyForVoxel(18, 8, 8);
+    expect(tracker.isChunkDirty(1, 0, 0)).toBe(true);
+    expect(tracker.isChunkDirty(0, 0, 0)).toBe(false);
+    expect(tracker.dirtyChunkCount).toBe(1);
+  });
 });

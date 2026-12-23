@@ -4,6 +4,7 @@ import {
   createDynamicAttribute,
   createDynamicInstancedAttribute,
   markAttributeUploadRange,
+  updateChangedRange,
   uploadAttributeRange,
 } from "./bufferAttributes.ts";
 
@@ -81,4 +82,23 @@ describe("bufferAttributes helpers", () => {
     expect(Array.from(indexAttr.array)).toEqual([0, 1, 2, 0, 0, 0]);
     expect(indexAttr.version).toBe(iv);
   });
+});
+
+it("uploads only changed scalars and preserves pending changes on culled meshes", () => {
+  const attr = createDynamicAttribute(new Float32Array(6), 3);
+  const values = new Float32Array([1, 2, 3, 4, 5, 6]);
+  updateChangedRange(attr, values, 6);
+  attr.clearUpdateRanges();
+  const version = attr.version;
+  updateChangedRange(attr, values, 6);
+  expect(attr.version).toBe(version);
+  values[2] = 9;
+  updateChangedRange(attr, values, 6);
+  expect(attr.updateRanges).toEqual([{ start: 2, count: 1 }]);
+  values[4] = 8;
+  updateChangedRange(attr, values, 6);
+  expect(attr.updateRanges).toEqual([{ start: 0, count: 6 }]);
+  expect(attr.array).toEqual(values);
+  updateChangedRange(attr, values, 3);
+  expect(attr.updateRanges).toEqual([{ start: 0, count: 6 }]);
 });

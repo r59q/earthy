@@ -9,6 +9,7 @@ import {
   type SkidSteerCommand,
   type SkidSteerTerrainHandler,
 } from "./skidSteer.ts";
+import type { DirectionalDebrisFlushStats } from "./voxelDebris.ts";
 import type { VoxelWorld } from "./voxelWorld.ts";
 
 /** Minimal structural world contract required by {@link SkidSteerTerrain}. */
@@ -29,29 +30,33 @@ export type SkidSteerTerrainWorld = Pick<
   | "flushDirectionalDebrisBatch"
   | "collapseOverhangsInBounds"
   | "nextInt"
->;
+> & {
+  readonly terrainRevision?: number;
+  setSolidBlocker?: VoxelWorld["setSolidBlocker"];
+};
 
 /** Bucket 3D OBB bounds in bucket-local voxels (origin = quick-tach hinge, +X = floor -> teeth, +Y = floor normal). */
-const BOX_MIN_X = -0.8;
+const BOX_MIN_X = -1.6;
 const BOX_MAX_X = SKID_STEER_BUCKET_DEPTH + 3.6;
 const BOX_MIN_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET - 0.35;
-const BOX_MAX_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET + 10.6;
+const BOX_MAX_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET + 13.6;
 const BOX_HALF_Z = SKID_STEER_BUCKET_WIDTH * 0.5;
 const BOX_CENTER_X = (BOX_MIN_X + BOX_MAX_X) * 0.5;
 const BOX_CENTER_Y = (BOX_MIN_Y + BOX_MAX_Y) * 0.5;
 const BOX_HALF_X = (BOX_MAX_X - BOX_MIN_X) * 0.5;
 const BOX_HALF_Y = (BOX_MAX_Y - BOX_MIN_Y) * 0.5;
 
-/** Open front cutting mouth bounds in bucket-local voxels (strictly front throat above the solid steel floor). */
-const MOUTH_MIN_X = 7.5;
-const MOUTH_CURL_MIN_X = 9.0;
-const MOUTH_MIN_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET + 0.05;
-const MOUTH_MAX_Y = 7.0;
-const MOUTH_INNER_HALF_Z = BOX_HALF_Z - 1.0;
+/** Solid steel shell plate bounds matching `skidSteerBucketGeometry()` with anti-tunnel thickness. */
+const SHELL_FLOOR_TOP_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET + 1.6;
+const SHELL_FLOOR_MAX_X = SKID_STEER_BUCKET_DEPTH + 2.1;
+const CHEEK_INNER_HALF_Z = BOX_HALF_Z - 2.0;
+const CHEEK_MAX_Y = 7.2;
 
-/** Closed exterior steel shell bounds (floor plate underside & back wall — never vacuums into cargo). */
-const SHELL_FLOOR_TOP_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET + 1.8;
-const SHELL_BACK_MAX_X = 2.4;
+/** Open cutting mouth & hollow scoop interior bounds in bucket-local voxels. */
+const CUTTING_LIP_MIN_X = 13.0;
+const FRONT_CLOD_ZONE_MIN_X = 10.5;
+const MOUTH_MIN_Y = SKID_STEER_BUCKET_BOTTOM_OFFSET + 0.05;
+const MOUTH_MAX_Y = CHEEK_MAX_Y;
 
 /** World-space floor pitch bounds (radians) governing continuous gravity retention & spilling. */
 const SPILL_EMPTY_PITCH = -0.58;
@@ -65,38 +70,120 @@ const MAX_FORWARD_SLICE_PITCH = 0.56;
 
 /** Maximum cargo voxels poured from the front lip in a single tick at steep forward tilt. */
 const MAX_DUMP_VOXELS_PER_STEP = 28;
-/** Per-tick excavation & pushing budgets separating open cutting-mouth carving from cellular bulldozer pushing. */
+/** Per-tick excavation & pushing budgets separating open cutting-mouth carving from steel anti-penetration. */
 const MAX_MOUTH_CUTS_PER_STEP = 44;
-const MAX_PUSH_VOXELS_PER_STEP = 160;
-const MAX_BACKDRAG_VOXELS_PER_STEP = 28;
+const MAX_PUSH_VOXELS_PER_STEP = 420;
+const MAX_STEEL_CLEAR_PER_STEP = 600;
 /** Maximum horizontal voxel chain length shoved as a cohesive granular block before passive upward shear. */
 const MAX_PUSH_CHAIN_LEN = 16;
 /** Minimum horizontal travel speed (voxels/s) required to eject bow-wave / scraped clods ahead of the bucket. */
 const MIN_CLOD_TRANSLATION_SPEED = 1.8;
-/** Maximum vertical layers shaved off a single column per tick during carving vs full-blade pushing. */
+/** Maximum vertical layers shaved off a single column per tick during mouth carving vs steel-shell clearing. */
 const MAX_LAYERS_PER_COLUMN = 3;
-const MAX_PUSH_LAYERS_PER_COLUMN = 12;
+const MAX_PUSH_LAYERS_PER_COLUMN = 14;
 /** Minimum bucket edge/heel speed (voxels/s) required to actively excavate or scrape terrain. */
 const MIN_CONTACT_MOTION = 0.9;
-/** Carving drag scale per unit of excavated material hardness in a single tick. */
-const CARVE_DRAG_PER_HARDNESS = 0.008;
-const MAX_CARVE_DRAG = 0.14;
+/** Free breakout displacement budget per tick before hydrostatic drive feels heavy digging drag. */
+const PUSH_FREE_HARDNESS = 5.5;
+/** Carving drag scale per unit of excess excavated material hardness in a single tick. */
+const CARVE_DRAG_PER_HARDNESS = 0.0044;
+const MAX_CARVE_DRAG = 0.095;
+/** Overburden voxel count representing a heavy buried mound above the bucket floor (`overburdenLoad = 1`). */
+const OVERBURDEN_FULL_VOXELS = 420;
+/** Overburden voxel count for full squeeze-anchoring when combined with solid subsoil underneath. */
+const ANCHOR_FULL_VOXELS = 360;
+/** Subsoil support column count under the steel floor for full squeeze-anchoring. */
+const ANCHOR_FULL_SUBSOIL_COLS = 110;
+
+interface FloorDisplaceOffset {
+  readonly ox: number;
+  readonly oz: number;
+  readonly distPenalty: number;
+}
+
+/** 5×5 neighborhood offsets sorted by ascending Euclidean distance from `(0, 0)` for fast early-exit. */
+const FLOOR_DISPLACE_OFFSETS: readonly FloorDisplaceOffset[] = (() => {
+  const list: FloorDisplaceOffset[] = [];
+  for (let ox = -2; ox <= 2; ox += 1) {
+    for (let oz = -2; oz <= 2; oz += 1) {
+      list.push({ ox, oz, distPenalty: Math.hypot(ox, oz) * 0.18 });
+    }
+  }
+  list.sort((a, b) => a.distPenalty - b.distPenalty || a.ox - b.ox || a.oz - b.oz);
+  return list;
+})();
 
 /**
- * Exact front boundary `bX` of the steel bucket profile at height `bY` (matching
- * `skidSteerBucketGeometry()`): `18.6` along the floor & forged teeth, tapering cleanly across
- * the beveled cheek lip to `13.2` along the side cheek plates — eliminating both the invisible
- * phantom gap ahead of a downward-tilted bucket and any dirt clipping back inside the bucket.
+ * Inner (cavity-facing) X surface of the angled steel back wall & upper spill guard at height `bY`,
+ * matching `skidSteerBucketGeometry()`.
+ */
+function backWallInnerX(bY: number): number {
+  if (bY >= 7.8) {
+    // Upper yellow spill guard lip tilts slightly forward over the back wall (`bY ∈ [7.8, 10.4]`).
+    return 2.2;
+  }
+  return 2.35 - (bY + 2.6) * 0.182;
+}
+
+/** Outer (rear-facing) X surface of the steel back wall (at least 2.2 vx thick to prevent tunneling). */
+function backWallOuterX(bY: number): number {
+  return Math.min(-0.8, backWallInnerX(bY) - 2.2);
+}
+
+/**
+ * Front edge `bX` of the steel side cheek plates (and floor/teeth below `bY = -1.2`) at height `bY`,
+ * matching `skidSteerBucketGeometry()`.
  */
 function bucketFrontProfileX(bY: number): number {
   if (bY <= -1.2) {
     return BOX_MAX_X;
   }
-  if (bY <= 1.8) {
-    const t = (bY + 1.2) / 3.0;
+  if (bY <= 2.2) {
+    const t = (bY + 1.2) / 3.4;
     return BOX_MAX_X - t * (BOX_MAX_X - 13.2);
   }
   return 13.2;
+}
+
+/**
+ * True when bucket-local point `(bX, bY, bZ)` intersects the actual SOLID steel plates of the
+ * hollow loader scoop (floor + cutting lip/teeth, angled back wall + upper spill guard, or
+ * left/right side cheek plates) — returning `false` throughout the open hollow interior cavity.
+ */
+function isInSteelShell(bX: number, bY: number, bZ: number): boolean {
+  if (bY < BOX_MIN_Y || bY > BOX_MAX_Y || Math.abs(bZ) > BOX_HALF_Z) {
+    return false;
+  }
+  if (bX < backWallOuterX(bY)) {
+    return false;
+  }
+  // 1. Solid steel bottom floor plate and beveled cutting lip (forged teeth past 16.7 are narrow).
+  if (bY <= SHELL_FLOOR_TOP_Y && bX <= SHELL_FLOOR_MAX_X) {
+    return true;
+  }
+  // 2. Solid angled steel back wall and upper yellow spill guard lip.
+  if (bX <= backWallInnerX(bY)) {
+    return true;
+  }
+  // 3. Solid left and right steel side cheek plates (strictly along the outer Z rims).
+  if (Math.abs(bZ) >= CHEEK_INNER_HALF_Z && bY <= CHEEK_MAX_Y && bX <= bucketFrontProfileX(bY)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * True when bucket-local point `(bX, bY, bZ)` lies inside the open hollow interior cavity
+ * bounded by the steel back wall, floor plate, and left/right side cheek plates.
+ */
+function isInHollowCavity(bX: number, bY: number, bZ: number): boolean {
+  return (
+    bY > SHELL_FLOOR_TOP_Y &&
+    bY <= MOUTH_MAX_Y &&
+    Math.abs(bZ) < CHEEK_INNER_HALF_Z &&
+    bX > backWallInnerX(bY) &&
+    bX <= bucketFrontProfileX(bY)
+  );
 }
 
 /**
@@ -152,6 +239,38 @@ export class SkidSteerTerrain {
   private readonly edgeLowY = new Int16Array(64);
   private readonly chainX = new Int16Array(MAX_PUSH_CHAIN_LEN + 2);
   private readonly chainZ = new Int16Array(MAX_PUSH_CHAIN_LEN + 2);
+  private readonly batchConfigScratch = {
+    contactX: 0,
+    contactY: 0,
+    contactZ: 0,
+    dirX: 1,
+    dirZ: 0,
+    backSpeedMin: 1,
+    backSpeedMax: 4,
+    liftSpeedMin: 0,
+    liftSpeedMax: 2,
+    lateralSpread: 2,
+    rearOffsetMin: 0.15,
+    rearOffsetMax: 1.0,
+    liftOffsetMin: 0,
+    liftOffsetMax: 0.5,
+    escapeRadius: 0.8,
+    dustSizeMin: 0.45,
+    dustSizeMax: 1.0,
+    dustAgeMin: 10,
+    dustAgeMax: 20,
+    maxDustCount: 4,
+    clodBounceChance: 0.1,
+    ejectaBounceChance: 0.08,
+  };
+  private readonly flushStatsScratch: DirectionalDebrisFlushStats = {
+    launchedClods: 0,
+    launchedClodVoxels: 0,
+    launchedEjecta: 0,
+    dustEmitted: 0,
+  };
+  private hasOverburdenSnapshot = false;
+  private lastTerrainRev = -1;
 
   private prevEdgeX = Number.NaN;
   private prevEdgeY = Number.NaN;
@@ -159,6 +278,29 @@ export class SkidSteerTerrain {
   private prevHeelX = Number.NaN;
   private prevHeelY = Number.NaN;
   private prevHeelZ = Number.NaN;
+  private activeLoader: SkidSteer | null = null;
+  private solidAabbMinX = 0;
+  private solidAabbMaxX = -1;
+  private solidAabbMinY = 0;
+  private solidAabbMaxY = -1;
+  private solidAabbMinZ = 0;
+  private solidAabbMaxZ = -1;
+
+  private readonly isCellBlockedByBucket = (x: number, y: number, z: number): boolean => {
+    const loader = this.activeLoader;
+    if (
+      !loader ||
+      x < this.solidAabbMinX ||
+      x > this.solidAabbMaxX ||
+      y < this.solidAabbMinY ||
+      y > this.solidAabbMaxY ||
+      z < this.solidAabbMinZ ||
+      z > this.solidAabbMaxZ
+    ) {
+      return false;
+    }
+    return this.isInsideSolidBucket(loader, x, y, z);
+  };
 
   readonly onStep: SkidSteerTerrainHandler = (loader, command, dt) =>
     this.update(loader, command, dt);
@@ -167,7 +309,16 @@ export class SkidSteerTerrain {
     this.world = world;
   }
 
+  dispose(): void {
+    this.activeLoader = null;
+    this.hasOverburdenSnapshot = false;
+    this.lastTerrainRev = -1;
+    this.world.setSolidBlocker?.(null);
+  }
+
   update(loader: SkidSteer, command: SkidSteerCommand, dt: number): boolean {
+    this.activeLoader = loader;
+    this.world.setSolidBlocker?.(this.isCellBlockedByBucket);
     this.refreshBucketFrame(loader);
     const b = loader.bucket;
     const invDt = 1 / Math.max(dt, 1e-6);
@@ -179,6 +330,20 @@ export class SkidSteerTerrain {
     const vHeelX = hasPrev ? (b.heelWorldX - this.prevHeelX) * invDt : 0;
     const vHeelY = hasPrev ? (b.heelWorldY - this.prevHeelY) * invDt : 0;
     const vHeelZ = hasPrev ? (b.heelWorldZ - this.prevHeelZ) * invDt : 0;
+
+    const edgeSpeed = Math.hypot(vEdgeX, vEdgeY, vEdgeZ);
+    const heelSpeed = Math.hypot(vHeelX, vHeelY, vHeelZ);
+    const activeBoomPress = (command.boom ?? 0) < -0.1;
+    const hasActiveMotion =
+      edgeSpeed >= MIN_CONTACT_MOTION || heelSpeed >= MIN_CONTACT_MOTION || activeBoomPress;
+    const poseUnchanged =
+      hasPrev &&
+      Math.abs(b.edgeWorldX - this.prevEdgeX) < 1e-5 &&
+      Math.abs(b.edgeWorldY - this.prevEdgeY) < 1e-5 &&
+      Math.abs(b.edgeWorldZ - this.prevEdgeZ) < 1e-5 &&
+      Math.abs(b.heelWorldX - this.prevHeelX) < 1e-5 &&
+      Math.abs(b.heelWorldY - this.prevHeelY) < 1e-5 &&
+      Math.abs(b.heelWorldZ - this.prevHeelZ) < 1e-5;
 
     let mutated = false;
     const spillLimit = bucketRetentionCapacity(b.worldPitch, b.cargoCapacity);
@@ -194,12 +359,19 @@ export class SkidSteerTerrain {
       }
     }
 
-    // 2. 3D geometric cutting-mouth carving and closed-shell grading/bulldozing.
+    const currentTerrainRev = this.world.terrainRevision ?? -1;
+    const terrainUnchanged = currentTerrainRev >= 0 && currentTerrainRev === this.lastTerrainRev;
+
+    // 2. 3D geometric cutting-mouth carving and solid-steel anti-penetration/grading/bulldozing.
     if (
+      (hasActiveMotion || !poseUnchanged || !terrainUnchanged) &&
       this.carveAndGrade3D(
         loader,
         command,
         scoopLimit,
+        spillLimit,
+        activeBoomPress,
+        edgeSpeed,
         vEdgeX,
         vEdgeY,
         vEdgeZ,
@@ -210,6 +382,17 @@ export class SkidSteerTerrain {
     ) {
       mutated = true;
     }
+
+    // 3. Measure live overburden dirt sitting ABOVE the steel floor vs subsoil BELOW it,
+    //    and apply physical squeeze-anchoring resistance when buried in a heavy mound.
+    this.updateOverburdenAndAnchor(
+      loader,
+      command,
+      hasActiveMotion,
+      mutated || !terrainUnchanged,
+      poseUnchanged,
+    );
+    this.lastTerrainRev = this.world.terrainRevision ?? -1;
 
     this.prevEdgeX = b.edgeWorldX;
     this.prevEdgeY = b.edgeWorldY;
@@ -239,6 +422,30 @@ export class SkidSteerTerrain {
     this.bRight.x = this.rightScratch.x;
     this.bRight.y = this.rightScratch.y;
     this.bRight.z = this.rightScratch.z;
+
+    const b = loader.bucket;
+    const wCX = b.hingeWorldX + BOX_CENTER_X * this.bFwd.x + BOX_CENTER_Y * this.bUp.x;
+    const wCY = b.hingeWorldY + BOX_CENTER_X * this.bFwd.y + BOX_CENTER_Y * this.bUp.y;
+    const wCZ = b.hingeWorldZ + BOX_CENTER_X * this.bFwd.z + BOX_CENTER_Y * this.bUp.z;
+    const extX =
+      Math.abs(this.bFwd.x) * BOX_HALF_X +
+      Math.abs(this.bUp.x) * BOX_HALF_Y +
+      Math.abs(this.bRight.x) * BOX_HALF_Z;
+    const extY =
+      Math.abs(this.bFwd.y) * BOX_HALF_X +
+      Math.abs(this.bUp.y) * BOX_HALF_Y +
+      Math.abs(this.bRight.y) * BOX_HALF_Z;
+    const extZ =
+      Math.abs(this.bFwd.z) * BOX_HALF_X +
+      Math.abs(this.bUp.z) * BOX_HALF_Y +
+      Math.abs(this.bRight.z) * BOX_HALF_Z;
+
+    this.solidAabbMinX = Math.floor(wCX - extX);
+    this.solidAabbMaxX = Math.floor(wCX + extX);
+    this.solidAabbMinY = Math.floor(wCY - extY);
+    this.solidAabbMaxY = Math.floor(wCY + extY);
+    this.solidAabbMinZ = Math.floor(wCZ - extZ);
+    this.solidAabbMaxZ = Math.floor(wCZ + extZ);
   }
 
   /** Pour `excess` cargo voxels out of the front cutting lip under gravity with exact conservation. */
@@ -269,30 +476,30 @@ export class SkidSteerTerrain {
     const pourSpeed = Math.max(3, edgeFwdSpeed * 0.2 + 2.8 + tiltUrgency * 3.0);
     const halfSpan = SKID_STEER_BUCKET_WIDTH * 0.42;
 
-    this.world.beginDirectionalDebrisBatch({
-      contactX: b.edgeWorldX,
-      contactY: clamp(b.edgeWorldY, 1, this.world.height - 2),
-      contactZ: b.edgeWorldZ,
-      dirX,
-      dirZ,
-      backSpeedMin: pourSpeed * 0.3,
-      backSpeedMax: pourSpeed,
-      liftSpeedMin: clamp(vEdgeY * 0.25 - 6, -14, -1),
-      liftSpeedMax: clamp(vEdgeY * 0.25 - 1, -10, 2),
-      lateralSpread: 1.5,
-      rearOffsetMin: 0.15,
-      rearOffsetMax: 1.1,
-      liftOffsetMin: -0.6,
-      liftOffsetMax: 0.3,
-      escapeRadius: 0.8,
-      dustSizeMin: 0.55,
-      dustSizeMax: 1.15,
-      dustAgeMin: 12,
-      dustAgeMax: 24,
-      maxDustCount: 4,
-      clodBounceChance: 0.1,
-      ejectaBounceChance: 0.08,
-    });
+    const cfg = this.batchConfigScratch;
+    cfg.contactX = b.edgeWorldX;
+    cfg.contactY = clamp(b.edgeWorldY, 1, this.world.height - 2);
+    cfg.contactZ = b.edgeWorldZ;
+    cfg.dirX = dirX;
+    cfg.dirZ = dirZ;
+    cfg.backSpeedMin = pourSpeed * 0.3;
+    cfg.backSpeedMax = pourSpeed;
+    cfg.liftSpeedMin = clamp(vEdgeY * 0.25 - 6, -14, -1);
+    cfg.liftSpeedMax = clamp(vEdgeY * 0.25 - 1, -10, 2);
+    cfg.lateralSpread = 1.5;
+    cfg.rearOffsetMin = 0.15;
+    cfg.rearOffsetMax = 1.1;
+    cfg.liftOffsetMin = -0.6;
+    cfg.liftOffsetMax = 0.3;
+    cfg.escapeRadius = 0.8;
+    cfg.dustSizeMin = 0.55;
+    cfg.dustSizeMax = 1.15;
+    cfg.dustAgeMin = 12;
+    cfg.dustAgeMax = 24;
+    cfg.maxDustCount = 4;
+    cfg.clodBounceChance = 0.1;
+    cfg.ejectaBounceChance = 0.08;
+    this.world.beginDirectionalDebrisBatch(cfg);
 
     let dumped = 0;
     let debrisAdded = 0;
@@ -359,7 +566,7 @@ export class SkidSteerTerrain {
     }
 
     if (debrisAdded > 0) {
-      this.world.flushDirectionalDebrisBatch();
+      this.world.flushDirectionalDebrisBatch(this.flushStatsScratch);
     }
     return dumped > 0;
   }
@@ -372,6 +579,9 @@ export class SkidSteerTerrain {
     loader: SkidSteer,
     command: SkidSteerCommand,
     holdLimit: number,
+    spillLimit: number,
+    activeBoomPress: boolean,
+    edgeSpeed: number,
     vEdgeX: number,
     vEdgeY: number,
     vEdgeZ: number,
@@ -380,37 +590,36 @@ export class SkidSteerTerrain {
     vHeelZ: number,
   ): boolean {
     const b = loader.bucket;
-    const edgeSpeed = Math.hypot(vEdgeX, vEdgeY, vEdgeZ);
-    const heelSpeed = Math.hypot(vHeelX, vHeelY, vHeelZ);
-    const activeBoomPress = (command.boom ?? 0) < -0.1;
+    const activeBoomLift = (command.boom ?? 0) > 0.1;
     const activeCurlInput = (command.bucketTilt ?? 0) > 0.1;
-
-    // Require genuine physical motion (or downward hydraulic press) to disturb terrain.
-    if (edgeSpeed < MIN_CONTACT_MOTION && heelSpeed < MIN_CONTACT_MOTION && !activeBoomPress) {
-      return false;
-    }
 
     // Decompose cutting-edge velocity into the bucket's own frame.
     const vMouthFwd = vEdgeX * this.bFwd.x + vEdgeY * this.bFwd.y + vEdgeZ * this.bFwd.z;
     const vMouthUp = vEdgeX * this.bUp.x + vEdgeY * this.bUp.y + vEdgeZ * this.bUp.z;
     const vHeelDown = -(vHeelX * this.bUp.x + vHeelY * this.bUp.y + vHeelZ * this.bUp.z);
 
-    // Determine whether the open front cutting edge is physically feeding material into the scoop:
-    // 1) Forward cutting: vehicle driving forward with bucket within a scoopable pitch window
-    //    (steeply downward-tipped buckets act as a dozer/scraper blade rather than filling & spilling).
+    // Determine whether the open front cutting edge / hollow cavity is physically ingesting dirt:
+    // 1) Forward cutting: vehicle driving forward with bucket within a scoopable pitch window.
     const forwardCutting =
       loader.speed > 1.2 &&
       vMouthFwd > 1.0 &&
       b.worldPitch >= MIN_FORWARD_SLICE_PITCH &&
       b.worldPitch < MAX_FORWARD_SLICE_PITCH;
-    // 2) Breakout curl: teeth actively sweeping upward through material engaged at the front lip
-    //    (requires actual upward tooth velocity so holding curl at the mechanical stop does nothing).
+    // 2) Breakout curl: teeth actively sweeping upward through material engaged at the front lip.
     const curlingIntoMaterial =
       activeCurlInput &&
       vMouthUp > 1.2 &&
       b.worldPitch >= MIN_FORWARD_SLICE_PITCH &&
       b.worldPitch < 0.68;
-    const mouthCanIngest = forwardCutting || curlingIntoMaterial;
+    // 3) Lifting out of a buried mound: open top facing upward while boom raises dirt resting
+    //    inside the hollow cavity into bucket cargo (excess above holdLimit spills off naturally!).
+    const liftingMoundLoad =
+      activeBoomLift &&
+      vEdgeY > 0.8 &&
+      vHeelY > 0.8 &&
+      b.worldPitch >= MIN_FORWARD_SLICE_PITCH &&
+      b.worldPitch < 0.72;
+    const mouthCanIngest = forwardCutting || curlingIntoMaterial || liftingMoundLoad;
     const backDragging = vMouthFwd < -0.8 || loader.speed < -0.2;
     const forwardPushing = loader.speed > 1.2 && !backDragging;
     const fullBladeBulldoze = forwardPushing && (!mouthCanIngest || b.cargoCount >= holdLimit);
@@ -421,40 +630,14 @@ export class SkidSteerTerrain {
     const targetGradeY = Math.floor(contactGroundY);
     const lowCount = this.collectLowPockets(loader, backDragging, targetGradeY);
 
-    // Compute exact horizontal world AABB enclosing the 3D rotated bucket OBB.
-    const wCX = b.hingeWorldX + BOX_CENTER_X * this.bFwd.x + BOX_CENTER_Y * this.bUp.x;
-    const wCZ = b.hingeWorldZ + BOX_CENTER_X * this.bFwd.z + BOX_CENTER_Y * this.bUp.z;
-    const extX =
-      Math.abs(this.bFwd.x) * BOX_HALF_X +
-      Math.abs(this.bUp.x) * BOX_HALF_Y +
-      Math.abs(this.bRight.x) * BOX_HALF_Z;
-    const extZ =
-      Math.abs(this.bFwd.z) * BOX_HALF_X +
-      Math.abs(this.bUp.z) * BOX_HALF_Y +
-      Math.abs(this.bRight.z) * BOX_HALF_Z;
-
-    const minIX = Math.max(0, Math.floor(wCX - extX));
-    const maxIX = Math.min(this.world.width - 1, Math.floor(wCX + extX));
-    const minIZ = Math.max(0, Math.floor(wCZ - extZ));
-    const maxIZ = Math.min(this.world.depth - 1, Math.floor(wCZ + extZ));
-
-    // Sweep columns front-to-back along the bucket's forward direction so teeth carve the leading face first.
-    const xForward = this.bFwd.x >= 0;
-    const zForward = this.bFwd.z >= 0;
-    const xStart = xForward ? maxIX : minIX;
-    const xStep = xForward ? -1 : 1;
-    const zStart = zForward ? maxIZ : minIZ;
-    const zStep = zForward ? -1 : 1;
-
-    const mouthMinX = forwardCutting ? MOUTH_MIN_X : MOUTH_CURL_MIN_X;
-    const maxMouthCuts = activeBoomPress && edgeSpeed < 2.5 ? 10 : MAX_MOUTH_CUTS_PER_STEP;
-    const maxShellGrades =
-      activeBoomPress && heelSpeed < 2.5
-        ? 10
-        : fullBladeBulldoze
-          ? MAX_PUSH_VOXELS_PER_STEP
-          : MAX_BACKDRAG_VOXELS_PER_STEP;
-    const maxColLayers = fullBladeBulldoze ? MAX_PUSH_LAYERS_PER_COLUMN : MAX_LAYERS_PER_COLUMN;
+    // Reuse precomputed world AABB from `refreshBucketFrame`.
+    const minIX = Math.max(0, this.solidAabbMinX);
+    const maxIX = Math.min(this.world.width - 1, this.solidAabbMaxX);
+    const minIZ = Math.max(0, this.solidAabbMinZ);
+    const maxIZ = Math.min(this.world.depth - 1, this.solidAabbMaxZ);
+    if (minIX > maxIX || minIZ > maxIZ) {
+      return false;
+    }
 
     // Dominant horizontal push direction for tumbled carved clods & scraped spoil.
     const avgVx = (vEdgeX + vHeelX) * 0.5;
@@ -462,6 +645,22 @@ export class SkidSteerTerrain {
     const avgHoriz = Math.hypot(avgVx, avgVz);
     const pushDirX = avgHoriz > 0.5 ? avgVx / avgHoriz : Math.cos(loader.chassis.heading);
     const pushDirZ = avgHoriz > 0.5 ? avgVz / avgHoriz : Math.sin(loader.chassis.heading);
+
+    // Sweep columns front-to-back along the active motion direction so leading cells clear first.
+    const sweepDirX = avgHoriz > 0.5 ? pushDirX : this.bFwd.x;
+    const sweepDirZ = avgHoriz > 0.5 ? pushDirZ : this.bFwd.z;
+    const xForward = sweepDirX >= 0;
+    const zForward = sweepDirZ >= 0;
+    const xStart = xForward ? maxIX : minIX;
+    const xStep = xForward ? -1 : 1;
+    const zStart = zForward ? maxIZ : minIZ;
+    const zStep = zForward ? -1 : 1;
+
+    const maxMouthCuts = activeBoomPress && edgeSpeed < 2.5 ? 10 : MAX_MOUTH_CUTS_PER_STEP;
+    // Solid steel plates NEVER allow soft dirt to phase through them: keep full steel-clear budget
+    // regardless of speed or boom direction so the boundary between below/steel/above stays crisp.
+    const maxShellGrades = fullBladeBulldoze ? MAX_PUSH_VOXELS_PER_STEP : MAX_STEEL_CLEAR_PER_STEP;
+    const maxColLayers = MAX_PUSH_LAYERS_PER_COLUMN;
 
     let mouthCuts = 0;
     let shellGrades = 0;
@@ -491,7 +690,7 @@ export class SkidSteerTerrain {
         iz += zStep
       ) {
         const topY = this.world.getSurfaceY(ix, iz);
-        if (topY < 1) {
+        if (topY < 1 || topY < this.solidAabbMinY) {
           continue;
         }
         const dz = iz + 0.5 - b.hingeWorldZ;
@@ -516,8 +715,8 @@ export class SkidSteerTerrain {
           continue;
         }
 
-        const stopY = Math.max(yLo, yHi - maxColLayers + 1);
-        for (let y = yHi; y >= stopY; y -= 1) {
+        let colMoved = 0;
+        for (let y = yHi; y >= yLo && colMoved < maxColLayers; y -= 1) {
           const mat = this.world.get(ix, y, iz);
           if (mat === MaterialId.Empty || MATERIALS[mat].phase === "liquid") {
             continue;
@@ -532,31 +731,33 @@ export class SkidSteerTerrain {
           const bX = x0 + dy * this.bFwd.y;
           const bY = y0 + dy * this.bUp.y;
           const bZ = z0 + dy * this.bRight.y;
-          const frontLimitX = bucketFrontProfileX(bY);
-          if (bX > frontLimitX) {
-            continue;
-          }
+
+          const inHollow = isInHollowCavity(bX, bY, bZ);
+          const inSteel = isInSteelShell(bX, bY, bZ);
+          const inCuttingEdge =
+            bX >= CUTTING_LIP_MIN_X &&
+            bX <= BOX_MAX_X &&
+            bY >= MOUTH_MIN_Y &&
+            bY <= SHELL_FLOOR_TOP_Y &&
+            Math.abs(bZ) < CHEEK_INNER_HALF_Z;
 
           const inOpenMouth =
             mouthCanIngest &&
-            bX >= mouthMinX &&
-            bX <= frontLimitX &&
-            bY >= MOUTH_MIN_Y &&
-            bY <= MOUTH_MAX_Y &&
-            Math.abs(bZ) <= MOUTH_INNER_HALF_Z;
-
-          const inClosedShell =
-            !inOpenMouth &&
-            ((forwardPushing && !mouthCanIngest) ||
-              bY <= SHELL_FLOOR_TOP_Y ||
-              bX <= SHELL_BACK_MAX_X ||
-              backDragging ||
-              activeBoomPress ||
-              vHeelDown > 0.6);
+            b.cargoCount < holdLimit &&
+            colMoved < MAX_LAYERS_PER_COLUMN &&
+            (inHollow || inCuttingEdge);
+          // Only the actual solid steel plates (floor/teeth, back wall/spill guard, side cheeks)
+          // and any cargo pile already resting inside the scoop displace dirt — the empty hollow
+          // interior lets dirt physically enter right up to the steel walls with zero invisible barrier!
+          const inClosedShell = !inOpenMouth && (inSteel || loader.hasCargoAt(bX, bY, bZ));
 
           if (inOpenMouth) {
             if (mouthCuts >= maxMouthCuts) {
-              continue;
+              // If the voxel is ALSO intersecting solid steel (cutting lip), fall through to shell clearing
+              // so dirt never stays phasing through the steel lip when mouthCuts hits its per-tick budget!
+              if (!inSteel || shellGrades >= maxShellGrades) {
+                continue;
+              }
             }
           } else if (inClosedShell) {
             if (shellGrades >= maxShellGrades) {
@@ -566,22 +767,25 @@ export class SkidSteerTerrain {
             continue;
           }
 
+          const handleAsOpenMouth = inOpenMouth && mouthCuts < maxMouthCuts;
           const shade = this.world.getShade(ix, y, iz);
           let moved = false;
 
-          if (inOpenMouth) {
-            // Genuine open-mouth cutting: feed central throat voxels into cargo up to gravity holdLimit,
-            // while shearing a natural fraction off the teeth & outer cheek edges as tumbling clods!
+          if (handleAsOpenMouth) {
+            // Genuine open-mouth cutting: voxels already deep inside the hollow cavity scoop
+            // directly into cargo, while the leading cutting lip & outer cheeks shear a natural
+            // fraction off as tumbling bow-wave clods!
             if (b.cargoCount < holdLimit) {
-              const centralMouth = Math.abs(bZ) <= MOUTH_INNER_HALF_Z - 1.5 && bY <= 5.2;
-              const captureChance = centralMouth ? 84 : 52;
-              if (this.world.nextInt(100) < captureChance) {
+              const deepInterior =
+                bX < FRONT_CLOD_ZONE_MIN_X && Math.abs(bZ) <= CHEEK_INNER_HALF_Z - 1.0;
+              const centralMouth = Math.abs(bZ) <= CHEEK_INNER_HALF_Z - 1.5 && bY <= 5.2;
+              const captureChance = deepInterior ? 100 : centralMouth ? 88 : 56;
+              if (captureChance >= 100 || this.world.nextInt(100) < captureChance) {
                 moved = loader.pushCargo(mat, shade, bZ);
               }
             }
 
-            // Overflow or sheared edge dirt fills nearby low hollows under the cutting lip or
-            // gets bulldozed forward into a rolling mound ahead of the bucket when full.
+            // Sheared lip dirt fills nearby low hollows right beneath the cutting edge.
             if (!moved && lowCount > 0 && bY <= SHELL_FLOOR_TOP_Y + 0.8) {
               const filled = this.tryFillLowPocket(lowCount, lowCursor, targetGradeY, mat, shade);
               if (filled >= 0) {
@@ -589,26 +793,17 @@ export class SkidSteerTerrain {
                 moved = true;
               }
             }
-            if (!moved && b.cargoCount >= holdLimit && avgHoriz >= MIN_CLOD_TRANSLATION_SPEED) {
-              moved = this.tryCellularChainPush(
-                loader,
-                ix,
-                y,
-                iz,
-                pushDirX,
-                pushDirZ,
-                targetGradeY,
-                false,
-                mat,
-                shade,
-              );
-            }
           } else {
-            // Closed steel underside / rear heel / back wall / downward dozer blade / reverse back-drag:
+            // Solid steel floor/teeth, angled back wall/spill guard, side cheeks, or full cargo pile:
             // NEVER vacuums into cargo! Compacts loose snow/sand, fills nearby low hollows flush
             // with grade, or physically chain-pushes soil forward into an emergent rolling granular pile.
-            if ((activeBoomPress || vHeelDown > 0.8) && this.world.compactVoxel(ix, y, iz)) {
+            if (
+              (activeBoomPress || vHeelDown > 0.8) &&
+              !inSteel &&
+              this.world.compactVoxel(ix, y, iz)
+            ) {
               shellGrades += 1;
+              colMoved += 1;
               cutHardnessSum += spec.hardness * 0.5;
               continue;
             }
@@ -641,9 +836,9 @@ export class SkidSteerTerrain {
           if (
             !moved &&
             avgHoriz >= MIN_CLOD_TRANSLATION_SPEED &&
-            (inOpenMouth || clodCount < maxShellClods)
+            (handleAsOpenMouth || clodCount < maxShellClods)
           ) {
-            const shiftDist = inOpenMouth ? 3.5 : 2.2;
+            const shiftDist = handleAsOpenMouth ? 3.5 : 2.2;
             const spawnX = clamp(Math.round(ix + pushDirX * shiftDist), 0, this.world.width - 1);
             const spawnZ = clamp(Math.round(iz + pushDirZ * shiftDist), 0, this.world.depth - 1);
             const spawnSurface = this.world.getSurfaceY(spawnX, spawnZ);
@@ -655,33 +850,33 @@ export class SkidSteerTerrain {
 
             if (!clodBatchStarted) {
               clodBatchStarted = true;
-              const launchSpeed = inOpenMouth
+              const launchSpeed = handleAsOpenMouth
                 ? Math.max(7, Math.min(24, avgHoriz * 0.3 + 5.5))
                 : Math.max(2.0, Math.min(6.5, avgHoriz * 0.14 + 1.5));
-              this.world.beginDirectionalDebrisBatch({
-                contactX: b.edgeWorldX,
-                contactY: clamp(contactGroundY, 1, this.world.height - 2),
-                contactZ: b.edgeWorldZ,
-                dirX: pushDirX,
-                dirZ: pushDirZ,
-                backSpeedMin: launchSpeed * 0.45,
-                backSpeedMax: launchSpeed,
-                liftSpeedMin: inOpenMouth ? 3.0 : 0.4,
-                liftSpeedMax: inOpenMouth ? 8.0 : 1.8,
-                lateralSpread: inOpenMouth ? 4.5 : 2.0,
-                rearOffsetMin: 0.3,
-                rearOffsetMax: inOpenMouth ? 1.8 : 0.9,
-                liftOffsetMin: 0.1,
-                liftOffsetMax: inOpenMouth ? 0.8 : 0.3,
-                escapeRadius: 0.8,
-                dustSizeMin: 0.45,
-                dustSizeMax: 1.0,
-                dustAgeMin: 10,
-                dustAgeMax: 20,
-                maxDustCount: inOpenMouth ? 4 : 2,
-                clodBounceChance: inOpenMouth ? 0.14 : 0.05,
-                ejectaBounceChance: inOpenMouth ? 0.12 : 0.04,
-              });
+              const cfg = this.batchConfigScratch;
+              cfg.contactX = b.edgeWorldX;
+              cfg.contactY = clamp(contactGroundY, 1, this.world.height - 2);
+              cfg.contactZ = b.edgeWorldZ;
+              cfg.dirX = pushDirX;
+              cfg.dirZ = pushDirZ;
+              cfg.backSpeedMin = launchSpeed * 0.45;
+              cfg.backSpeedMax = launchSpeed;
+              cfg.liftSpeedMin = handleAsOpenMouth ? 3.0 : 0.4;
+              cfg.liftSpeedMax = handleAsOpenMouth ? 8.0 : 1.8;
+              cfg.lateralSpread = handleAsOpenMouth ? 4.5 : 2.0;
+              cfg.rearOffsetMin = 0.3;
+              cfg.rearOffsetMax = handleAsOpenMouth ? 1.8 : 0.9;
+              cfg.liftOffsetMin = 0.1;
+              cfg.liftOffsetMax = handleAsOpenMouth ? 0.8 : 0.3;
+              cfg.escapeRadius = 0.8;
+              cfg.dustSizeMin = 0.45;
+              cfg.dustSizeMax = 1.0;
+              cfg.dustAgeMin = 10;
+              cfg.dustAgeMax = 20;
+              cfg.maxDustCount = handleAsOpenMouth ? 4 : 2;
+              cfg.clodBounceChance = handleAsOpenMouth ? 0.14 : 0.05;
+              cfg.ejectaBounceChance = handleAsOpenMouth ? 0.12 : 0.04;
+              this.world.beginDirectionalDebrisBatch(cfg);
             }
             if (this.world.addDirectionalDebrisVoxel(spawnX, launchY, spawnZ, mat, shade)) {
               clodCount += 1;
@@ -689,9 +884,35 @@ export class SkidSteerTerrain {
             }
           }
 
+          // Strict solid-steel anti-penetration: if a diggable voxel still intersects the solid
+          // steel floor/lip/back/cheeks (e.g. slow movement, underground slice, or full heap),
+          // scoop it if it belongs to the active open mouth with remaining capacity, otherwise
+          // displace it cleanly UP ONTO the top of the steel floor / outside the shell so dirt
+          // NEVER phases through the black steel plates!
+          if (!moved && inSteel) {
+            if (handleAsOpenMouth && b.cargoCount < holdLimit) {
+              moved = loader.pushCargo(mat, shade, bZ);
+            }
+            if (!moved) {
+              moved = this.displaceOutOfSteelShell(
+                loader,
+                ix,
+                y,
+                iz,
+                bX,
+                bZ,
+                spillLimit,
+                backDragging,
+                mat,
+                shade,
+              );
+            }
+          }
+
           if (moved) {
             this.world.set(ix, y, iz, MaterialId.Empty);
-            if (inOpenMouth) {
+            colMoved += 1;
+            if (handleAsOpenMouth) {
               mouthCuts += 1;
               cutHardnessSum += spec.hardness;
             } else {
@@ -748,7 +969,7 @@ export class SkidSteerTerrain {
     }
 
     if (clodBatchStarted && clodCount > 0) {
-      this.world.flushDirectionalDebrisBatch();
+      this.world.flushDirectionalDebrisBatch(this.flushStatsScratch);
     }
     if (maxCutX >= minCutX) {
       this.world.collapseOverhangsInBounds(
@@ -761,10 +982,12 @@ export class SkidSteerTerrain {
       );
     }
 
-    // Apply physical digging/plowing resistance back onto the loader chassis proportional to cut hardness.
-    if (cutHardnessSum > 0) {
+    // Apply physical digging/plowing resistance back onto the heavy loader chassis only once
+    // displaced volume exceeds the hydrostatic breakout threshold.
+    const excessHardness = cutHardnessSum - PUSH_FREE_HARDNESS;
+    if (excessHardness > 0) {
       loader.applyBucketResistance(
-        clamp(cutHardnessSum * CARVE_DRAG_PER_HARDNESS, 0, MAX_CARVE_DRAG),
+        clamp(excessHardness * CARVE_DRAG_PER_HARDNESS, 0, MAX_CARVE_DRAG),
       );
     }
 
@@ -805,40 +1028,43 @@ export class SkidSteerTerrain {
     const halfW = Math.floor(SKID_STEER_BUCKET_WIDTH * 0.46);
     let lowCount = 0;
 
-    for (let lz = -halfW; lz <= halfW && lowCount < this.edgeLowX.length; lz += 2) {
-      const wx =
-        b.hingeWorldX +
-        scanBX * this.bFwd.x +
-        SKID_STEER_BUCKET_BOTTOM_OFFSET * this.bUp.x +
-        lz * this.bRight.x;
-      const wz =
-        b.hingeWorldZ +
-        scanBX * this.bFwd.z +
-        SKID_STEER_BUCKET_BOTTOM_OFFSET * this.bUp.z +
-        lz * this.bRight.z;
-      const ix = Math.floor(wx);
-      const iz = Math.floor(wz);
-      if (!this.world.inBounds(ix, 0, iz)) continue;
-      const topY = this.world.getSurfaceY(ix, iz);
-      // Only treat genuine nearby ruts/hollows right under the scraping blade (within 4 voxels)
-      // as grading pockets — never teleport dirt down to terrain far below a raised boom!
-      if (
-        topY >= 0 &&
-        topY >= targetGradeY - 4 &&
-        topY + 1 < targetGradeY &&
-        topY + 1 < this.world.height
-      ) {
-        this.edgeLowX[lowCount] = ix;
-        this.edgeLowZ[lowCount] = iz;
-        this.edgeLowY[lowCount] = topY + 1;
-        lowCount += 1;
+    for (let row = 0; row < 2 && lowCount < this.edgeLowX.length; row += 1) {
+      const bx = scanBX + (backDragging ? -row * 2 : row * 2);
+      for (let lz = -halfW; lz <= halfW && lowCount < this.edgeLowX.length; lz += 2) {
+        const wx =
+          b.hingeWorldX +
+          bx * this.bFwd.x +
+          SKID_STEER_BUCKET_BOTTOM_OFFSET * this.bUp.x +
+          lz * this.bRight.x;
+        const wz =
+          b.hingeWorldZ +
+          bx * this.bFwd.z +
+          SKID_STEER_BUCKET_BOTTOM_OFFSET * this.bUp.z +
+          lz * this.bRight.z;
+        const ix = Math.floor(wx);
+        const iz = Math.floor(wz);
+        if (!this.world.inBounds(ix, 0, iz)) continue;
+        const topY = this.world.getSurfaceY(ix, iz);
+        // Only treat genuine nearby ruts/hollows right under the scraping blade (within 4 voxels)
+        // as grading pockets — never teleport dirt down to terrain far below a raised boom!
+        if (
+          topY >= 0 &&
+          topY >= targetGradeY - 4 &&
+          topY + 1 < targetGradeY &&
+          topY + 1 < this.world.height
+        ) {
+          this.edgeLowX[lowCount] = ix;
+          this.edgeLowZ[lowCount] = iz;
+          this.edgeLowY[lowCount] = topY + 1;
+          lowCount += 1;
+        }
       }
     }
     return lowCount;
   }
 
-  /** Test whether voxel center `(x + 0.5, y + 0.5, z + 0.5)` lies inside the sloped 3D steel bucket. */
-  private isInsideSteelBucket(loader: SkidSteer, x: number, y: number, z: number): boolean {
+  /** Test whether voxel center `(x + 0.5, y + 0.5, z + 0.5)` intersects solid steel or carried cargo. */
+  private isInsideSolidBucket(loader: SkidSteer, x: number, y: number, z: number): boolean {
     const b = loader.bucket;
     const rdx = x + 0.5 - b.hingeWorldX;
     const rdy = y + 0.5 - b.hingeWorldY;
@@ -846,12 +1072,30 @@ export class SkidSteerTerrain {
     const candBX = rdx * this.bFwd.x + rdy * this.bFwd.y + rdz * this.bFwd.z;
     const candBY = rdx * this.bUp.x + rdy * this.bUp.y + rdz * this.bUp.z;
     const candBZ = rdx * this.bRight.x + rdy * this.bRight.y + rdz * this.bRight.z;
+    return isInSteelShell(candBX, candBY, candBZ) || loader.hasCargoAt(candBX, candBY, candBZ);
+  }
+
+  /**
+   * True when `(x, y, z)` intersects solid steel/cargo OR sits behind the overhanging back wall
+   * so Rankine upward shear inside the hollow cavity never teleports dirt onto the rear coupler.
+   */
+  private isInvalidShearTarget(loader: SkidSteer, x: number, y: number, z: number): boolean {
+    const b = loader.bucket;
+    const rdx = x + 0.5 - b.hingeWorldX;
+    const rdy = y + 0.5 - b.hingeWorldY;
+    const rdz = z + 0.5 - b.hingeWorldZ;
+    const candBX = rdx * this.bFwd.x + rdy * this.bFwd.y + rdz * this.bFwd.z;
+    const candBY = rdx * this.bUp.x + rdy * this.bUp.y + rdz * this.bUp.z;
+    const candBZ = rdx * this.bRight.x + rdy * this.bRight.y + rdz * this.bRight.z;
+    if (isInSteelShell(candBX, candBY, candBZ) || loader.hasCargoAt(candBX, candBY, candBZ)) {
+      return true;
+    }
     return (
-      candBX >= BOX_MIN_X &&
-      candBX <= bucketFrontProfileX(candBY) + 0.2 &&
+      Math.abs(candBZ) <= BOX_HALF_Z &&
       candBY >= BOX_MIN_Y &&
-      candBY <= BOX_MAX_Y &&
-      Math.abs(candBZ) <= BOX_HALF_Z
+      candBY <= BOX_MAX_Y + 2.0 &&
+      candBX >= -12.0 &&
+      candBX <= backWallInnerX(candBY)
     );
   }
 
@@ -881,12 +1125,12 @@ export class SkidSteerTerrain {
     mat: MaterialId,
     shade: number,
   ): boolean {
-    // 1. Walk along the push ray until exiting the solid steel bucket profile.
+    // 1. Walk along the push ray until exiting the solid steel shell (or carried cargo pile).
     let startDist = 1;
     let fx = ix;
     let fz = iz;
     let foundOutside = false;
-    for (let step = 1; step <= 18; step += 1) {
+    for (let step = 1; step <= 22; step += 1) {
       const cx = Math.round(ix + pushDirX * step);
       const cz = Math.round(iz + pushDirZ * step);
       if (cx === fx && cz === fz) continue;
@@ -895,7 +1139,7 @@ export class SkidSteerTerrain {
       if (!this.world.inBounds(fx, y, fz)) {
         return false;
       }
-      if (!this.isInsideSteelBucket(loader, fx, y, fz)) {
+      if (!this.isInsideSolidBucket(loader, fx, y, fz)) {
         startDist = step;
         foundOutside = true;
         break;
@@ -921,7 +1165,7 @@ export class SkidSteerTerrain {
           const placeY = Math.max(1, topY + 1);
           if (
             placeY <= maxRidgeY &&
-            !this.isInsideSteelBucket(loader, tx, placeY, tz) &&
+            !this.isInsideSolidBucket(loader, tx, placeY, tz) &&
             this.world.placeDebrisVoxel(tx, placeY, tz, mat, shade)
           ) {
             return true;
@@ -999,8 +1243,9 @@ export class SkidSteerTerrain {
 
     // 4. Rankine passive earth pressure upward shear: horizontal chain exceeded friction or hit
     //    bedrock, so compressed soil heaves UP onto the face/crest directly ahead of the blade!
-    //    Earthy's native 3D granular slumping then avalanches the steepened crest forward!
-    const maxHeapY = Math.min(this.world.height - 2, Math.max(targetGradeY, y) + 11);
+    //    Angled dozer blades build tall cohesive piles (+11); level-grading buckets keep a low ridge (+2).
+    const heapAllowance = loader.bucket.worldPitch < -0.25 ? 11 : 2;
+    const maxHeapY = Math.min(this.world.height - 2, Math.max(targetGradeY, y) + heapAllowance);
     let bestX = -1;
     let bestZ = -1;
     let bestY = maxHeapY + 1;
@@ -1008,6 +1253,7 @@ export class SkidSteerTerrain {
     let lastX = -1;
     let lastZ = -1;
 
+    const distPenalty = loader.bucket.worldPitch < -0.25 ? 0.25 : 0.12;
     for (let dist = 0; dist <= 6; dist += 1) {
       const tx = Math.round(fx + pushDirX * dist);
       const tz = Math.round(fz + pushDirZ * dist);
@@ -1018,8 +1264,8 @@ export class SkidSteerTerrain {
       const topY = this.world.getSurfaceY(tx, tz);
       const placeY = Math.max(y + 1, topY + 1);
       if (placeY > maxHeapY) continue;
-      if (this.isInsideSteelBucket(loader, tx, placeY, tz)) continue;
-      const score = placeY + dist * 0.45;
+      if (this.isInvalidShearTarget(loader, tx, placeY, tz)) continue;
+      const score = placeY + dist * distPenalty;
       if (score < bestScore) {
         bestScore = score;
         bestX = tx;
@@ -1032,6 +1278,298 @@ export class SkidSteerTerrain {
       return this.world.placeDebrisVoxel(bestX, bestY, bestZ, mat, shade);
     }
     return false;
+  }
+
+  /**
+   * Displace a diggable voxel currently intersecting the solid steel shell cleanly outside the
+   * steel plate along its true geometric escape direction:
+   * - Horizontal/digging floor plate (`bUp.y >= 0.55`): pushes the voxel UP onto the top of the
+   *   steel floor / overburden column inside the open cavity (never onto tall cheek rims!).
+   * - Vertical side cheek plates, angled back wall, or steeply tipped vertical blade (`bUp.y < 0.55`):
+   *   pushes the voxel HORIZONTALLY outward along the plate normal at cut grade (`py <= y + 2`)
+   *   so dirt never teleports up to the top of the cheeks or raised rear heel!
+   */
+  private displaceOutOfSteelShell(
+    loader: SkidSteer,
+    ix: number,
+    y: number,
+    iz: number,
+    bX: number,
+    bZ: number,
+    holdLimit: number,
+    backDragging: boolean,
+    mat: MaterialId,
+    shade: number,
+  ): boolean {
+    const onLeftCheek = bZ <= -CHEEK_INNER_HALF_Z;
+    const onRightCheek = bZ >= CHEEK_INNER_HALF_Z;
+    const onBackWall = bX <= 2.4;
+    const ownTopY = this.world.getSurfaceY(ix, iz);
+    const onFullCuttingLip = bX >= CUTTING_LIP_MIN_X && loader.bucket.cargoCount >= holdLimit;
+    const isFloorPlate =
+      !onLeftCheek && !onRightCheek && !onBackWall && !onFullCuttingLip && this.bUp.y >= 0.55;
+
+    // 1. Horizontal/digging floor plate: lift displaced dirt cleanly UP onto the top of the
+    //    steel floor plate (or the top of the overburden mound directly above the floor), while
+    //    never vaulting high over carried cargo inside the bucket!
+    if (isFloorPlate) {
+      const b = loader.bucket;
+      let bestX = -1;
+      let bestY = this.world.height;
+      let bestZ = -1;
+      let bestScore = Number.POSITIVE_INFINITY;
+
+      for (let i = 0; i < FLOOR_DISPLACE_OFFSETS.length; i += 1) {
+        const off = FLOOR_DISPLACE_OFFSETS[i];
+        if (!off) continue;
+        // Offsets are sorted by ascending distPenalty; once `y + 1 + distPenalty >= bestScore`,
+        // no remaining candidate can beat `bestScore`.
+        if (y + 1 + off.distPenalty >= bestScore) {
+          break;
+        }
+        const tx = ix + off.ox;
+        if (tx < 0 || tx >= this.world.width) continue;
+        const tz = iz + off.oz;
+        if (tz < 0 || tz >= this.world.depth) continue;
+        const colTop = this.world.getSurfaceY(tx, tz);
+        // Climb through contiguous world dirt sitting on top of the floor (e.g. buried in a
+        // deep mound), but stop immediately if hitting carried cargo so we never vault over cargo!
+        const scoreCapPy = Number.isFinite(bestScore)
+          ? Math.floor(bestScore - off.distPenalty)
+          : y + 16;
+        const maxPy = Math.min(
+          this.world.height - 1,
+          Math.max(y + 3, colTop + 1),
+          y + 16,
+          scoreCapPy,
+        );
+        if (maxPy < y + 1) continue;
+        const rdx = tx + 0.5 - b.hingeWorldX;
+        const rdz = tz + 0.5 - b.hingeWorldZ;
+        const baseBX = rdx * this.bFwd.x + rdz * this.bFwd.z;
+        const baseBY = rdx * this.bUp.x + rdz * this.bUp.z;
+        const baseBZ = rdx * this.bRight.x + rdz * this.bRight.z;
+        for (let py = y + 1; py <= maxPy; py += 1) {
+          if (this.world.get(tx, py, tz) !== MaterialId.Empty) continue;
+          const rdy = py + 0.5 - b.hingeWorldY;
+          const candBX = baseBX + rdy * this.bFwd.y;
+          const candBY = baseBY + rdy * this.bUp.y;
+          const candBZ = baseBZ + rdy * this.bRight.y;
+          if (isInSteelShell(candBX, candBY, candBZ)) continue;
+          if (loader.hasCargoAt(candBX, candBY, candBZ)) break;
+          // Verify the candidate lies over the open cavity/front, NOT perched on top of the
+          // tall side cheek plates or behind the rear spill guard.
+          if (Math.abs(candBZ) >= CHEEK_INNER_HALF_Z && candBY > 2.5) continue;
+          if (candBX <= backWallInnerX(candBY)) continue;
+
+          // Require genuine world soil or the actual steel plate directly underneath (never
+          // stacking world voxels on top of the carried cargo pile!).
+          const belowMat = py > 0 ? this.world.get(tx, py - 1, tz) : MaterialId.Stone;
+          const belowIsSteel =
+            py > 0 &&
+            isInSteelShell(candBX - this.bFwd.y, candBY - this.bUp.y, candBZ - this.bRight.y);
+          if (belowMat === MaterialId.Empty && !belowIsSteel) continue;
+
+          const score = py + off.distPenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            bestX = tx;
+            bestY = py;
+            bestZ = tz;
+          }
+          break;
+        }
+      }
+
+      if (bestX >= 0) {
+        return this.world.placeDebrisVoxel(bestX, bestY, bestZ, mat, shade);
+      }
+      // Fall through to horizontal forward/outward push if the cavity right above is occupied by cargo!
+    }
+
+    // 2. Vertical side cheek plates, angled back wall, or steeply pitched vertical blade:
+    //    push strictly HORIZONTALLY along the local outward plate normal at ground grade.
+    //    When bulldozing forward with a steeply angled blade (`bUp.y < 0.72`), keep cheek spoil
+    //    moving forward with the cohesive pile rather than spilling it laterally.
+    let dirX = 0;
+    let dirZ = 0;
+    const steepDozerPush = !backDragging && this.bUp.y < 0.72;
+    if (onLeftCheek && !steepDozerPush) {
+      dirX = -this.bRight.x;
+      dirZ = -this.bRight.z;
+    } else if (onRightCheek && !steepDozerPush) {
+      dirX = this.bRight.x;
+      dirZ = this.bRight.z;
+    } else if (backDragging) {
+      dirX = -Math.cos(loader.chassis.heading);
+      dirZ = -Math.sin(loader.chassis.heading);
+    } else {
+      dirX = Math.cos(loader.chassis.heading);
+      dirZ = Math.sin(loader.chassis.heading);
+    }
+    const dirLen = Math.hypot(dirX, dirZ);
+    if (dirLen > 1e-4) {
+      dirX /= dirLen;
+      dirZ /= dirLen;
+    } else {
+      dirX = 1;
+      dirZ = 0;
+    }
+
+    const allowDeepHeap = this.bUp.y >= 0.55 && !backDragging && ownTopY > y + 3;
+    const maxGradeY = Math.min(this.world.height - 1, y + (allowDeepHeap ? 14 : 2));
+    let lastX = ix;
+    let lastZ = iz;
+    let bestHorizX = -1;
+    let bestHorizY = maxGradeY + 1;
+    let bestHorizZ = -1;
+    for (let step = 1; step <= 6; step += 1) {
+      const tx = Math.round(ix + dirX * step);
+      const tz = Math.round(iz + dirZ * step);
+      if (tx === lastX && tz === lastZ) continue;
+      lastX = tx;
+      lastZ = tz;
+      if (!this.world.inBounds(tx, 1, tz)) continue;
+      const topY = this.world.getSurfaceY(tx, tz);
+      const placeY = Math.max(1, topY + 1);
+      if (placeY > maxGradeY) continue;
+      if (this.isInsideSolidBucket(loader, tx, placeY, tz)) continue;
+      if (
+        !backDragging &&
+        !onLeftCheek &&
+        !onRightCheek &&
+        this.isInvalidShearTarget(loader, tx, placeY, tz)
+      ) {
+        continue;
+      }
+      if (placeY < bestHorizY) {
+        bestHorizX = tx;
+        bestHorizY = placeY;
+        bestHorizZ = tz;
+        if (placeY <= y + 1) break;
+      }
+    }
+    if (bestHorizX >= 0) {
+      return this.world.placeDebrisVoxel(bestHorizX, bestHorizY, bestHorizZ, mat, shade);
+    }
+    return false;
+  }
+
+  /**
+   * Measure world soil resting strictly ABOVE the steel bucket floor (`overburdenLoad`) vs solid
+   * subsoil directly BENEATH the floor (`subsoilCols`). When both are present, the dirt squeezes
+   * the bucket between above and below, physically anchoring the skid-steer and weighting the nose.
+   */
+  private updateOverburdenAndAnchor(
+    loader: SkidSteer,
+    command: SkidSteerCommand,
+    hasActiveMotion: boolean,
+    mutated: boolean,
+    poseUnchanged: boolean,
+  ): void {
+    const b = loader.bucket;
+    // Gravity overburden presses down and squeezes the bucket most strongly when the floor is
+    // shallow enough to carry vertical load (100% in digging poses, tapering off on steep dozer blades).
+    const floorCarryFactor = clamp((this.bUp.y - 0.5) / 0.35, 0, 1);
+    if (floorCarryFactor <= 1e-4) {
+      b.overburdenLoad = 0;
+      b.anchorLoad = 0;
+      this.hasOverburdenSnapshot = true;
+      return;
+    }
+
+    if (!this.hasOverburdenSnapshot || hasActiveMotion || mutated || !poseUnchanged) {
+      const minIX = Math.max(0, this.solidAabbMinX);
+      const maxIX = Math.min(this.world.width - 1, this.solidAabbMaxX);
+      const minIZ = Math.max(0, this.solidAabbMinZ);
+      const maxIZ = Math.min(this.world.depth - 1, this.solidAabbMaxZ);
+
+      const stride = 2;
+      const areaWeight = stride * stride;
+      let overburdenVoxels = 0;
+      let subsoilCols = 0;
+
+      for (let ix = minIX; ix <= maxIX; ix += stride) {
+        const dx = ix + 0.5 - b.hingeWorldX;
+        for (let iz = minIZ; iz <= maxIZ; iz += stride) {
+          const dz = iz + 0.5 - b.hingeWorldZ;
+          const x0 = dx * this.bFwd.x + dz * this.bFwd.z;
+          const y0 = dx * this.bUp.x + dz * this.bUp.z;
+          const z0 = dx * this.bRight.x + dz * this.bRight.z;
+
+          // Solve world Y of the steel floor top (`bY = SHELL_FLOOR_TOP_Y`) at column `(ix, iz)`.
+          const dyFloorTop = (SHELL_FLOOR_TOP_Y - y0) / this.bUp.y;
+          const bXAtFloor = x0 + dyFloorTop * this.bFwd.y;
+          const bZAtFloor = z0 + dyFloorTop * this.bRight.y;
+          if (
+            bXAtFloor < 1.5 ||
+            bXAtFloor > SHELL_FLOOR_MAX_X ||
+            Math.abs(bZAtFloor) > BOX_HALF_Z
+          ) {
+            continue;
+          }
+
+          const floorTopWorldY = b.hingeWorldY + dyFloorTop;
+          const floorBotWorldY = floorTopWorldY - (SHELL_FLOOR_TOP_Y - BOX_MIN_Y) / this.bUp.y;
+
+          // 1. Count world soil strictly ABOVE the steel floor (hollow cavity + mound heaped on top).
+          const topY = this.world.getSurfaceY(ix, iz);
+          const startAboveY = Math.max(0, Math.ceil(floorTopWorldY - 0.5));
+          const endAboveY = Math.min(topY, Math.floor(floorTopWorldY + 18));
+          if (endAboveY >= startAboveY) {
+            let colAbove = 0;
+            for (let py = startAboveY; py <= endAboveY; py += 1) {
+              const mat = this.world.get(ix, py, iz);
+              if (mat !== MaterialId.Empty && MATERIALS[mat].phase !== "liquid") {
+                colAbove += 1;
+              }
+            }
+            overburdenVoxels += colAbove * areaWeight;
+          }
+
+          // 2. Check for solid subsoil directly BENEATH the steel floor underside.
+          const rawProbeY = clamp(Math.floor(floorBotWorldY), 0, this.world.height - 1);
+          const minBelowY = Math.max(0, rawProbeY - 2);
+          if (topY >= minBelowY) {
+            const probeBelowY = Math.min(topY, rawProbeY);
+            for (let py = probeBelowY; py >= minBelowY; py -= 1) {
+              const mat = this.world.get(ix, py, iz);
+              if (mat !== MaterialId.Empty && MATERIALS[mat].phase !== "liquid") {
+                subsoilCols += areaWeight;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      const overburdenLoad =
+        clamp(overburdenVoxels / OVERBURDEN_FULL_VOXELS, 0, 1) * floorCarryFactor;
+      const subsoilRatio = clamp(subsoilCols / ANCHOR_FULL_SUBSOIL_COLS, 0, 1);
+      const anchorLoad =
+        clamp(overburdenVoxels / ANCHOR_FULL_VOXELS, 0, 1) * subsoilRatio * floorCarryFactor;
+
+      b.overburdenLoad = overburdenLoad;
+      b.anchorLoad = anchorLoad;
+      this.hasOverburdenSnapshot = true;
+    }
+
+    // When sandwiched between heavy overburden above and subsoil below, physically anchor the
+    // skid-steer's forward drive and yaw (pulling straight back out feels milder extraction drag).
+    const anchorLoad = b.anchorLoad;
+    if (anchorLoad > 0.04) {
+      const pullingBack = command.throttle < -0.05;
+      // Scale clamping drag progressively: light digs stay nimble, while plunging deep under
+      // hundreds of voxels of overburden squeezes and anchors the machine firmly in place.
+      const deepAnchor = anchorLoad * anchorLoad;
+      const linearDrag = pullingBack
+        ? clamp(anchorLoad * 0.08, 0, 0.08)
+        : clamp(anchorLoad * 0.22 + deepAnchor * 0.4, 0, 0.62);
+      const yawDrag = pullingBack
+        ? clamp(anchorLoad * 0.16, 0, 0.16)
+        : clamp(anchorLoad * 0.2 + deepAnchor * 0.34, 0, 0.54);
+      loader.applyBucketResistance(linearDrag, yawDrag);
+    }
   }
 
   /** Try placing one shaved/displaced voxel into a collected low pocket strictly below `targetGradeY`. */

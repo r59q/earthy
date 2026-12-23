@@ -13,7 +13,13 @@ import { BuggyTuning } from "./buggyTuning.ts";
 import { isLoosePowder, MATERIALS, MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import type { CoursePose } from "./voxelCourse.ts";
-import { findSupportSurfaceY, type TerrainReadTarget } from "./voxelTypes.ts";
+import {
+  findSupportSurface,
+  findSupportSurfaceFrom,
+  findSupportSurfaceY,
+  type SupportSurfaceHit,
+  type TerrainReadTarget,
+} from "./voxelTypes.ts";
 
 export { emitBuggyTireSpray, type TireSprayTarget } from "./tireSpray.ts";
 
@@ -80,6 +86,10 @@ export const BUGGY_CONTACT_PATCH_HALF_LENGTH = 5;
 /** Oriented tire contact patch half-width across the tire tread, in voxels. */
 export const BUGGY_CONTACT_PATCH_HALF_WIDTH = BUGGY_WHEEL_WIDTH * 0.5;
 
+/** Vertical unsprung tire compliance time constant (seconds) on yielding loose sand at normal driving speeds. */
+const SAND_CONTACT_SMOOTH_TAU = 0.052;
+/** Fraction of highest loose-sand contact cells averaged for continuous upper-bearing support. */
+const LOOSE_TOP_SUPPORT_FRACTION = 0.35;
 const CONTACT_HEIGHT_TOLERANCE = 0.25;
 const MAX_PATCH_CELLS = 256;
 // Covers even an outside tire at full lock and top speed in a 250 ms tick.
@@ -119,6 +129,14 @@ export interface VehicleSpec {
   readonly driveMode: "steered" | "skid";
   readonly skidMaxSpeed: number;
   readonly skidMaxYawRate: number;
+  /** Roll and pitch rotational inertia multiplier relative to baseline (`> 1` resists pitch/roll jitter). */
+  readonly rollPitchInertiaScale: number;
+  /** Suspension spring stiffness multiplier (`> 1` for stiff heavy-duty undercarriages). */
+  readonly springScale: number;
+  /** Suspension damping ratio multiplier (`> 1` for heavier, less bouncy settling). */
+  readonly dampingScale: number;
+  /** Ground-crushing weight multiplier for excavating/flattening loose sand and soft soil underfoot. */
+  readonly groundCrushScale: number;
 }
 
 export const DEFAULT_BUGGY_SPEC: VehicleSpec = {
@@ -132,9 +150,14 @@ export const DEFAULT_BUGGY_SPEC: VehicleSpec = {
   driveMode: "steered",
   skidMaxSpeed: 0,
   skidMaxYawRate: 0,
+  rollPitchInertiaScale: 1.22,
+  springScale: 1.0,
+  dampingScale: 1.12,
+  groundCrushScale: 1.0,
 };
 const UNDERBODY_FORWARD_NORMS = [-0.75, -0.375, 0, 0.375, 0.75] as const;
 const UNDERBODY_RIGHT_NORMS = [-0.33, 0, 0.33] as const;
+const AXLE_RIGHT_NORMS = [-0.5, -0.25, 0, 0.25, 0.5] as const;
 const UNDERBODY_SAMPLE_COUNT = UNDERBODY_FORWARD_NORMS.length * UNDERBODY_RIGHT_NORMS.length;
 const MAX_UNDERBODY_CELLS = 256;
 const BELLY_FRICTION = 0.85;
@@ -359,6 +382,10 @@ export class Buggy {
     const next = Number.isFinite(value) ? value : 0;
     this._speed = next;
     this.suspension.setForwardSpeed(next, this.chassis.heading);
+    if (next !== 0) {
+      this.sleeping = false;
+      this.sleepSettledTicks = 0;
+    }
   }
   /** World-space chassis Y floor imposed by terrain contacting the underbody, or `-Infinity` when clear. */
   underbodyFloor = Number.NEGATIVE_INFINITY;
@@ -382,14 +409,53 @@ export class Buggy {
   private readonly candU = new Float32Array(MAX_PATCH_CELLS);
   private readonly candV = new Float32Array(MAX_PATCH_CELLS);
   private readonly candBottom = new Float32Array(MAX_PATCH_CELLS);
+  private readonly looseBottoms = new Float32Array(MAX_PATCH_CELLS);
   private readonly materialCounts = new Uint16Array(256);
   private readonly materialMinDistSq = new Float32Array(256);
   private readonly seenMaterials = new Uint8Array(256);
   private readonly wheelMeanU = new Float32Array(4);
   private readonly wheelHubFloorY = new Float32Array(4);
   private readonly wheelDynamicFloor = new Float32Array(4);
+  private readonly wheelHardSupported = new Uint8Array(4);
+  private readonly wheelSubstepStartContactY = new Float64Array(4);
+  private readonly wheelSubstepStartGrounded = new Uint8Array(4);
+  private wheelSubstepDt = 0;
   private readonly wallBins = new Float32Array(WALL_LATERAL_BINS);
   private readonly hullVecScratch = { x: 0, y: 0, z: 0 };
+  private readonly supportScratch: SupportSurfaceHit = {
+    cellY: -1,
+    material: MaterialId.Empty,
+  };
+  private readonly stepInputScratch = {
+    rideHeight: 0,
+    longitudinalAccel: 0,
+    pitchAccel: 0,
+    steerInput: 0,
+    handbrake: 0,
+    skidYawRateTarget: undefined as number | undefined,
+  };
+
+  // Stationary parked sleep fast-path fingerprint (zero allocations).
+  private sleeping = false;
+  private sleepSettledTicks = 0;
+  private sleepChassisX = 0;
+  private sleepChassisY = 0;
+  private sleepChassisZ = 0;
+  private sleepHeading = 0;
+  private sleepPitch = 0;
+  private sleepBank = 0;
+  private sleepBrake = 0;
+  private sleepHandbrake = 0;
+  private sleepSteering = 0;
+  private sleepClutch = 1;
+  private sleepGravity = 0;
+  private sleepStiffness = 0;
+  private sleepDamping = 0;
+  private sleepFriction = 0;
+  private sleepPressure = 0;
+  private sleepAuxDownLoad = 0;
+  private readonly sleepWheelSurfaceY = new Int32Array(4);
+  private readonly sleepWheelDynFloor = new Float32Array(4);
 
   constructor(
     terrain: TerrainReadTarget,
@@ -447,7 +513,11 @@ export class Buggy {
   /** Set an external dynamic support surface (e.g. a roll-over ball) under `wheelIndex`, or `-Infinity` to clear. */
   setWheelDynamicFloor(wheelIndex: number, floorY: number): void {
     if (wheelIndex >= 0 && wheelIndex < 4) {
-      this.wheelDynamicFloor[wheelIndex] = floorY;
+      if (this.wheelDynamicFloor[wheelIndex] !== floorY) {
+        this.wheelDynamicFloor[wheelIndex] = floorY;
+        this.sleeping = false;
+        this.sleepSettledTicks = 0;
+      }
     }
   }
 
@@ -472,6 +542,17 @@ export class Buggy {
     const [fl, fr, rl, rr] = this.wheels;
     fl.steering = steering;
     fr.steering = steering;
+
+    // Fast-path for a completely settled parked vehicle: verify zero command/external/terrain
+    // changes using an O(1) 4-wheel surface fingerprint before skipping contact & suspension work.
+    if (
+      dt > 0 &&
+      this.sleeping &&
+      this.canStayAsleep(throttle, brake, handbrake, steerInput, steering)
+    ) {
+      return;
+    }
+    this.sleeping = false;
 
     // Edits, cellular motion, and steering angle can change wheel support even while parked.
     this.updateContacts();
@@ -626,26 +707,33 @@ export class Buggy {
       ? clamp(Math.ceil(travel / PATCH_FLAT_HALF_LENGTH), 1, MAX_SWEEP_SAMPLES)
       : 1;
     const sampleDt = dt / samples;
-    const stepInput =
-      skidYawRateTarget !== undefined
-        ? {
-            rideHeight: this.spec.rideHeight,
-            longitudinalAccel,
-            pitchAccel: longitudinalAccel * 0.45,
-            steerInput,
-            handbrake,
-            skidYawRateTarget,
-          }
-        : {
-            rideHeight: this.spec.rideHeight,
-            longitudinalAccel,
-            pitchAccel: longitudinalAccel,
-            steerInput,
-            handbrake,
-          };
+    const stepInput = this.stepInputScratch;
+    stepInput.rideHeight = this.spec.rideHeight;
+    stepInput.longitudinalAccel = longitudinalAccel;
+    stepInput.pitchAccel =
+      skidYawRateTarget !== undefined ? longitudinalAccel * 0.45 : longitudinalAccel;
+    stepInput.steerInput = steerInput;
+    stepInput.handbrake = handbrake;
+    stepInput.skidYawRateTarget = skidYawRateTarget;
+
+    const startBodyY = body.y;
+    const startPitch = body.pitch;
+    const startBank = body.bank;
+    let allStationary = true;
+    let anySubstepMotion = false;
+    let anySoftCrest = false;
+    let anyRollEdit = false;
+    let anyBumpProjection = false;
 
     for (let i = 0; i < samples; i++) {
       const prevHeading = body.heading;
+      const beforeY = body.y;
+      const beforePitch = body.pitch;
+      const beforeBank = body.bank;
+      const beforeFlFlat = fl.flatLength;
+      const beforeFrFlat = fr.flatLength;
+      const beforeRlFlat = rl.flatLength;
+      const beforeRrFlat = rr.flatLength;
       const move = this.suspension.step(this, stepInput, sampleDt);
       const skidTurning = skidYawRateTarget !== undefined && Math.abs(skidYawRateTarget) > 0.02;
       const stationaryHold =
@@ -657,6 +745,9 @@ export class Buggy {
           (throttle === 0 &&
             Math.hypot(this.suspension.vx, this.suspension.vz) < 0.05 &&
             Math.abs(this.suspension.wy) < 0.05));
+      if (!stationaryHold) {
+        allStationary = false;
+      }
       if (stationaryHold) {
         this.suspension.stopHorizontalVelocity();
         this._speed = 0;
@@ -690,7 +781,19 @@ export class Buggy {
       }
       const actualDx = body.x - beforeX;
       const actualDz = body.z - beforeZ;
-      this.updateContacts(true, sampleDt);
+      const skipSecondContacts =
+        stationaryHold &&
+        Math.abs(body.y - beforeY) < 1e-6 &&
+        Math.abs(body.pitch - beforePitch) < 1e-6 &&
+        Math.abs(body.bank - beforeBank) < 1e-6 &&
+        Math.abs(move.dHeading) < 1e-6 &&
+        Math.abs(fl.flatLength - beforeFlFlat) < 1e-6 &&
+        Math.abs(fr.flatLength - beforeFrFlat) < 1e-6 &&
+        Math.abs(rl.flatLength - beforeRlFlat) < 1e-6 &&
+        Math.abs(rr.flatLength - beforeRrFlat) < 1e-6;
+      if (!skipSecondContacts) {
+        this.updateContacts(true, sampleDt);
+      }
 
       // Update each grounded wheel's rolling speed and spin from actual swept hub travel so
       // `wheel.roll * wheel.radius` tracks true ground travel accurately.
@@ -727,13 +830,34 @@ export class Buggy {
           anyMotion = true;
         }
       }
+      if (anyMotion) {
+        anySubstepMotion = true;
+      }
 
-      // Let loose/soft ground deform under live tire contact BEFORE hard mechanical bump-stops
-      // project the chassis upward, so driving onto a sand bump crushes into it rather than bouncing.
-      if (anyMotion && body.y >= 0 && onRoll?.(this, command, longitudinalAccel, sampleDt)) {
+      // Let loose/soft ground deform under live tire contact (or when resting/pushing on a soft
+      // underbody/axle crest or thin dirt lip) BEFORE hard mechanical bump-stops project the
+      // chassis upward, so soft crests crush naturally instead of pinning or bouncing the buggy.
+      const pressingSoftCrest =
+        this.suspension.upY > 0.35 &&
+        ((this.underbody.count > 0 &&
+          this.underbodyHardness < 0.7 &&
+          (Math.abs(throttle) > 0.05 ||
+            this.underbody.count < 110 ||
+            this.underbodyContact < 0.5)) ||
+          (Math.abs(throttle) > 0.05 && !stationaryHold));
+      if (pressingSoftCrest) {
+        anySoftCrest = true;
+      }
+      if (
+        (anyMotion || pressingSoftCrest) &&
+        body.y >= 0 &&
+        onRoll?.(this, command, longitudinalAccel, sampleDt)
+      ) {
+        anyRollEdit = true;
         this.updateContacts(true, 0);
       }
       if (this.suspension.enforceBumpStops(this, this.spec.rideHeight)) {
+        anyBumpProjection = true;
         const cosPost = Math.cos(body.heading);
         const sinPost = Math.sin(body.heading);
         this.resolveUnderbody(cosPost, sinPost);
@@ -743,10 +867,174 @@ export class Buggy {
     if (!isSkid) {
       this.drivetrain.stepAirborneWheels(throttle, brake, dt, handbrake);
     }
+
+    const canEnterSleep =
+      samples === 1 &&
+      allStationary &&
+      !anySubstepMotion &&
+      !anySoftCrest &&
+      !anyRollEdit &&
+      !anyBumpProjection &&
+      throttle === 0 &&
+      steerInput === 0 &&
+      fl.grounded &&
+      fr.grounded &&
+      rl.grounded &&
+      rr.grounded &&
+      !this.suspension.auxContacts[0].active &&
+      !this.suspension.auxContacts[1].active &&
+      this.terrain.isSettling !== true &&
+      Math.abs(this.suspension.vy) < 1e-5 &&
+      Math.abs(this.suspension.wx) < 1e-5 &&
+      Math.abs(this.suspension.wy) < 1e-5 &&
+      Math.abs(this.suspension.wz) < 1e-5 &&
+      Math.abs(body.y - startBodyY) < 1e-7 &&
+      Math.abs(body.pitch - startPitch) < 1e-7 &&
+      Math.abs(body.bank - startBank) < 1e-7 &&
+      this.suspension.antennaForward.isSettled &&
+      this.suspension.antennaRight.isSettled &&
+      (isSkid ||
+        (Math.abs(this.drivetrain.rpm - 950) < 0.5 &&
+          this.drivetrain.torque === 0 &&
+          this.drivetrain.power === 0));
+
+    if (canEnterSleep) {
+      this.sleepSettledTicks += 1;
+      if (this.sleepSettledTicks >= 3) {
+        this.captureSleepSnapshot(brake, handbrake, steering);
+        this.sleeping = true;
+      }
+    } else {
+      this.sleepSettledTicks = 0;
+    }
+  }
+
+  private canStayAsleep(
+    throttle: number,
+    brake: number,
+    handbrake: number,
+    steerInput: number,
+    steering: number,
+  ): boolean {
+    if (
+      throttle !== 0 ||
+      steerInput !== 0 ||
+      steering !== this.sleepSteering ||
+      brake !== this.sleepBrake ||
+      handbrake !== this.sleepHandbrake ||
+      this.drivetrain.clutch !== this.sleepClutch ||
+      this._speed !== 0 ||
+      this.terrain.isSettling === true
+    ) {
+      return false;
+    }
+    const susp = this.suspension;
+    if (
+      susp.vx !== 0 ||
+      susp.vz !== 0 ||
+      Math.abs(susp.vy) > 1e-3 ||
+      Math.abs(susp.wx) > 1e-3 ||
+      Math.abs(susp.wy) > 1e-3 ||
+      Math.abs(susp.wz) > 1e-3 ||
+      susp.auxContacts[0].active ||
+      susp.auxContacts[1].active ||
+      susp.auxDownLoad.weightRatio !== this.sleepAuxDownLoad
+    ) {
+      return false;
+    }
+    const body = this.chassis;
+    if (
+      body.x !== this.sleepChassisX ||
+      body.y !== this.sleepChassisY ||
+      body.z !== this.sleepChassisZ ||
+      body.heading !== this.sleepHeading ||
+      body.pitch !== this.sleepPitch ||
+      body.bank !== this.sleepBank
+    ) {
+      return false;
+    }
+    const t = this.tuning;
+    if (
+      t.gravity !== this.sleepGravity ||
+      t.stiffness !== this.sleepStiffness ||
+      t.damping !== this.sleepDamping ||
+      t.friction !== this.sleepFriction ||
+      t.pressure !== this.sleepPressure
+    ) {
+      return false;
+    }
+    for (let i = 0; i < 4; i += 1) {
+      if (this.wheelDynamicFloor[i] !== this.sleepWheelDynFloor[i]) {
+        return false;
+      }
+      const wheel = this.wheels[i];
+      if (
+        !wheel ||
+        this.terrain.getSurfaceY(Math.floor(wheel.x), Math.floor(wheel.z)) !==
+          this.sleepWheelSurfaceY[i]
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private captureSleepSnapshot(brake: number, handbrake: number, steering: number): void {
+    const body = this.chassis;
+    this.sleepChassisX = body.x;
+    this.sleepChassisY = body.y;
+    this.sleepChassisZ = body.z;
+    this.sleepHeading = body.heading;
+    this.sleepPitch = body.pitch;
+    this.sleepBank = body.bank;
+    this.sleepBrake = brake;
+    this.sleepHandbrake = handbrake;
+    this.sleepSteering = steering;
+    this.sleepClutch = this.drivetrain.clutch;
+    this.sleepGravity = this.tuning.gravity;
+    this.sleepStiffness = this.tuning.stiffness;
+    this.sleepDamping = this.tuning.damping;
+    this.sleepFriction = this.tuning.friction;
+    this.sleepPressure = this.tuning.pressure;
+    this.sleepAuxDownLoad = this.suspension.auxDownLoad.weightRatio;
+    for (let i = 0; i < 4; i += 1) {
+      const wheel = this.wheels[i];
+      this.sleepWheelDynFloor[i] = this.wheelDynamicFloor[i] ?? Number.NEGATIVE_INFINITY;
+      this.sleepWheelSurfaceY[i] = wheel
+        ? this.terrain.getSurfaceY(Math.floor(wheel.x), Math.floor(wheel.z))
+        : -1;
+    }
   }
 
   private findSupportSurfaceY(ix: number, iz: number): number {
     return findSupportSurfaceY(this.terrain, ix, iz);
+  }
+
+  /**
+   * True when an obstructing soft soil column is a narrow unconfined crest (`<= 3` voxels thick
+   * along `(dirX, dirZ)`) rather than a thick solid bank or sheer wall.
+   */
+  private isThinSoftCrest(
+    ix: number,
+    iz: number,
+    dirX: number,
+    dirZ: number,
+    maxClearTop: number,
+  ): boolean {
+    const colX = ix + 0.5;
+    const colZ = iz + 0.5;
+    for (let dist = 1; dist <= 3; dist += 1) {
+      const bx = Math.floor(colX + dirX * dist);
+      const bz = Math.floor(colZ + dirZ * dist);
+      if (bx === ix && bz === iz) {
+        continue;
+      }
+      const behindY = this.findSupportSurfaceY(bx, bz);
+      if (behindY < 0 || behindY + 1 <= maxClearTop) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private computeWallResistance(dir: number): number {
@@ -800,16 +1088,25 @@ export class Buggy {
         if (Math.abs(v) > halfWidth) {
           continue;
         }
-        const cellY = this.findSupportSurfaceY(ix, iz);
+        const rimY = contact.contactY + (radius - Math.sqrt(Math.max(0, radiusSq - s * s)));
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0 || rawY + 1 <= rimY) {
+          continue;
+        }
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
         if (cellY < 0) {
           continue;
         }
-        const rimY = contact.contactY + (radius - Math.sqrt(Math.max(0, radiusSq - s * s)));
         let protrusion = cellY + 1 - rimY;
         if (protrusion > 0) {
-          // Loose sand mounds yield under the leading tread instead of acting like rigid ledges.
-          if (isLoosePowder(this.terrain.get(ix, cellY, iz))) {
-            protrusion *= 0.45;
+          const mat = this.supportScratch.material;
+          const hardness = MATERIALS[mat].hardness;
+          // Loose sand mounds and thin unconfined soft-soil crests yield deeply under the leading
+          // tread instead of acting like rigid ledges.
+          if (isLoosePowder(mat)) {
+            protrusion *= 0.25;
+          } else if (hardness < 0.65 && this.isThinSoftCrest(ix, iz, fwdX, fwdZ, rimY)) {
+            protrusion *= 0.25 + 0.45 * hardness;
           }
           const bin = clamp(Math.floor((v + halfWidth) * binScale), 0, WALL_LATERAL_BINS - 1);
           if (protrusion > (this.wallBins[bin] ?? 0)) {
@@ -983,8 +1280,25 @@ export class Buggy {
       for (let r = -bumperHalfW; r <= bumperHalfW; r += 3) {
         const ix = Math.floor(baseX + r * rightX);
         const iz = Math.floor(baseZ + r * rightZ);
-        const cellY = this.findSupportSurfaceY(ix, iz);
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0 || rawY + 1 <= bumperMinTop) {
+          continue;
+        }
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
         if (cellY >= 0 && cellY + 1 > bumperMinTop) {
+          const mat = this.supportScratch.material;
+          // Loose dry sand mounds and thin soft dirt crests yield under the nose/tail bumper
+          // instead of dead-stopping like stone or thick clay/earth walls.
+          if (isLoosePowder(mat) && cellY + 1 <= bumperMinTop + 4) {
+            continue;
+          }
+          if (
+            MATERIALS[mat].hardness < 0.45 &&
+            cellY + 1 <= bumperMinTop + 3 &&
+            this.isThinSoftCrest(ix, iz, leadSign * nextCos, leadSign * nextSin, bumperMinTop)
+          ) {
+            continue;
+          }
           return true;
         }
       }
@@ -1014,7 +1328,9 @@ export class Buggy {
     );
     const verticalRadius = radius + (wheel.width * 0.5 - radius) * sideBlend;
     const curBottom = wheel.y - verticalRadius;
-    const maxClimbTop = curBottom + BUGGY_MAX_CLIMB_STEP;
+    const sandClimbRelief =
+      wheel.contact.looseFraction * (this.spec.driveMode === "skid" ? 0.9 : 0.65);
+    const maxClimbTop = curBottom + BUGGY_MAX_CLIMB_STEP + sandClimbRelief;
 
     const fwdX = Math.cos(wheelHeading);
     const fwdZ = Math.sin(wheelHeading);
@@ -1027,6 +1343,11 @@ export class Buggy {
     const maxX = Math.floor(nextX + extentX);
     const minZ = Math.floor(nextZ - extentZ);
     const maxZ = Math.floor(nextZ + extentZ);
+
+    const moveLen = Math.hypot(wdx, wdz);
+    const moveDirX = moveLen > 1e-6 ? wdx / moveLen : fwdX;
+    const moveDirZ = moveLen > 1e-6 ? wdz / moveLen : fwdZ;
+    let softBlockingCols = 0;
 
     for (let iz = minZ; iz <= maxZ; iz += 1) {
       const colZ = iz + 0.5;
@@ -1048,7 +1369,11 @@ export class Buggy {
         if (Math.abs(v) > halfWidth) {
           continue;
         }
-        const cellY = this.findSupportSurfaceY(ix, iz);
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0 || rawY + 1 <= maxClimbTop) {
+          continue;
+        }
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
         if (cellY < 0) {
           continue;
         }
@@ -1056,17 +1381,36 @@ export class Buggy {
         if (surfaceTop <= maxClimbTop) {
           continue;
         }
-        // Smooth continuous ramps ahead of the contact patch are climbable slopes, not sheer walls.
+        const mat = this.supportScratch.material;
+        // Loose dry sand yields under deeply sunken tires instead of acting like an impenetrable stone wall.
+        if (isLoosePowder(mat) && surfaceTop <= maxClimbTop + 4) {
+          continue;
+        }
+        // Smooth continuous ramps ahead of the contact patch are climbable slopes, not sheer walls
+        // (including emerging out of a deeply rutted loose-sand pocket onto an adjacent slope).
         if (Math.abs(u) > BUGGY_CONTACT_PATCH_HALF_LENGTH) {
           const prevIx = ix - Math.sign(dxCur);
           const prevIz = iz - Math.sign(dzCur);
-          const prevY = this.findSupportSurfaceY(prevIx, prevIz);
-          if (prevY >= 0 && cellY - prevY <= 2) {
+          const prevY = findSupportSurface(this.terrain, prevIx, prevIz, this.supportScratch);
+          const maxSlopeStep = prevY >= 0 && isLoosePowder(this.supportScratch.material) ? 4 : 2;
+          if (prevY >= 0 && cellY - prevY <= maxSlopeStep) {
             continue;
           }
         }
         const rimY = curBottom + (radius - Math.sqrt(Math.max(0, radiusSq - u * u)));
         if (surfaceTop > rimY) {
+          const hardness = MATERIALS[mat].hardness;
+          // Thin unconfined soft-soil crests below hub height yield under the tire face instead
+          // of dead-stopping the entire vehicle; tall or hard walls still block cleanly.
+          if (hardness < 0.65 && surfaceTop <= maxClimbTop + 5) {
+            if (this.isThinSoftCrest(ix, iz, moveDirX, moveDirZ, maxClimbTop)) {
+              continue;
+            }
+            softBlockingCols += 1;
+            if (softBlockingCols < 3) {
+              continue;
+            }
+          }
           return true;
         }
       }
@@ -1113,6 +1457,10 @@ export class Buggy {
     const chordHeight = Math.sqrt(radiusSq - flat * flat);
     let candCount = 0;
     let maxBottom = Number.NEGATIVE_INFINITY;
+    let maxHardBottom = Number.NEGATIVE_INFINITY;
+    let maxSoftBottom = Number.NEGATIVE_INFINITY;
+    let softCandCount = 0;
+    let looseCandCount = 0;
     let hubFloorSum = 0;
     let hubFloorCount = 0;
     let hubCenterTotal = 0;
@@ -1132,7 +1480,7 @@ export class Buggy {
           continue;
         }
 
-        const cellY = this.findSupportSurfaceY(ix, iz);
+        const cellY = findSupportSurface(this.terrain, ix, iz, this.supportScratch);
         if (cellY < 0 || candCount >= MAX_PATCH_CELLS) {
           continue;
         }
@@ -1146,7 +1494,7 @@ export class Buggy {
           }
           continue;
         }
-        const foundMaterial = this.terrain.get(ix, cellY, iz);
+        const foundMaterial = this.supportScratch.material;
 
         const rise = absU <= flat ? 0 : chordHeight - Math.sqrt(radiusSq - u * u);
         const impliedBottom = surfaceTop - rise;
@@ -1166,6 +1514,20 @@ export class Buggy {
 
         if (impliedBottom > maxBottom) {
           maxBottom = impliedBottom;
+        }
+        if (MATERIALS[foundMaterial].hardness >= 0.65) {
+          if (impliedBottom > maxHardBottom) {
+            maxHardBottom = impliedBottom;
+          }
+        } else {
+          softCandCount += 1;
+          if (impliedBottom > maxSoftBottom) {
+            maxSoftBottom = impliedBottom;
+          }
+        }
+        if (isLoosePowder(foundMaterial)) {
+          this.looseBottoms[looseCandCount] = impliedBottom;
+          looseCandCount += 1;
         }
       }
     }
@@ -1189,7 +1551,63 @@ export class Buggy {
       return false;
     }
 
-    const minActiveBottom = maxBottom - CONTACT_HEIGHT_TOLERANCE;
+    // Soft-ground bearing resolution:
+    // - Loose powder (dry Sand) supports the tire continuously across the whole weighted contact
+    //   patch (tapering smoothly to 0 at patch edges so individual uncarved or slumping grains
+    //   never snap the wheel upward), depressed by vehicle bearing sinkage.
+    // - Heavy tracked skid-steer belts bridge across ditches/holes while crushing isolated loose
+    //   displaced soil clods (requiring >= 22% of the patch area to support a soft height),
+    //   while still respecting firm Stone/Clay ramps at full height.
+    const isSkid = this.spec.driveMode === "skid";
+    let supportBottom = maxBottom;
+    if (looseCandCount > 0) {
+      const looseShare = looseCandCount / candCount;
+      // Compute a continuous upper-trimmed mean over the tallest supporting loose-sand cells
+      // (zero-allocation in-place descending insertion sort on <= ~80 cells) so individual
+      // uncarved leading-edge or berm grains never snap the wheel upward while real dunes and
+      // mogul peaks keep full vertical articulation.
+      const arr = this.looseBottoms;
+      for (let i = 1; i < looseCandCount; i += 1) {
+        const val = arr[i] ?? 0;
+        let j = i - 1;
+        while (j >= 0 && (arr[j] ?? 0) < val) {
+          arr[j + 1] = arr[j] ?? 0;
+          j -= 1;
+        }
+        arr[j + 1] = val;
+      }
+      const highSpeedPlane = isSkid ? 0 : clamp((Math.abs(this._speed) - 85) / 35, 0, 1);
+      const topFrac = LOOSE_TOP_SUPPORT_FRACTION * (1 - highSpeedPlane * 0.95);
+      const topCount = Math.max(1, Math.min(looseCandCount, Math.round(looseCandCount * topFrac)));
+      let topSum = 0;
+      for (let i = 0; i < topCount; i += 1) {
+        topSum += arr[i] ?? 0;
+      }
+      const looseBearing = topSum / topCount;
+      const bearingSink = (isSkid ? 0.9 : 0.65) * (1 - highSpeedPlane * 0.85);
+      const sandSupport = looseBearing - bearingSink;
+      const blendedSand = maxBottom + (sandSupport - maxBottom) * looseShare;
+      supportBottom = Math.max(maxHardBottom, blendedSand);
+    } else if (isSkid && softCandCount > 0) {
+      const minSupportCells = Math.max(1, Math.floor(candCount * 0.22));
+      let softTrackSupport = maxSoftBottom;
+      for (let drop = 0; drop <= 4; drop += 1) {
+        const probe = maxSoftBottom - drop;
+        let supported = 0;
+        for (let i = 0; i < candCount; i += 1) {
+          if ((this.candBottom[i] ?? Number.NEGATIVE_INFINITY) >= probe - 0.35) {
+            supported += 1;
+          }
+        }
+        if (supported >= minSupportCells) {
+          softTrackSupport = probe;
+          break;
+        }
+      }
+      supportBottom = Math.max(maxHardBottom, softTrackSupport);
+    }
+
+    const minActiveBottom = Math.min(maxBottom, supportBottom) - CONTACT_HEIGHT_TOLERANCE;
     let activeCount = 0;
     let gripSum = 0;
     let looseCount = 0;
@@ -1253,8 +1671,10 @@ export class Buggy {
     }
 
     const dynamicFloor = this.wheelDynamicFloor[wheelIndex] ?? Number.NEGATIVE_INFINITY;
-    const resolvedBottom =
-      dynamicFloor > maxBottom && dynamicFloor <= maxClimbTop + 2 ? dynamicFloor : maxBottom;
+    const useDynamicFloor = dynamicFloor > supportBottom && dynamicFloor <= maxClimbTop + 2;
+    const resolvedBottom = useDynamicFloor ? dynamicFloor : supportBottom;
+    this.wheelHardSupported[wheelIndex] =
+      useDynamicFloor || maxHardBottom >= supportBottom - 1e-4 ? 1 : 0;
 
     contact.count = activeCount;
     contact.contactY = resolvedBottom;
@@ -1309,15 +1729,19 @@ export class Buggy {
         const fz = nr * halfTrack;
         const ix = Math.floor(body.x + fx * cos - fz * sin);
         const iz = Math.floor(body.z + fx * sin + fz * cos);
-        const cellY = this.findSupportSurfaceY(ix, iz);
+        const localBottom = body.y + this.suspension.planeRise(nf, nr) - underbodyDrop;
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0 || rawY + 1 <= localBottom) {
+          continue;
+        }
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
         if (cellY < 0) {
           continue;
         }
-        const localBottom = body.y + this.suspension.planeRise(nf, nr) - underbodyDrop;
         const intrusion = cellY + 1 - localBottom;
         if (intrusion > 0) {
           intrusionSum += intrusion;
-          hardnessSum += MATERIALS[this.terrain.get(ix, cellY, iz)].hardness;
+          hardnessSum += MATERIALS[this.supportScratch.material].hardness;
           hitCount += 1;
           if (nf > 0) frontHits += 1;
           if (nf < 0) rearHits += 1;
@@ -1325,7 +1749,7 @@ export class Buggy {
       }
     }
 
-    // Also check front and rear axle differential housings between the inner tire sidewalls.
+    // Also check front and rear axle differential housings and axle tubes between the inner tire sidewalls.
     const frontAxleBottom = (fl.y + fr.y) * 0.5 - AXLE_HOUSING_RADIUS;
     const rearAxleBottom = (rl.y + rr.y) * 0.5 - AXLE_HOUSING_RADIUS;
     let axleHitCount = 0;
@@ -1334,17 +1758,19 @@ export class Buggy {
     for (let a = 0; a < 2; a += 1) {
       const axleFwd = a === 0 ? halfWheelbase : -halfWheelbase;
       const axleBottom = a === 0 ? frontAxleBottom : rearAxleBottom;
-      for (const nr of UNDERBODY_RIGHT_NORMS) {
+      for (const nr of AXLE_RIGHT_NORMS) {
         const fz = nr * halfTrack;
         const ix = Math.floor(body.x + axleFwd * cos - fz * sin);
         const iz = Math.floor(body.z + axleFwd * sin + fz * cos);
-        const cellY = this.findSupportSurfaceY(ix, iz);
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0 || rawY + 1 <= axleBottom) continue;
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
         if (cellY < 0) continue;
         const intrusion = cellY + 1 - axleBottom;
         if (intrusion > 0) {
           axleHitCount += 1;
           axleIntrusionSum += intrusion;
-          axleHardnessSum += MATERIALS[this.terrain.get(ix, cellY, iz)].hardness;
+          axleHardnessSum += MATERIALS[this.supportScratch.material].hardness;
         }
       }
     }
@@ -1387,11 +1813,11 @@ export class Buggy {
 
     let cellCount = 0;
     let cellHardnessSum = 0;
-    for (let iz = minZ; iz <= maxZ; iz += 1) {
+    underbodyLoop: for (let iz = minZ; iz <= maxZ; iz += 1) {
       const dz = iz + 0.5 - body.z;
       for (let ix = minX; ix <= maxX; ix += 1) {
         if (cellCount >= MAX_UNDERBODY_CELLS) {
-          break;
+          break underbodyLoop;
         }
         const dx = ix + 0.5 - body.x;
         const u = dx * cos + dz * sin;
@@ -1412,10 +1838,6 @@ export class Buggy {
           continue;
         }
 
-        const cellY = this.findSupportSurfaceY(ix, iz);
-        if (cellY < 0) {
-          continue;
-        }
         let localBottom = Number.POSITIVE_INFINITY;
         if (inBelly) {
           localBottom =
@@ -1428,12 +1850,21 @@ export class Buggy {
           localBottom = rearAxleBottom;
         }
 
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0 || rawY + 1 <= localBottom) {
+          continue;
+        }
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
+        if (cellY < 0) {
+          continue;
+        }
+
         const intrusion = cellY + 1 - localBottom;
         if (intrusion <= 0) {
           continue;
         }
 
-        const mat = this.terrain.get(ix, cellY, iz);
+        const mat = this.supportScratch.material;
         ub.cellX[cellCount] = ix;
         ub.cellY[cellCount] = cellY;
         ub.cellZ[cellCount] = iz;
@@ -1515,6 +1946,15 @@ export class Buggy {
     }
 
     const v = this.hullVecScratch;
+    if (dt > 0) {
+      this.wheelSubstepDt = dt;
+      for (let i = 0; i < this.wheels.length; i += 1) {
+        const wheel = this.wheels[i];
+        if (!wheel) continue;
+        this.wheelSubstepStartGrounded[i] = wheel.grounded ? 1 : 0;
+        this.wheelSubstepStartContactY[i] = wheel.contact.contactY;
+      }
+    }
     for (let i = 0; i < this.wheels.length; i += 1) {
       const wheel = this.wheels[i];
       if (!wheel) continue;
@@ -1536,10 +1976,33 @@ export class Buggy {
       this.resolveWheelPatch(i, wheel, body.heading + wheel.steering, maxClimbTop);
     }
 
-    for (const wheel of this.wheels) {
+    const smoothDt = dt > 0 ? dt : this.wheelSubstepDt;
+    const highSpeedTighten = clamp((Math.abs(this._speed) - 85) / 30, 0, 1);
+    const speedTauScale = 1 - highSpeedTighten * 0.98;
+    for (let i = 0; i < this.wheels.length; i += 1) {
+      const wheel = this.wheels[i];
+      if (!wheel) continue;
       const contact = wheel.contact as MutableWheelContactFootprint;
       const mountBottom = restBottom + this.suspension.mountRise(wheel);
       const extended = mountBottom - MAX_DROOP;
+      // Smooth unsprung vertical compliance on yielding loose sand so discrete voxel rutting and
+      // cellular grain slumping never cause high-frequency vertical wheel chatter, while tightening
+      // response at flat-out racing speeds so large moguls articulate crisply.
+      if (
+        constrainStep &&
+        wheel.grounded &&
+        smoothDt > 0 &&
+        this.wheelSubstepStartGrounded[i] === 1 &&
+        contact.looseFraction > 0 &&
+        this.wheelHardSupported[i] === 0
+      ) {
+        const prevContactY = this.wheelSubstepStartContactY[i] ?? contact.contactY;
+        const tau = SAND_CONTACT_SMOOTH_TAU * speedTauScale * contact.looseFraction;
+        const alpha = tau > 1e-4 ? 1 - Math.exp(-smoothDt / tau) : 1;
+        const smoothedY = prevContactY + (contact.contactY - prevContactY) * alpha;
+        contact.contactY = smoothedY;
+        wheel.y = smoothedY;
+      }
       if (!wheel.grounded || wheel.y < extended) {
         wheel.material = MaterialId.Empty;
         contact.count = 0;

@@ -6,6 +6,25 @@ import type { ChunkMeshScratch, LayerMeshBuffer } from "./voxelMeshBuffers.ts";
 export { ChunkRebuildQueue, type ChunkRebuildSyncOptions } from "./chunkRebuildQueue.ts";
 export { ChunkMeshScratch, LayerMeshBuffer } from "./voxelMeshBuffers.ts";
 
+/** Read-only subset shared by live worlds and terrain snapshots in the meshing worker. */
+export type MeshWorld = Pick<
+  VoxelWorld,
+  | "width"
+  | "height"
+  | "depth"
+  | "chunkSize"
+  | "chunksX"
+  | "chunksY"
+  | "chunksZ"
+  | "storage"
+  | "hasLiquidVoxels"
+  | "getCell"
+  | "getShade"
+  | "inChunkBounds"
+  | "isChunkEmpty"
+  | "isChunkUniformOpaque"
+>;
+
 export type VoxelAoCurve = readonly [number, number, number, number];
 
 /**
@@ -50,6 +69,12 @@ interface FaceDescriptor {
   readonly nx: number;
   readonly ny: number;
   readonly nz: number;
+  readonly ux: number;
+  readonly uy: number;
+  readonly uz: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly vz: number;
   /** Axis index for world-space U coordinate (0=x, 1=y, 2=z). */
   readonly uAxis: 0 | 1 | 2;
   /** Axis index for world-space V coordinate (0=x, 1=y, 2=z). */
@@ -95,6 +120,12 @@ function buildFaceDescriptor(
     nx,
     ny,
     nz,
+    ux,
+    uy,
+    uz,
+    vx,
+    vy,
+    vz,
     uAxis,
     vAxis,
     corners: [makeCorner(-1, -1), makeCorner(1, -1), makeCorner(1, 1), makeCorner(-1, 1)],
@@ -139,12 +170,12 @@ export interface MeshChunkOptions {
   readonly greedy?: boolean;
 }
 
-function readCellOrEmpty(world: VoxelWorld, x: number, y: number, z: number): number {
+function readCellOrEmpty(world: MeshWorld, x: number, y: number, z: number): number {
   return world.getCell(x, y, z);
 }
 
 function readLocalOrWorldCell(
-  world: VoxelWorld,
+  world: MeshWorld,
   chunkCells: Uint8Array | null | undefined,
   uniformMat: number,
   minX: number,
@@ -179,7 +210,7 @@ function axisCoord(axis: 0 | 1 | 2, x: number, y: number, z: number): number {
  * and optional world-aligned UVs into `out` without allocating.
  */
 function emitFaceQuad(
-  world: VoxelWorld,
+  world: MeshWorld,
   palette: MaterialRenderPalette,
   out: LayerMeshBuffer,
   face: FaceDescriptor,
@@ -192,6 +223,9 @@ function emitFaceQuad(
   roughness: number,
   aoCurve: VoxelAoCurve,
   uvScale: number,
+  materialId = 0,
+  wet = 0,
+  submerged = 0,
 ): void {
   out.ensureQuadCapacity(1);
   const vStart = out.vertexCount;
@@ -199,34 +233,60 @@ function emitFaceQuad(
   const normOut = out.normals;
   const colOut = out.colors;
   const roughOut = out.roughness;
+  const metaOut = out.terrainMeta;
   const uvOut = uvScale !== 0 ? out.uvs : null;
   const idxOut = out.indices;
 
-  const { nx, ny, nz, uAxis, vAxis, corners } = face;
-  let ao0 = 3;
-  let ao1 = 3;
-  let ao2 = 3;
-  let ao3 = 3;
+  const { nx, ny, nz, ux, uy, uz, vx, vy, vz, uAxis, vAxis, corners } = face;
+  const px = x + nx;
+  const py = y + ny;
+  const pz = z + nz;
+  // Read the 4 shared cardinal edge neighbors in the 3x3 face-neighbor plane once each,
+  // and short-circuit diagonal corner reads whenever both adjacent edges are already solid.
+  const negU = palette.isAoOccluder(readCellOrEmpty(world, px - ux, py - uy, pz - uz));
+  const posU = palette.isAoOccluder(readCellOrEmpty(world, px + ux, py + uy, pz + uz));
+  const negV = palette.isAoOccluder(readCellOrEmpty(world, px - vx, py - vy, pz - vz));
+  const posV = palette.isAoOccluder(readCellOrEmpty(world, px + vx, py + vy, pz + vz));
+
+  const ao0 =
+    negU && negV
+      ? 0
+      : computeCornerAo(
+          negU,
+          negV,
+          palette.isAoOccluder(readCellOrEmpty(world, px - ux - vx, py - uy - vy, pz - uz - vz)),
+        );
+  const ao1 =
+    posU && negV
+      ? 0
+      : computeCornerAo(
+          posU,
+          negV,
+          palette.isAoOccluder(readCellOrEmpty(world, px + ux - vx, py + uy - vy, pz + uz - vz)),
+        );
+  const ao2 =
+    posU && posV
+      ? 0
+      : computeCornerAo(
+          posU,
+          posV,
+          palette.isAoOccluder(readCellOrEmpty(world, px + ux + vx, py + uy + vy, pz + uz + vz)),
+        );
+  const ao3 =
+    negU && posV
+      ? 0
+      : computeCornerAo(
+          negU,
+          posV,
+          palette.isAoOccluder(readCellOrEmpty(world, px - ux + vx, py - uy + vy, pz - uz + vz)),
+        );
 
   for (let c = 0; c < 4; c += 1) {
     const corner = corners[c];
     if (!corner) {
       continue;
     }
-    const s1 = palette.isAoOccluder(
-      readCellOrEmpty(world, x + corner.s1x, y + corner.s1y, z + corner.s1z),
-    );
-    const s2 = palette.isAoOccluder(
-      readCellOrEmpty(world, x + corner.s2x, y + corner.s2y, z + corner.s2z),
-    );
-    const diag = palette.isAoOccluder(
-      readCellOrEmpty(world, x + corner.cx, y + corner.cy, z + corner.cz),
-    );
-    const aoLevel = computeCornerAo(s1, s2, diag);
-    if (c === 0) ao0 = aoLevel;
-    else if (c === 1) ao1 = aoLevel;
-    else if (c === 2) ao2 = aoLevel;
-    else ao3 = aoLevel;
+    const aoLevel = c === 0 ? ao0 : c === 1 ? ao1 : c === 2 ? ao2 : ao3;
 
     const aoFactor = aoCurve[aoLevel] ?? 1.0;
     const wx = x + corner.vx;
@@ -248,6 +308,13 @@ function emitFaceQuad(
 
     if (roughOut) {
       roughOut[vStart + c] = roughness;
+    }
+    if (metaOut) {
+      const mOff = (vStart + c) * 4;
+      metaOut[mOff] = materialId;
+      metaOut[mOff + 1] = aoFactor;
+      metaOut[mOff + 2] = wet;
+      metaOut[mOff + 3] = submerged;
     }
 
     if (uvOut) {
@@ -299,6 +366,7 @@ function emitGreedyOpaqueQuad(
   ao1: number,
   ao2: number,
   ao3: number,
+  materialId = 0,
 ): void {
   const face = FACES[faceIndex];
   if (!face) {
@@ -310,6 +378,7 @@ function emitGreedyOpaqueQuad(
   const normOut = out.normals;
   const colOut = out.colors;
   const roughOut = out.roughness;
+  const metaOut = out.terrainMeta;
   const idxOut = out.indices;
 
   // Base corner (u0, v0) and tangent extents matching buildFaceDescriptor's CCW order.
@@ -381,6 +450,13 @@ function emitGreedyOpaqueQuad(
     if (roughOut) {
       roughOut[vStart + c] = roughness;
     }
+    if (metaOut) {
+      const mOff = (vStart + c) * 4;
+      metaOut[mOff] = materialId;
+      metaOut[mOff + 1] = f;
+      metaOut[mOff + 2] = 0;
+      metaOut[mOff + 3] = 0;
+    }
   }
 
   const iStart = out.indexCount;
@@ -419,7 +495,7 @@ function ensureGreedySliceState(spanY: number): Uint8Array {
 }
 
 function meshOpaqueGreedy(
-  world: VoxelWorld,
+  world: MeshWorld,
   cx: number,
   cy: number,
   cz: number,
@@ -432,7 +508,7 @@ function meshOpaqueGreedy(
   scratch: ChunkMeshScratch,
   palette: MaterialRenderPalette,
   cullBottomBoundary: boolean,
-): void {
+): boolean {
   const storage = world.storage;
   const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
   const chunkCells = storage.cells[chunkIdx];
@@ -441,6 +517,7 @@ function meshOpaqueGreedy(
   const cs = storage.chunkSize;
   const chunkArea = storage.chunkArea;
   const opaqueMask = palette.opaqueMask;
+  const liquidMask = palette.liquidMask;
   const rgbLut = palette.linearRgbLut;
   const opaqueBuf = scratch.opaque;
 
@@ -451,10 +528,12 @@ function meshOpaqueGreedy(
   const mask = scratch.ensureGreedyMaskSize(maxPlaneArea);
 
   // Precompute per-Y-slice occupancy state (`0` = no opaque, `1` = mixed, `2` = full opaque)
-  // in a single linear pass so empty sky slices and buried solid slices are skipped across all 6 faces.
+  // and per-chunk liquid presence in a single linear pass so empty sky slices, buried solid slices,
+  // and non-liquid chunks are skipped cleanly.
   let minOpaqueLy = 0;
   let maxOpaqueLy = spanY - 1;
   let sliceState: Uint8Array | null = null;
+  let chunkHasLiquid = false;
   if (chunkCells) {
     sliceState = ensureGreedySliceState(spanY);
     const sliceCells = spanX * spanZ;
@@ -467,8 +546,12 @@ function meshOpaqueGreedy(
         const rowOff = yOff + lz * cs;
         for (let lx = 0; lx < spanX; lx += 1) {
           const mat = chunkCells[rowOff + lx] ?? MaterialId.Empty;
-          if (mat !== MaterialId.Empty && (opaqueMask[mat] ?? 0) !== 0) {
-            opaqueCount += 1;
+          if (mat !== MaterialId.Empty) {
+            if ((opaqueMask[mat] ?? 0) !== 0) {
+              opaqueCount += 1;
+            } else if ((liquidMask[mat] ?? 0) !== 0) {
+              chunkHasLiquid = true;
+            }
           }
         }
       }
@@ -481,9 +564,19 @@ function meshOpaqueGreedy(
       }
     }
     if (maxOpaqueLy < minOpaqueLy) {
-      return;
+      return chunkHasLiquid;
+    }
+  } else {
+    if ((liquidMask[uniformMat] ?? 0) !== 0) {
+      return true;
+    }
+    if ((opaqueMask[uniformMat] ?? 0) === 0) {
+      return false;
     }
   }
+
+  // Zero mask once; Pass 2 clears every non-zero cell in the populated sub-rect after each slice.
+  mask.fill(0, 0, maxPlaneArea);
 
   // Face index order: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z.
   // For each face, sweep slice axis D, and greedy-merge across (V outer, U inner) in positive local indices.
@@ -512,7 +605,7 @@ function meshOpaqueGreedy(
       vLen = spanY;
     }
 
-    const { nx, ny, nz, corners } = face;
+    const { nx, ny, nz, ux, uy, uz, vx, vy, vz } = face;
     const neighborDelta = ny * chunkArea + nz * cs + nx;
     const boundarySliceD = faceIndex === 0 || faceIndex === 2 || faceIndex === 4 ? dMax - 1 : dMin;
     const adjCx = cx + nx;
@@ -547,11 +640,12 @@ function meshOpaqueGreedy(
         }
       }
 
-      let hasAny = false;
-      const area = uLen * vLen;
-      mask.fill(0, 0, area);
+      let minUi = uLen;
+      let maxUi = -1;
+      let minVi = vLen;
+      let maxVi = -1;
 
-      // Pass 1: build face key mask on this slice.
+      // Pass 1: build face key mask on this slice and track tight populated bounds.
       for (let vi = viStart; vi < viEnd; vi += 1) {
         if (!isYFace && sliceState) {
           const st = sliceState[vi] ?? 0;
@@ -595,94 +689,211 @@ function meshOpaqueGreedy(
             continue;
           }
 
-          let ao0 = 3;
-          let ao1 = 3;
-          let ao2 = 3;
-          let ao3 = 3;
-          for (let c = 0; c < 4; c += 1) {
-            const corner = corners[c];
-            if (!corner) continue;
-            const s1 =
-              (opaqueMask[
-                readLocalOrWorldCell(
-                  world,
-                  chunkCells,
-                  uniformMat,
-                  minX,
-                  maxX,
-                  minY,
-                  maxY,
-                  minZ,
-                  maxZ,
-                  cs,
-                  chunkArea,
-                  x + corner.s1x,
-                  y + corner.s1y,
-                  z + corner.s1z,
-                )
-              ] ?? 0) !== 0;
-            const s2 =
-              (opaqueMask[
-                readLocalOrWorldCell(
-                  world,
-                  chunkCells,
-                  uniformMat,
-                  minX,
-                  maxX,
-                  minY,
-                  maxY,
-                  minZ,
-                  maxZ,
-                  cs,
-                  chunkArea,
-                  x + corner.s2x,
-                  y + corner.s2y,
-                  z + corner.s2z,
-                )
-              ] ?? 0) !== 0;
-            const diag =
-              (opaqueMask[
-                readLocalOrWorldCell(
-                  world,
-                  chunkCells,
-                  uniformMat,
-                  minX,
-                  maxX,
-                  minY,
-                  maxY,
-                  minZ,
-                  maxZ,
-                  cs,
-                  chunkArea,
-                  x + corner.cx,
-                  y + corner.cy,
-                  z + corner.cz,
-                )
-              ] ?? 0) !== 0;
-            const ao = computeCornerAo(s1, s2, diag);
-            if (c === 0) ao0 = ao;
-            else if (c === 1) ao1 = ao;
-            else if (c === 2) ao2 = ao;
-            else ao3 = ao;
-          }
+          // Read the 4 cardinal edge neighbors in the 3x3 face-neighbor plane once each,
+          // and skip diagonal corner reads when both adjacent edges are already solid.
+          const px = x + nx;
+          const py = y + ny;
+          const pz = z + nz;
+          const negU =
+            (opaqueMask[
+              readLocalOrWorldCell(
+                world,
+                chunkCells,
+                uniformMat,
+                minX,
+                maxX,
+                minY,
+                maxY,
+                minZ,
+                maxZ,
+                cs,
+                chunkArea,
+                px - ux,
+                py - uy,
+                pz - uz,
+              )
+            ] ?? 0) !== 0;
+          const posU =
+            (opaqueMask[
+              readLocalOrWorldCell(
+                world,
+                chunkCells,
+                uniformMat,
+                minX,
+                maxX,
+                minY,
+                maxY,
+                minZ,
+                maxZ,
+                cs,
+                chunkArea,
+                px + ux,
+                py + uy,
+                pz + uz,
+              )
+            ] ?? 0) !== 0;
+          const negV =
+            (opaqueMask[
+              readLocalOrWorldCell(
+                world,
+                chunkCells,
+                uniformMat,
+                minX,
+                maxX,
+                minY,
+                maxY,
+                minZ,
+                maxZ,
+                cs,
+                chunkArea,
+                px - vx,
+                py - vy,
+                pz - vz,
+              )
+            ] ?? 0) !== 0;
+          const posV =
+            (opaqueMask[
+              readLocalOrWorldCell(
+                world,
+                chunkCells,
+                uniformMat,
+                minX,
+                maxX,
+                minY,
+                maxY,
+                minZ,
+                maxZ,
+                cs,
+                chunkArea,
+                px + vx,
+                py + vy,
+                pz + vz,
+              )
+            ] ?? 0) !== 0;
+
+          const ao0 =
+            negU && negV
+              ? 0
+              : computeCornerAo(
+                  negU,
+                  negV,
+                  (opaqueMask[
+                    readLocalOrWorldCell(
+                      world,
+                      chunkCells,
+                      uniformMat,
+                      minX,
+                      maxX,
+                      minY,
+                      maxY,
+                      minZ,
+                      maxZ,
+                      cs,
+                      chunkArea,
+                      px - ux - vx,
+                      py - uy - vy,
+                      pz - uz - vz,
+                    )
+                  ] ?? 0) !== 0,
+                );
+          const ao1 =
+            posU && negV
+              ? 0
+              : computeCornerAo(
+                  posU,
+                  negV,
+                  (opaqueMask[
+                    readLocalOrWorldCell(
+                      world,
+                      chunkCells,
+                      uniformMat,
+                      minX,
+                      maxX,
+                      minY,
+                      maxY,
+                      minZ,
+                      maxZ,
+                      cs,
+                      chunkArea,
+                      px + ux - vx,
+                      py + uy - vy,
+                      pz + uz - vz,
+                    )
+                  ] ?? 0) !== 0,
+                );
+          const ao2 =
+            posU && posV
+              ? 0
+              : computeCornerAo(
+                  posU,
+                  posV,
+                  (opaqueMask[
+                    readLocalOrWorldCell(
+                      world,
+                      chunkCells,
+                      uniformMat,
+                      minX,
+                      maxX,
+                      minY,
+                      maxY,
+                      minZ,
+                      maxZ,
+                      cs,
+                      chunkArea,
+                      px + ux + vx,
+                      py + uy + vy,
+                      pz + uz + vz,
+                    )
+                  ] ?? 0) !== 0,
+                );
+          const ao3 =
+            negU && posV
+              ? 0
+              : computeCornerAo(
+                  negU,
+                  posV,
+                  (opaqueMask[
+                    readLocalOrWorldCell(
+                      world,
+                      chunkCells,
+                      uniformMat,
+                      minX,
+                      maxX,
+                      minY,
+                      maxY,
+                      minZ,
+                      maxZ,
+                      cs,
+                      chunkArea,
+                      px - ux + vx,
+                      py - uy + vy,
+                      pz - uz + vz,
+                    )
+                  ] ?? 0) !== 0,
+                );
 
           const shade = chunkShades ? (chunkShades[localIdx] ?? 0) & 3 : 0;
           // Pack non-zero key: bit 0 = 1 (occupied), bits 1..2 = shade, bits 3..10 = mat, bits 11..18 = ao0..ao3.
           const key =
             1 | (shade << 1) | (mat << 3) | (ao0 << 11) | (ao1 << 13) | (ao2 << 15) | (ao3 << 17);
           mask[rowBase + ui] = key;
-          hasAny = true;
+          if (ui < minUi) minUi = ui;
+          if (ui > maxUi) maxUi = ui;
+          if (vi < minVi) minVi = vi;
+          if (vi > maxVi) maxVi = vi;
         }
       }
 
-      if (!hasAny) {
+      if (maxVi < minVi) {
         continue;
       }
 
-      // Pass 2: greedily expand rectangles across (ui, vi) for uniform-AO faces; emit non-uniform AO as 1x1.
-      for (let vi = 0; vi < vLen; vi += 1) {
+      // Pass 2: greedily expand rectangles across the populated [minUi..maxUi] x [minVi..maxVi] rect.
+      const uLimit = maxUi + 1;
+      const vLimit = maxVi + 1;
+      for (let vi = minVi; vi <= maxVi; vi += 1) {
         const rowBase = vi * uLen;
-        for (let ui = 0; ui < uLen; ) {
+        for (let ui = minUi; ui < uLimit; ) {
           const key = mask[rowBase + ui] ?? 0;
           if (key === 0) {
             ui += 1;
@@ -700,10 +911,10 @@ function meshOpaqueGreedy(
           let w = 1;
           let h = 1;
           if (uniformAo) {
-            while (ui + w < uLen && mask[rowBase + ui + w] === key) {
+            while (ui + w < uLimit && mask[rowBase + ui + w] === key) {
               w += 1;
             }
-            outer: while (vi + h < vLen) {
+            outer: while (vi + h < vLimit) {
               const nextRow = (vi + h) * uLen + ui;
               for (let k = 0; k < w; k += 1) {
                 if (mask[nextRow + k] !== key) {
@@ -756,6 +967,7 @@ function meshOpaqueGreedy(
             ao1,
             ao2,
             ao3,
+            mat,
           );
 
           ui += w;
@@ -763,6 +975,8 @@ function meshOpaqueGreedy(
       }
     }
   }
+
+  return chunkHasLiquid;
 }
 
 /**
@@ -777,7 +991,7 @@ function meshOpaqueGreedy(
  *   and flip the quad diagonal based on AO anisotropy.
  */
 export function meshVoxelChunk(
-  world: VoxelWorld,
+  world: MeshWorld,
   cx: number,
   cy: number,
   cz: number,
@@ -823,7 +1037,7 @@ export function meshVoxelChunk(
   const maxZ = Math.min(world.depth, minZ + cs);
 
   if (useGreedyOpaque) {
-    meshOpaqueGreedy(
+    const chunkHasLiquid = meshOpaqueGreedy(
       world,
       cx,
       cy,
@@ -838,7 +1052,7 @@ export function meshVoxelChunk(
       palette,
       cullBottomBoundary,
     );
-    if (!world.hasLiquidVoxels) {
+    if (!world.hasLiquidVoxels || !chunkHasLiquid) {
       return;
     }
   }
@@ -920,6 +1134,7 @@ export function meshVoxelChunk(
               continue;
             }
 
+            const isNeighborLiquid = (liquidMask[neighbor] ?? 0) !== 0;
             emitFaceQuad(
               world,
               palette,
@@ -934,6 +1149,9 @@ export function meshVoxelChunk(
               palette.roughnessOf(mat),
               VOXEL_AO_CURVE,
               0,
+              mat,
+              isNeighborLiquid ? 1 : 0,
+              isNeighborLiquid && ny > 0 ? 1 : 0,
             );
           } else {
             // Water emits faces ONLY against air/out-of-bounds:

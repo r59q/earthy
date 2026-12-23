@@ -247,25 +247,82 @@ export const MATERIALS: Readonly<Record<MaterialId, MaterialSpec>> = {
   },
 };
 
+const BUILTIN_MATERIAL_COUNT = Math.max(...Object.values(MaterialId)) + 1;
+const NO_COMPACTION = 255;
+
+const LUT_MOBILE = new Uint8Array(BUILTIN_MATERIAL_COUNT);
+const LUT_LIQUID = new Uint8Array(BUILTIN_MATERIAL_COUNT);
+const LUT_SOLID = new Uint8Array(BUILTIN_MATERIAL_COUNT);
+const LUT_LOOSE_POWDER = new Uint8Array(BUILTIN_MATERIAL_COUNT);
+const LUT_COMPACTS_TO = new Uint8Array(BUILTIN_MATERIAL_COUNT).fill(NO_COMPACTION);
+
+for (const id of Object.values(MaterialId)) {
+  const spec = MATERIALS[id];
+  if (spec.phase === "powder" || spec.phase === "liquid") {
+    LUT_MOBILE[id] = 1;
+  }
+  if (spec.phase === "liquid") {
+    LUT_LIQUID[id] = 1;
+  }
+  if (spec.phase === "solid") {
+    LUT_SOLID[id] = 1;
+  }
+  if (spec.phase === "powder" && spec.compactsTo === undefined) {
+    LUT_LOOSE_POWDER[id] = 1;
+  }
+  if (spec.compactsTo !== undefined) {
+    LUT_COMPACTS_TO[id] = spec.compactsTo;
+  }
+}
+
 /** True for materials driven by cellular powder or liquid motion. */
 export function isMobileMaterial(material: MaterialId): boolean {
-  const phase = MATERIALS[material].phase;
-  return phase === "powder" || phase === "liquid";
+  if (material >>> 0 < BUILTIN_MATERIAL_COUNT) {
+    return LUT_MOBILE[material] !== 0;
+  }
+  const spec = MATERIALS[material];
+  return spec !== undefined && (spec.phase === "powder" || spec.phase === "liquid");
+}
+
+/** True for liquid-phase materials (e.g. Water). */
+export function isLiquidMaterial(material: MaterialId): boolean {
+  if (material >>> 0 < BUILTIN_MATERIAL_COUNT) {
+    return LUT_LIQUID[material] !== 0;
+  }
+  return MATERIALS[material]?.phase === "liquid";
+}
+
+/** True for immobile solid-phase materials (e.g. Stone, Clay, Earth, Grass, PackedSnow, Ice). */
+export function isSolidMaterial(material: MaterialId): boolean {
+  if (material >>> 0 < BUILTIN_MATERIAL_COUNT) {
+    return LUT_SOLID[material] !== 0;
+  }
+  return MATERIALS[material]?.phase === "solid";
 }
 
 /** True for non-compactable granular powder (e.g. dry Sand) that yields and flows under wheel weight. */
 export function isLoosePowder(material: MaterialId): boolean {
+  if (material >>> 0 < BUILTIN_MATERIAL_COUNT) {
+    return LUT_LOOSE_POWDER[material] !== 0;
+  }
   const spec = MATERIALS[material];
   return spec !== undefined && spec.phase === "powder" && spec.compactsTo === undefined;
 }
 
 /** True for materials that can transition into a denser compacted stage. */
 export function isCompactableMaterial(material: MaterialId): boolean {
+  if (material >>> 0 < BUILTIN_MATERIAL_COUNT) {
+    return LUT_COMPACTS_TO[material] !== NO_COMPACTION;
+  }
   return MATERIALS[material]?.compactsTo !== undefined;
 }
 
 /** Return the next denser material stage when compactable, or `null` otherwise. */
 export function getCompactedMaterial(material: MaterialId): MaterialId | null {
+  if (material >>> 0 < BUILTIN_MATERIAL_COUNT) {
+    const next = LUT_COMPACTS_TO[material] ?? NO_COMPACTION;
+    return next === NO_COMPACTION ? null : (next as MaterialId);
+  }
   return MATERIALS[material]?.compactsTo ?? null;
 }
 

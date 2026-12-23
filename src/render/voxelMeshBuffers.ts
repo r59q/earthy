@@ -10,6 +10,8 @@ export class LayerMeshBuffer {
   normals: Float32Array;
   colors: Float32Array;
   roughness: Float32Array | null;
+  /** Packed per-vertex terrain metadata `(materialId, ao, wetness, underwater)` for opaque layers. */
+  terrainMeta: Float32Array | null;
   uvs: Float32Array | null;
   indices: Uint32Array;
 
@@ -31,6 +33,7 @@ export class LayerMeshBuffer {
     this.normals = new Float32Array(this.vertexCapacity * 3);
     this.colors = new Float32Array(this.vertexCapacity * 3);
     this.roughness = includeRoughness ? new Float32Array(this.vertexCapacity) : null;
+    this.terrainMeta = includeRoughness ? new Float32Array(this.vertexCapacity * 4) : null;
     this.uvs = includeUvs ? new Float32Array(this.vertexCapacity * 2) : null;
     this.indices = new Uint32Array(this.indexCapacity);
   }
@@ -67,6 +70,12 @@ export class LayerMeshBuffer {
       const nextRoughness = new Float32Array(nextVertCap);
       nextRoughness.set(this.roughness.subarray(0, this.vertexCount));
       this.roughness = nextRoughness;
+    }
+
+    if (this.includeRoughness && this.terrainMeta) {
+      const nextMeta = new Float32Array(nextVertCap * 4);
+      nextMeta.set(this.terrainMeta.subarray(0, this.vertexCount * 4));
+      this.terrainMeta = nextMeta;
     }
 
     if (this.includeUvs && this.uvs) {

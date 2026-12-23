@@ -1,4 +1,4 @@
-import { MATERIALS, type MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
+import { MATERIALS, MaterialId, UNYIELDING_HARDNESS } from "./materials.ts";
 
 /**
  * Shared DOM-free structural world and voxel grid interfaces implemented by `VoxelWorld`.
@@ -37,6 +37,64 @@ export interface VoxelGridReadonly extends VoxelGridLayout {
 export interface TerrainReadTarget {
   get(x: number, y: number, z: number): MaterialId;
   getSurfaceY(x: number, z: number): number;
+  /** Optional settling status exposed by `VoxelWorld` for stationary vehicle sleep guards. */
+  readonly isSettling?: boolean;
+}
+
+/** Zero-allocation output record populated by {@link findSupportSurface}. */
+export interface SupportSurfaceHit {
+  cellY: number;
+  material: MaterialId;
+}
+
+/**
+ * Scan downward from `startY` to find the highest non-empty, non-liquid supporting voxel at `(ix, iz)`,
+ * populating `out` (`cellY`, `material`) in one pass without a duplicate `terrain.get()` call.
+ * Returns `cellY` (or `-1` when open air / out of bounds).
+ */
+export function findSupportSurfaceFrom(
+  terrain: TerrainReadTarget,
+  ix: number,
+  iz: number,
+  startY: number,
+  out: SupportSurfaceHit,
+): number {
+  let cellY = startY;
+  // A negative index means open air or out-of-bounds. Calling get there would return Stone.
+  while (cellY >= 0) {
+    const material = terrain.get(ix, cellY, iz);
+    const spec = MATERIALS[material];
+    if (spec.phase !== "empty" && spec.phase !== "liquid") {
+      if (spec.hardness < UNYIELDING_HARDNESS && cellY > 0) {
+        const belowPhase = MATERIALS[terrain.get(ix, cellY - 1, iz)].phase;
+        if (belowPhase === "empty" || belowPhase === "liquid") {
+          cellY -= 1;
+          continue;
+        }
+      }
+      out.cellY = cellY;
+      out.material = material;
+      return cellY;
+    }
+    cellY -= 1;
+  }
+  out.cellY = -1;
+  out.material = MaterialId.Empty;
+  return -1;
+}
+
+/**
+ * Find the highest non-empty, non-liquid supporting voxel at `(ix, iz)`, populating `out`
+ * (`cellY`, `material`) in one pass so callers avoid a duplicate `terrain.get(ix, cellY, iz)` call.
+ * Returns `cellY` (or `-1` when open air / out of bounds).
+ */
+export function findSupportSurface(
+  terrain: TerrainReadTarget,
+  ix: number,
+  iz: number,
+  out: SupportSurfaceHit,
+): number {
+  return findSupportSurfaceFrom(terrain, ix, iz, terrain.getSurfaceY(ix, iz), out);
 }
 
 /**

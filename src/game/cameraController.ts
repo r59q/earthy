@@ -4,6 +4,7 @@ import {
   type VoxelWorldRenderer,
 } from "../render/voxelRenderer.ts";
 import { clamp } from "../sim/math.ts";
+import { PLAYER_CAMERA_TARGET_Y } from "../sim/player.ts";
 import type { WorldDimensions } from "../sim/voxelTypes.ts";
 
 export interface VehicleCameraWheel {
@@ -79,6 +80,15 @@ export const DRIVE_CAMERA_FRAMING = {
   homeDistance: 9,
   minDistance: 5,
   maxDistance: 32,
+} as const;
+
+/** Third-person orbit framing for the on-foot player character (frames player + parked vehicles). */
+export const PLAYER_CAMERA_FRAMING = {
+  azimuthOffset: -1.78,
+  elevation: 0.3,
+  homeDistance: 145,
+  minDistance: 42,
+  maxDistance: 640,
 } as const;
 function nearestEquivalentAngle(current: number, target: number): number {
   let diff = (target - current) % TWO_PI;
@@ -179,6 +189,28 @@ export function createVehicleCameraPreset(vehicle: VehicleCameraSubject): OrbitC
   };
 }
 
+/** Build a third-person orbit camera preset framing the on-foot player character. */
+export function createPlayerCameraPreset(player: {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly heading: number;
+}): OrbitCameraPreset {
+  return {
+    framingAspect: 1.2,
+    homeAzimuth: PLAYER_CAMERA_FRAMING.azimuthOffset - player.heading,
+    homeElevation: PLAYER_CAMERA_FRAMING.elevation,
+    homeDistance: PLAYER_CAMERA_FRAMING.homeDistance,
+    homeTarget: {
+      x: player.x,
+      y: player.y + PLAYER_CAMERA_TARGET_Y,
+      z: player.z,
+    },
+    minDistance: PLAYER_CAMERA_FRAMING.minDistance,
+    maxDistance: PLAYER_CAMERA_FRAMING.maxDistance,
+  };
+}
+
 /**
  * Smooth spherical orbit, wheel zoom, and view-reset controller for the 3D voxel diorama.
  * Drives any {@link VoxelWorldRenderer} via `setCameraOrbit` without depending on Three.js.
@@ -200,7 +232,7 @@ export class OrbitCameraController {
   private homeTargetY = 9;
   private homeTargetZ = 40;
 
-  private azimuth = DEFAULT_HERO_AZIMUTH;
+  private currentAzimuth = DEFAULT_HERO_AZIMUTH;
   private elevation = DEFAULT_HERO_ELEVATION;
   private distance = 148;
   private targetX = 40;
@@ -217,6 +249,11 @@ export class OrbitCameraController {
   private dirty = true;
   private framingAspect = 0;
   private aspect = 4 / 3;
+  private fov = 38;
+  private desiredFov = 38;
+  private shakeAmplitude = 0;
+  private shakeTime = 0;
+  private terrainHeightSampler: ((x: number, z: number) => number) | null = null;
   private readonly targetScratch = { x: 0, y: 0, z: 0 };
 
   constructor(world: WorldDimensions, options: OrbitCameraOptions = {}) {
@@ -229,9 +266,14 @@ export class OrbitCameraController {
     this.configureForWorld(world, true);
   }
 
+  /** Current orbit azimuth in radians (allocation-free alternative to `current.azimuth`). */
+  get azimuth(): number {
+    return this.currentAzimuth;
+  }
+
   get current(): OrbitCameraState {
     return {
-      azimuth: this.azimuth,
+      azimuth: this.currentAzimuth,
       elevation: this.elevation,
       distance: this.distance,
       target: { x: this.targetX, y: this.targetY, z: this.targetZ },
@@ -262,7 +304,38 @@ export class OrbitCameraController {
   }
 
   get isAnimating(): boolean {
-    return this.dirty || !this.isWithinSettleEpsilon();
+    return (
+      this.dirty ||
+      !this.isWithinSettleEpsilon() ||
+      this.shakeAmplitude > 1e-3 ||
+      Math.abs(this.desiredFov - this.fov) > 0.02
+    );
+  }
+
+  /** Set a target vertical FOV (degrees) smoothly damped over time (e.g., speed-reactive FOV). */
+  setTargetFov(fovDegrees: number): void {
+    const clamped = clamp(fovDegrees, 28, 65);
+    if (Math.abs(clamped - this.desiredFov) > 0.02) {
+      this.desiredFov = clamped;
+      this.dirty = true;
+    }
+  }
+
+  /** Trigger a short damped camera micro-shake impulse (in voxel units) on impacts or digs. */
+  addImpulse(amplitude: number): void {
+    if (!Number.isFinite(amplitude) || amplitude <= 0) {
+      return;
+    }
+    this.shakeAmplitude = Math.min(3.5, Math.max(this.shakeAmplitude, amplitude));
+    this.dirty = true;
+  }
+
+  /**
+   * Optional terrain surface height sampler `(x, z) => topY` used to gently lift low camera
+   * orbits above surrounding crater walls so the camera never clips underground.
+   */
+  setTerrainHeightSampler(sampler: ((x: number, z: number) => number) | null): void {
+    this.terrainHeightSampler = sampler;
   }
 
   /** Apply a mode-defined camera preset (home framing and zoom distance limits). */
@@ -305,8 +378,28 @@ export class OrbitCameraController {
     this.homeTargetX = target.x;
     this.homeTargetY = target.y;
     this.homeTargetZ = target.z;
-    this.azimuth += turn;
+    this.currentAzimuth += turn;
     this.desiredAzimuth += turn;
+    this.targetX = this.desiredTargetX = target.x;
+    this.targetY = this.desiredTargetY = target.y;
+    this.targetZ = this.desiredTargetZ = target.z;
+    this.dirty = true;
+  }
+
+  /**
+   * Follow a moving subject's position without forcibly rotating the user's current orbit azimuth
+   * (ideal for third-person on-foot exploration with camera-relative movement).
+   */
+  followPosition(target: Vec3Like, homeAzimuth?: number): void {
+    if (homeAzimuth !== undefined) {
+      this.homeAzimuth = homeAzimuth;
+    }
+    if (target.x === this.targetX && target.y === this.targetY && target.z === this.targetZ) {
+      return;
+    }
+    this.homeTargetX = target.x;
+    this.homeTargetY = target.y;
+    this.homeTargetZ = target.z;
     this.targetX = this.desiredTargetX = target.x;
     this.targetY = this.desiredTargetY = target.y;
     this.targetZ = this.desiredTargetZ = target.z;
@@ -346,7 +439,7 @@ export class OrbitCameraController {
   resetView(immediate = false): void {
     this.desiredAzimuth = immediate
       ? this.homeAzimuth
-      : nearestEquivalentAngle(this.azimuth, this.homeAzimuth);
+      : nearestEquivalentAngle(this.currentAzimuth, this.homeAzimuth);
     this.desiredElevation = this.homeElevation;
     this.desiredDistance = clamp(this.homeDistance, this.minDistance, this.maxDistance);
     this.desiredTargetX = this.homeTargetX;
@@ -369,16 +462,31 @@ export class OrbitCameraController {
     const alpha = safeDt > 0 ? 1 - Math.exp(-this.dampingRate * safeDt) : 0;
 
     if (alpha > 0) {
-      this.azimuth += (this.desiredAzimuth - this.azimuth) * alpha;
+      this.currentAzimuth += (this.desiredAzimuth - this.currentAzimuth) * alpha;
       this.elevation += (this.desiredElevation - this.elevation) * alpha;
       this.distance += (this.desiredDistance - this.distance) * alpha;
       this.targetX += (this.desiredTargetX - this.targetX) * alpha;
       this.targetY += (this.desiredTargetY - this.targetY) * alpha;
       this.targetZ += (this.desiredTargetZ - this.targetZ) * alpha;
+      const fovAlpha = 1 - Math.exp(-6.5 * safeDt);
+      this.fov += (this.desiredFov - this.fov) * fovAlpha;
     }
 
-    if (this.isWithinSettleEpsilon()) {
+    if (this.shakeAmplitude > 1e-3 && safeDt > 0) {
+      this.shakeTime += safeDt;
+      this.shakeAmplitude *= Math.exp(-9.5 * safeDt);
+      if (this.shakeAmplitude <= 1e-3) {
+        this.shakeAmplitude = 0;
+      }
+    }
+
+    if (
+      this.isWithinSettleEpsilon() &&
+      this.shakeAmplitude <= 1e-3 &&
+      Math.abs(this.desiredFov - this.fov) <= 0.02
+    ) {
       this.snapToDesired();
+      this.fov = this.desiredFov;
       this.dirty = false;
     } else {
       this.dirty = true;
@@ -392,15 +500,44 @@ export class OrbitCameraController {
   applyTo(renderer: Pick<VoxelWorldRenderer, "setCameraOrbit">): void {
     // Apply after zoom so rotating the device preserves the user's orbit and zoom.
     const distance = this.distance * Math.max(1, this.framingAspect / Math.max(0.3, this.aspect));
-    this.targetScratch.x = this.targetX;
-    this.targetScratch.y = this.targetY;
-    this.targetScratch.z = this.targetZ;
-    renderer.setCameraOrbit(this.azimuth, this.elevation, distance, this.targetScratch);
+    let shakeX = 0;
+    let shakeY = 0;
+    let shakeZ = 0;
+    if (this.shakeAmplitude > 1e-3) {
+      shakeX = Math.sin(this.shakeTime * 46.0) * this.shakeAmplitude * 0.55;
+      shakeY = Math.cos(this.shakeTime * 59.0) * this.shakeAmplitude * 0.8;
+      shakeZ = Math.sin(this.shakeTime * 41.0 + 1.3) * this.shakeAmplitude * 0.55;
+    }
+
+    let effectiveElevation = this.elevation;
+    if (this.terrainHeightSampler) {
+      const cosE = Math.cos(effectiveElevation);
+      const camX = this.targetX + Math.sin(this.currentAzimuth) * cosE * distance;
+      const camY = this.targetY + Math.sin(effectiveElevation) * distance;
+      const camZ = this.targetZ + Math.cos(this.currentAzimuth) * cosE * distance;
+      const groundY = this.terrainHeightSampler(camX, camZ);
+      const minCamY = groundY + 6;
+      if (Number.isFinite(groundY) && camY < minCamY && distance > 2) {
+        const reqSin = clamp((minCamY - this.targetY) / distance, -0.95, 0.95);
+        effectiveElevation = Math.max(effectiveElevation, Math.asin(reqSin));
+      }
+    }
+
+    this.targetScratch.x = this.targetX + shakeX;
+    this.targetScratch.y = this.targetY + shakeY;
+    this.targetScratch.z = this.targetZ + shakeZ;
+    renderer.setCameraOrbit(
+      this.currentAzimuth,
+      effectiveElevation,
+      distance,
+      this.targetScratch,
+      this.fov,
+    );
   }
 
   private isWithinSettleEpsilon(): boolean {
     return (
-      Math.abs(this.desiredAzimuth - this.azimuth) <= SETTLE_EPSILON &&
+      Math.abs(this.desiredAzimuth - this.currentAzimuth) <= SETTLE_EPSILON &&
       Math.abs(this.desiredElevation - this.elevation) <= SETTLE_EPSILON &&
       Math.abs(this.desiredDistance - this.distance) <= SETTLE_EPSILON &&
       Math.abs(this.desiredTargetX - this.targetX) <= SETTLE_EPSILON &&
@@ -410,7 +547,7 @@ export class OrbitCameraController {
   }
 
   private snapToDesired(): void {
-    this.azimuth = this.desiredAzimuth;
+    this.currentAzimuth = this.desiredAzimuth;
     this.elevation = this.desiredElevation;
     this.distance = this.desiredDistance;
     this.targetX = this.desiredTargetX;

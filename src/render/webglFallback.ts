@@ -1,14 +1,19 @@
 /**
  * Attempt to acquire a hardware-accelerated WebGL2 context from `canvas`.
+ * Defaults to `antialias = false` because `PostProcessingPipeline` performs 4× MSAA offscreen
+ * in WebGL2, avoiding an unused full-DPR hardware MSAA default backbuffer.
  * Returns `null` cleanly when WebGL2 is unavailable or throws in headless environments.
  */
-export function tryAcquireWebGLContext(canvas: HTMLCanvasElement): WebGL2RenderingContext | null {
+export function tryAcquireWebGLContext(
+  canvas: HTMLCanvasElement,
+  antialias = false,
+): WebGL2RenderingContext | null {
   if (typeof canvas.getContext !== "function") {
     return null;
   }
   const attrs: WebGLContextAttributes = {
     alpha: false,
-    antialias: true,
+    antialias,
     depth: true,
     stencil: false,
     powerPreference: "high-performance",

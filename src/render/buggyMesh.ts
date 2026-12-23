@@ -1,5 +1,7 @@
 import * as THREE from "three";
 import { STEERING_RATIO } from "../sim/buggySteering.ts";
+import { MaterialId } from "../sim/materials.ts";
+import { markAttributeUploadRange } from "./bufferAttributes.ts";
 import {
   antennaGeometry,
   armGeometry,
@@ -11,6 +13,12 @@ import {
   steeringLinkGeometry,
   wheelGeometry,
 } from "./buggyParts.ts";
+import {
+  createContactShadowMesh,
+  createVehicleMaterial,
+  dirtTintForMaterial,
+  type VehicleShaderUniforms,
+} from "./vehicleMaterial.ts";
 import type { VoxelSceneContext, VoxelSceneOverlay } from "./voxelRenderer.ts";
 
 const BASE_WHEEL_RADIUS = 0.6;
@@ -51,6 +59,9 @@ export interface BuggyWheelPose {
   readonly roll: number;
   readonly flatLength?: number;
   readonly compression?: number;
+  readonly material?: MaterialId;
+  readonly grounded?: boolean;
+  readonly brakeForce?: number;
 }
 
 export interface BuggyPoseSource {
@@ -156,19 +167,35 @@ export function measureBuggyDimensions(buggy: BuggyPoseSource): BuggyDimensions 
 
 type Part = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
 
+interface DeformableTireData {
+  readonly indices: Uint16Array;
+  readonly uploadStart: number;
+  readonly uploadCount: number;
+}
+
 /** Collect vertex indices with radial distance > 0.62 so rigid inner rim/hub/spoke vertices are skipped. */
-function buildDeformableTireIndices(rest: THREE.BufferGeometry): Uint16Array {
+function buildDeformableTireIndices(rest: THREE.BufferGeometry): DeformableTireData {
   const pos = rest.getAttribute("position");
   const arr = pos.array as Float32Array;
   const indices: number[] = [];
+  let minIdx = Number.POSITIVE_INFINITY;
+  let maxIdx = -1;
   for (let i = 0; i < pos.count; i += 1) {
     const x = arr[i * 3] ?? 0;
     const y = arr[i * 3 + 1] ?? 0;
     if (x * x + y * y > 0.62 * 0.62) {
       indices.push(i);
+      if (i < minIdx) minIdx = i;
+      if (i > maxIdx) maxIdx = i;
     }
   }
-  return new Uint16Array(indices);
+  const uploadStart = maxIdx >= minIdx ? minIdx * 3 : 0;
+  const uploadCount = maxIdx >= minIdx ? (maxIdx - minIdx + 1) * 3 : 0;
+  return {
+    indices: new Uint16Array(indices),
+    uploadStart,
+    uploadCount,
+  };
 }
 
 /** Rotate the ground normal back into wheel space so the tread rolls through
@@ -176,16 +203,22 @@ function buildDeformableTireIndices(rest: THREE.BufferGeometry): Uint16Array {
 function deformTire(
   mesh: Part,
   rest: THREE.BufferGeometry,
-  deformIndices: Uint16Array,
+  deform: DeformableTireData,
   roll: number,
   flat: number,
 ): void {
   const original = rest.getAttribute("position").array as Float32Array;
-  const liveAttr = mesh.geometry.getAttribute("position");
+  const liveAttr = mesh.geometry.getAttribute("position") as THREE.BufferAttribute;
   const live = liveAttr.array as Float32Array;
+  const deformIndices = deform.indices;
   if (flat === 0) {
-    live.set(original);
-    liveAttr.needsUpdate = true;
+    for (let k = 0; k < deformIndices.length; k += 1) {
+      const base = (deformIndices[k] ?? 0) * 3;
+      live[base] = original[base] ?? 0;
+      live[base + 1] = original[base + 1] ?? 0;
+      live[base + 2] = original[base + 2] ?? 0;
+    }
+    markAttributeUploadRange(liveAttr, deform.uploadCount, deform.uploadStart);
     return;
   }
   const sin = Math.sin(roll);
@@ -210,7 +243,7 @@ function deformTire(
     live[base + 1] = y - shift * cos;
     live[base + 2] = z * (1 + bulge * 3.8);
   }
-  liveAttr.needsUpdate = true;
+  markAttributeUploadRange(liveAttr, deform.uploadCount, deform.uploadStart);
 }
 
 interface WheelLinks {
@@ -222,12 +255,20 @@ interface WheelLinks {
 
 export class BuggyMeshOverlay implements VoxelSceneOverlay {
   private readonly buggy: BuggyPoseSource;
-  private readonly material = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.8,
-  });
+  private readonly material: THREE.MeshStandardMaterial;
+  private readonly vehicleUniforms: VehicleShaderUniforms;
+  private readonly contactShadow: {
+    mesh: THREE.Mesh;
+    geometry: THREE.PlaneGeometry;
+    material: THREE.MeshBasicMaterial;
+  };
+  private dirtAmount = 0;
   private readonly tire = wheelGeometry();
-  private readonly tireDeformIndices = buildDeformableTireIndices(this.tire);
+  private readonly tireDeform = buildDeformableTireIndices(this.tire);
+  private readonly lastWheelFlat: Float64Array;
+  private readonly lastWheelRoll: Float64Array;
+  private readonly lastRigPose: Float64Array;
+  private rigPoseInitialized = false;
   private readonly resources = new Set<THREE.BufferGeometry>();
   readonly dimensions: BuggyDimensions;
   readonly chassis: Part;
@@ -260,9 +301,19 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
 
   constructor(buggy: BuggyPoseSource) {
     this.buggy = buggy;
+    const matBundle = createVehicleMaterial();
+    this.material = matBundle.material;
+    this.vehicleUniforms = matBundle.uniforms;
     const dims = measureBuggyDimensions(buggy);
     this.dimensions = dims;
     this.chassis = this.part(chassisGeometry(dims));
+    this.contactShadow = createContactShadowMesh(dims.wheelbase * 1.42, dims.track * 1.28, 0.5);
+    this.contactShadow.mesh.position.set(
+      dims.midX,
+      dims.hubOffsetY - dims.wheelRadius * 0.92,
+      dims.midZ,
+    );
+    this.chassis.add(this.contactShadow.mesh);
     const axle = axleGeometry(dims.axleThickness);
     this.axles = [this.part(axle), this.part(axle)];
     this.chassis.add(...this.axles);
@@ -292,10 +343,10 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
 
     const rod = antennaGeometry(false);
     this.antenna = [
-      this.part(rod),
-      this.part(rod),
-      this.part(rod),
-      this.part(antennaGeometry(true)),
+      this.part(rod, false),
+      this.part(rod, false),
+      this.part(rod, false),
+      this.part(antennaGeometry(true), false),
     ];
     let parent = this.chassis;
     for (const segment of this.antenna) {
@@ -314,7 +365,7 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     }
 
     const steeringScale = Math.min(dims.scaleX, dims.scaleY, dims.bodyScaleZ);
-    this.steeringColumn = this.part(steeringColumnGeometry());
+    this.steeringColumn = this.part(steeringColumnGeometry(), false);
     this.steeringColumn.position.set(
       dims.midX + 0.55 * dims.scaleX,
       dims.bodyOffsetY + 0.3 * dims.scaleY,
@@ -325,10 +376,10 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
 
     const steeringLink = steeringLinkGeometry(steeringScale);
     const steeringArm = steeringArmGeometry(steeringScale);
-    this.tieRod = this.part(steeringLink);
-    this.dragLink = this.part(steeringLink);
-    this.pitmanArm = this.part(steeringArm);
-    this.steeringArms = [this.part(steeringArm), this.part(steeringArm)];
+    this.tieRod = this.part(steeringLink, false);
+    this.dragLink = this.part(steeringLink, false);
+    this.pitmanArm = this.part(steeringArm, false);
+    this.steeringArms = [this.part(steeringArm, false), this.part(steeringArm, false)];
     this.pitmanPivot = new THREE.Vector3(
       dims.midX + 1.68 * dims.scaleX,
       dims.bodyOffsetY - 0.16 * dims.scaleY,
@@ -344,6 +395,10 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
       ...this.steeringArms,
     );
 
+    this.lastWheelFlat = new Float64Array(buggy.wheels.length);
+    this.lastWheelRoll = new Float64Array(buggy.wheels.length).fill(Number.NaN);
+    this.lastRigPose = new Float64Array(14 + buggy.wheels.length * 8);
+
     this.wheels = buggy.wheels.map(() => {
       const tire = this.tire.clone();
       const positions = tire.getAttribute("position");
@@ -353,10 +408,10 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     this.update();
   }
 
-  private part(geometry: THREE.BufferGeometry): Part {
+  private part(geometry: THREE.BufferGeometry, castShadow = true): Part {
     this.resources.add(geometry);
     const mesh = new THREE.Mesh(geometry, this.material);
-    mesh.castShadow = true;
+    mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
     return mesh;
   }
@@ -365,11 +420,92 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     if (!this.disposed) overlayRoot.add(this.chassis, ...this.wheels);
   }
 
-  update(): void {
+  update(_world?: unknown, _alpha = 1, elapsedSeconds = 0): void {
     if (this.disposed) {
       return;
     }
     const { chassis: body, suspension, steering, wheels } = this.buggy;
+
+    // Update dynamic brake-light glow, antenna beacon pulse, and terrain mud/sand/snow coating.
+    let braking = 0;
+    let dirtTint: readonly [number, number, number] | null = null;
+    let wetClean = false;
+    for (let i = 0; i < wheels.length; i += 1) {
+      const w = wheels[i];
+      if (!w) continue;
+      if ((w.brakeForce ?? 0) > 12) {
+        braking = 1;
+      }
+      if (w.grounded && w.material !== undefined) {
+        const tint = dirtTintForMaterial(w.material);
+        if (tint) {
+          dirtTint = tint;
+        } else if (w.material === MaterialId.Water || w.material === MaterialId.Stone) {
+          wetClean = true;
+        }
+      }
+    }
+    this.vehicleUniforms.uBrakeBoost.value = braking;
+    this.vehicleUniforms.uBeaconPulse.value = 0.5 + 0.5 * Math.sin(elapsedSeconds * 4.2);
+    if (dirtTint) {
+      this.dirtAmount = Math.min(0.85, this.dirtAmount + 0.008);
+      this.vehicleUniforms.uDirtColor.value.lerp(
+        this.localDir.set(dirtTint[0], dirtTint[1], dirtTint[2]),
+        0.08,
+      );
+    } else if (wetClean && this.dirtAmount > 0) {
+      this.dirtAmount = Math.max(0, this.dirtAmount - 0.012);
+    }
+    this.vehicleUniforms.uDirtAmount.value = this.dirtAmount;
+
+    // Skip full chassis/axle/steering/wheel rig transforms when pose and wheel state are unchanged.
+    const [fl, fr, rl, rr] = wheels;
+    const wheelAngle =
+      steering?.wheelAngle ?? (fl && fr ? (fl.steering + fr.steering) * 0.5 : (fl?.steering ?? 0));
+    const columnAngle = steering?.columnAngle ?? wheelAngle * STEERING_RATIO;
+    const antFwd = suspension?.antennaForward.angle ?? 0;
+    const antRight = suspension?.antennaRight.angle ?? 0;
+
+    const rp = this.lastRigPose;
+    let rigChanged = !this.rigPoseInitialized;
+    const checkPose = (idx: number, val: number): void => {
+      if (rp[idx] !== val) {
+        rp[idx] = val;
+        rigChanged = true;
+      }
+    };
+    checkPose(0, body.x);
+    checkPose(1, body.y);
+    checkPose(2, body.z);
+    checkPose(3, body.heading);
+    checkPose(4, body.pitch);
+    checkPose(5, body.bank);
+    checkPose(6, body.qx ?? 0);
+    checkPose(7, body.qy ?? 0);
+    checkPose(8, body.qz ?? 0);
+    checkPose(9, body.qw ?? 1);
+    checkPose(10, wheelAngle);
+    checkPose(11, columnAngle);
+    checkPose(12, antFwd);
+    checkPose(13, antRight);
+    for (let i = 0; i < this.wheels.length; i += 1) {
+      const w = wheels[i];
+      if (!w) continue;
+      const base = 14 + i * 8;
+      checkPose(base, w.x);
+      checkPose(base + 1, w.y);
+      checkPose(base + 2, w.z);
+      checkPose(base + 3, w.radius);
+      checkPose(base + 4, w.steering);
+      checkPose(base + 5, w.roll);
+      checkPose(base + 6, w.flatLength ?? 0);
+      checkPose(base + 7, w.compression ?? 0);
+    }
+    if (!rigChanged) {
+      return;
+    }
+    this.rigPoseInitialized = true;
+
     this.chassis.position.copy(body);
     if (
       Math.abs(body.pitch) >= 1.4 &&
@@ -386,16 +522,12 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     this.alignAxle(this.axles[0], 0);
     this.alignAxle(this.axles[1], 2);
 
-    const [fl, fr, rl, rr] = wheels;
-    const wheelAngle =
-      steering?.wheelAngle ?? (fl && fr ? (fl.steering + fr.steering) * 0.5 : (fl?.steering ?? 0));
-    const columnAngle = steering?.columnAngle ?? wheelAngle * STEERING_RATIO;
     this.steeringColumn.rotation.set(0, -columnAngle, STEERING_COLUMN_TILT, "ZYX");
     this.alignSteering(wheelAngle);
 
     for (const segment of this.antenna) {
-      segment.rotation.x = (suspension?.antennaRight.angle ?? 0) / this.antenna.length;
-      segment.rotation.z = (0.12 - (suspension?.antennaForward.angle ?? 0)) / this.antenna.length;
+      segment.rotation.x = antRight / this.antenna.length;
+      segment.rotation.z = (0.12 - antFwd) / this.antenna.length;
     }
 
     const frontAxleBank = this.measureAxleBank(fl, fr, body.heading);
@@ -410,11 +542,13 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
       const mesh = this.wheels[i];
       if (!wheel || !mesh) continue;
       const flat = (wheel.flatLength ?? 0) / wheel.radius;
-      const prevFlat = (mesh.userData.flat as number | undefined) ?? 0;
-      const needsDeform = flat !== prevFlat || (flat > 0 && mesh.rotation.z !== -wheel.roll);
+      const prevFlat = this.lastWheelFlat[i] ?? 0;
+      const prevRoll = this.lastWheelRoll[i] ?? Number.NaN;
+      const needsDeform = flat !== prevFlat || (flat > 0 && wheel.roll !== prevRoll);
       if (needsDeform) {
-        deformTire(mesh, this.tire, this.tireDeformIndices, wheel.roll, flat);
-        mesh.userData.flat = flat;
+        deformTire(mesh, this.tire, this.tireDeform, wheel.roll, flat);
+        this.lastWheelFlat[i] = flat;
+        this.lastWheelRoll[i] = wheel.roll;
       }
       const axleBank = i < 2 ? frontAxleBank : rearAxleBank;
       const suspensionCamber =
@@ -488,6 +622,8 @@ export class BuggyMeshOverlay implements VoxelSceneOverlay {
     for (const wheel of this.wheels) wheel.removeFromParent();
     for (const geometry of this.resources) geometry.dispose();
     this.resources.clear();
+    this.contactShadow.geometry.dispose();
+    this.contactShadow.material.dispose();
     this.tire.dispose();
     this.material.dispose();
   }

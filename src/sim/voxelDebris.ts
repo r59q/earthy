@@ -61,8 +61,11 @@ const DUST_GRAVITY = 42;
 const DUST_AIR_DRAG = 2.4;
 
 const MIN_SPRAY_BOUNCE_SPEED = 22;
+const MIN_SPRAY_BOUNCE_SPEED_SQ = MIN_SPRAY_BOUNCE_SPEED * MIN_SPRAY_BOUNCE_SPEED;
 const MIN_CLOD_BOUNCE_SPEED = 20;
+const MIN_CLOD_BOUNCE_SPEED_SQ = MIN_CLOD_BOUNCE_SPEED * MIN_CLOD_BOUNCE_SPEED;
 const CLOD_SHATTER_SPEED = 46;
+const CLOD_SHATTER_SPEED_SQ = CLOD_SHATTER_SPEED * CLOD_SHATTER_SPEED;
 
 const FLAG_DEBRIS = 1;
 const FLAG_QUEUED = 2;
@@ -120,6 +123,8 @@ interface ClodCentroidScratch {
 export interface VoxelDebrisHost extends VoxelGridReadonly {
   readonly size: number;
   readonly boulder: Boulder3D | null;
+  getSurfaceY?(x: number, z: number): number;
+  isBlockedBySolid?(x: number, y: number, z: number): boolean;
   nextBit(): number;
   nextInt(maxExclusive: number): number;
   nextFloat(): number;
@@ -181,7 +186,7 @@ class PagedByteFlags {
 
   constructor(size: number) {
     const pageCount = Math.ceil(Math.max(1, size) / PagedByteFlags.PAGE_SIZE);
-    this.pages = new Array<Uint8Array | undefined>(pageCount);
+    this.pages = new Array<Uint8Array | undefined>(pageCount).fill(undefined);
   }
 
   get(idx: number): number {
@@ -296,6 +301,12 @@ export class VoxelDebrisSystem {
   };
   private readonly rotatedOffsetScratch: MutableVec3 = { x: 0, y: 0, z: 0 };
   private readonly clodQuatScratch: MutableQuat = createIdentityQuat();
+  private readonly defaultFlushStatsScratch: DirectionalDebrisFlushStats = {
+    launchedClods: 0,
+    launchedClodVoxels: 0,
+    launchedEjecta: 0,
+    dustEmitted: 0,
+  };
 
   // Bounded queue + lazy paged per-voxel flags for 3D rim settling and overhang slumping.
   private readonly debrisQueue = new Uint32Array(MAX_DEBRIS_QUEUE);
@@ -584,12 +595,7 @@ export class VoxelDebrisSystem {
   /** Finalize and launch all clods assembled during the active directional batch. */
   flushDirectionalBatch(
     host: VoxelDebrisHost,
-    out: DirectionalDebrisFlushStats = {
-      launchedClods: 0,
-      launchedClodVoxels: 0,
-      launchedEjecta: 0,
-      dustEmitted: 0,
-    },
+    out: DirectionalDebrisFlushStats = this.defaultFlushStatsScratch,
   ): DirectionalDebrisFlushStats {
     const clodData = this.clodPool.data;
     const clodVoxels = this.clodPool.voxels;
@@ -772,7 +778,7 @@ export class VoxelDebrisSystem {
       clodVoxels.voxelOffsetX[base + k] = lx;
       clodVoxels.voxelOffsetY[base + k] = ly;
       clodVoxels.voxelOffsetZ[base + k] = lz;
-      const dist = Math.hypot(lx, ly, lz) + 0.45;
+      const dist = Math.sqrt(lx * lx + ly * ly + lz * lz) + 0.45;
       if (dist > maxRadius) {
         maxRadius = dist;
       }
@@ -1194,8 +1200,8 @@ export class VoxelDebrisSystem {
       }
 
       if (outcome === "hit_solid") {
-        const speed = Math.hypot(sweep.vx, sweep.vy, sweep.vz);
-        if (bounces > 0 && speed > MIN_SPRAY_BOUNCE_SPEED) {
+        const speedSq = sweep.vx * sweep.vx + sweep.vy * sweep.vy + sweep.vz * sweep.vz;
+        if (bounces > 0 && speedSq > MIN_SPRAY_BOUNCE_SPEED_SQ) {
           // Landing bounce & scatter across 3D azimuth.
           reflectBallisticBounce(host, sweep, SPRAY_BOUNCE_PROFILE);
           bounces -= 1;
@@ -1284,12 +1290,12 @@ export class VoxelDebrisSystem {
       }
 
       if (outcome === "hit_solid") {
-        const speed = Math.hypot(sweep.vx, sweep.vy, sweep.vz);
+        const speedSq = sweep.vx * sweep.vx + sweep.vy * sweep.vy + sweep.vz * sweep.vz;
         const count = c.voxelCount[i] ?? 0;
 
         if (
           bounces > 0 &&
-          speed > CLOD_SHATTER_SPEED &&
+          speedSq > CLOD_SHATTER_SPEED_SQ &&
           count >= 3 &&
           this.ejectaPool.count + count <= this.ejectaPool.capacity
         ) {
@@ -1310,7 +1316,7 @@ export class VoxelDebrisSystem {
           continue;
         }
 
-        if (bounces > 0 && speed > MIN_CLOD_BOUNCE_SPEED) {
+        if (bounces > 0 && speedSq > MIN_CLOD_BOUNCE_SPEED_SQ) {
           // Tumbling heavy clod bounce with scatter and fresh spin.
           reflectBallisticBounce(host, sweep, CLOD_BOUNCE_PROFILE);
           c.wx[i] = (host.nextFloat() - 0.5) * 11;
@@ -1552,24 +1558,28 @@ export class VoxelDebrisSystem {
     // If landing right over or inside the boulder volume, deflect outward past the boulder rim.
     const rock = host.boulder;
     if (rock && rock.state !== "exited") {
-      const ox = startX + 0.5 - rock.x;
-      const oz = startZ + 0.5 - rock.z;
-      const horizDist = Math.hypot(ox, oz);
       const inVerticalShadow = startY + 0.5 >= rock.y - rock.radius;
-      if (inVerticalShadow && horizDist < rock.radius + 1.1) {
-        const pushR = rock.radius + 1.35;
-        let dx: number;
-        let dz: number;
-        if (horizDist > 0.1) {
-          dx = ox / horizDist;
-          dz = oz / horizDist;
-        } else {
-          const theta = host.nextFloat() * Math.PI * 2;
-          dx = Math.cos(theta);
-          dz = Math.sin(theta);
+      if (inVerticalShadow) {
+        const ox = startX + 0.5 - rock.x;
+        const oz = startZ + 0.5 - rock.z;
+        const horizDistSq = ox * ox + oz * oz;
+        const deflectThresh = rock.radius + 1.1;
+        if (horizDistSq < deflectThresh * deflectThresh) {
+          const pushR = rock.radius + 1.35;
+          let dx: number;
+          let dz: number;
+          if (horizDistSq > 0.01) {
+            const invDist = 1 / Math.sqrt(horizDistSq);
+            dx = ox * invDist;
+            dz = oz * invDist;
+          } else {
+            const theta = host.nextFloat() * Math.PI * 2;
+            dx = Math.cos(theta);
+            dz = Math.sin(theta);
+          }
+          startX = clamp(Math.round(rock.x + dx * pushR), 0, host.width - 1);
+          startZ = clamp(Math.round(rock.z + dz * pushR), 0, host.depth - 1);
         }
-        startX = clamp(Math.round(rock.x + dx * pushR), 0, host.width - 1);
-        startZ = clamp(Math.round(rock.z + dz * pushR), 0, host.depth - 1);
       }
     }
 
@@ -1583,7 +1593,7 @@ export class VoxelDebrisSystem {
       }
     }
 
-    // Last resort: scan upward along the column so mass is never silently lost in dense rim piles.
+    // Last resort: scan upward from startY + 1 to find the lowest open pocket in the column.
     for (let ty = startY + 1; ty < host.height; ty += 1) {
       if (this.tryCommitDeposit(host, startX, ty, startZ, material, shade, maxRange, minY)) {
         return true;
@@ -1606,15 +1616,17 @@ export class VoxelDebrisSystem {
       return false;
     }
     if (maxRange > 0) {
-      const dist = Math.hypot(tx - this.boundedImpactX, tz - this.boundedImpactZ);
-      if (dist > maxRange + 0.5 || ty < minY) {
+      const limit = maxRange + 0.5;
+      const dx = tx - this.boundedImpactX;
+      const dz = tz - this.boundedImpactZ;
+      if (dx * dx + dz * dz > limit * limit || ty < minY) {
         return false;
       }
     }
     if (host.getCell(tx, ty, tz) !== MaterialId.Empty) {
       return false;
     }
-    if (this.isBlockedByBoulder(host, tx, ty, tz)) {
+    if (this.isBlockedByRigidBody(host, tx, ty, tz)) {
       return false;
     }
 
@@ -1633,6 +1645,10 @@ export class VoxelDebrisSystem {
   private isBlockedByBoulder(host: VoxelDebrisHost, x: number, y: number, z: number): boolean {
     const rock = host.boulder;
     return rock !== null && rock.state !== "exited" && rock.containsCell(x, y, z, 0.2);
+  }
+
+  private isBlockedByRigidBody(host: VoxelDebrisHost, x: number, y: number, z: number): boolean {
+    return this.isBlockedByBoulder(host, x, y, z) || host.isBlockedBySolid?.(x, y, z) === true;
   }
 
   private stepDebris(host: VoxelDebrisHost): void {
@@ -1689,11 +1705,28 @@ export class VoxelDebrisSystem {
           continue;
         }
 
-        if (!this.isBlockedByBoulder(host, x, belowY, z)) {
+        const blockedByBoulder = this.isBlockedByBoulder(host, x, belowY, z);
+        const blockedBySolid = !blockedByBoulder && host.isBlockedBySolid?.(x, belowY, z) === true;
+        if (!blockedByBoulder && !blockedBySolid) {
           this.relocateDebris(host, x, y, z, idx, x, belowY, z, belowIdx);
           this.keepInQueue(belowIdx, writeCount);
           writeCount += 1;
           moved = true;
+          unsupportedRemaining += 1;
+          continue;
+        }
+
+        if (blockedBySolid) {
+          // Empty air below is occupied by an external rigid solid (e.g. loader steel bucket):
+          // slide naturally down-slope off the steel plate, or rest solidly on top until it moves.
+          if (this.trySlumpSlope3D(host, x, y, z, idx, belowY, mat, writeCount) === 1) {
+            writeCount += 1;
+            moved = true;
+            unsupportedRemaining += 1;
+            continue;
+          }
+          this.keepInQueue(idx, writeCount);
+          writeCount += 1;
           unsupportedRemaining += 1;
           continue;
         }
@@ -1721,8 +1754,8 @@ export class VoxelDebrisSystem {
         continue;
       }
 
-      const movedSlope = this.trySlumpSlope3D(host, x, y, z, idx, belowY, mat, writeCount);
-      if (movedSlope) {
+      const slumpState = this.trySlumpSlope3D(host, x, y, z, idx, belowY, mat, writeCount);
+      if (slumpState === 1) {
         writeCount += 1;
         moved = true;
       } else if (this.ejectaPool.count > 0 || this.clodPool.count > 0) {
@@ -1874,7 +1907,7 @@ export class VoxelDebrisSystem {
     if (host.getCell(tx, ty, tz) !== MaterialId.Empty) {
       return false;
     }
-    if (this.isBlockedByBoulder(host, tx, ty, tz)) {
+    if (this.isBlockedByRigidBody(host, tx, ty, tz)) {
       return false;
     }
     const targetIdx = host.indexOf(tx, ty, tz);
@@ -1883,6 +1916,10 @@ export class VoxelDebrisSystem {
     return true;
   }
 
+  /**
+   * Attempt to slump a supported solid debris voxel down a cardinal or diagonal 3D slope.
+   * Returns `1` if moved, `2` if an open slope existed but the random slump roll held, or `0` if fully boxed in.
+   */
   private trySlumpSlope3D(
     host: VoxelDebrisHost,
     x: number,
@@ -1892,8 +1929,9 @@ export class VoxelDebrisSystem {
     belowY: number,
     material: MaterialId,
     writePos: number,
-  ): boolean {
+  ): 0 | 1 | 2 {
     const baseChance = MATERIALS[material].slumpChance;
+    let hasOpenSlope = false;
 
     // 1. Cardinal slopes (±X, ±Z) in uniformly random order.
     const cardinalBase = host.nextInt(PERM_INDICES.length) * 8;
@@ -1905,12 +1943,13 @@ export class VoxelDebrisSystem {
       if (!this.canSlumpTo(host, tx, belowY, tz)) {
         continue;
       }
+      hasOpenSlope = true;
       const targetIdx = host.indexOf(tx, belowY, tz);
       const steepDrop = belowY > 0 && host.getCell(tx, belowY - 1, tz) === MaterialId.Empty;
       if (steepDrop || host.nextFloat() < baseChance) {
         this.relocateDebris(host, x, y, z, idx, tx, belowY, tz, targetIdx);
         this.keepInQueue(targetIdx, writePos);
-        return true;
+        return 1;
       }
     }
 
@@ -1930,16 +1969,17 @@ export class VoxelDebrisSystem {
       if (!sideAOpen && !sideBOpen) {
         continue;
       }
+      hasOpenSlope = true;
       const targetIdx = host.indexOf(tx, belowY, tz);
       const steepDrop = belowY > 0 && host.getCell(tx, belowY - 1, tz) === MaterialId.Empty;
       if (steepDrop || host.nextFloat() < baseChance * 0.72) {
         this.relocateDebris(host, x, y, z, idx, tx, belowY, tz, targetIdx);
         this.keepInQueue(targetIdx, writePos);
-        return true;
+        return 1;
       }
     }
 
-    return false;
+    return hasOpenSlope ? 2 : 0;
   }
 
   private canSlumpTo(host: VoxelDebrisHost, tx: number, ty: number, tz: number): boolean {
@@ -1947,14 +1987,16 @@ export class VoxelDebrisSystem {
       return false;
     }
     if (this.boundedMaxRange > 0) {
-      const dist = Math.hypot(tx - this.boundedImpactX, tz - this.boundedImpactZ);
-      if (dist > this.boundedMaxRange + 0.5 || ty < this.boundedMinY) {
+      const limit = this.boundedMaxRange + 0.5;
+      const dx = tx - this.boundedImpactX;
+      const dz = tz - this.boundedImpactZ;
+      if (dx * dx + dz * dz > limit * limit || ty < this.boundedMinY) {
         return false;
       }
     }
     if (host.getCell(tx, ty, tz) !== MaterialId.Empty) {
       return false;
     }
-    return !this.isBlockedByBoulder(host, tx, ty, tz);
+    return !this.isBlockedByRigidBody(host, tx, ty, tz);
   }
 }

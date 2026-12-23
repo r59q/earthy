@@ -301,8 +301,10 @@ describe("BuggyMeshOverlay", () => {
       );
       expectVec3Close(leftArmTip, tieLeft);
       expectVec3Close(rightArmTip, tieRight);
-      // Tie rod keeps constant rigid length as the front wheels steer and articulate.
-      expect(tieLeft.distanceTo(tieRight)).toBeCloseTo(restTieLength, 4);
+      // Tie rod matches the live front-knuckle span as the front wheels steer and articulate across terrain.
+      const liveKnuckleSpan = leftArmBase.distanceTo(rightArmBase);
+      expect(tieLeft.distanceTo(tieRight)).toBeCloseTo(liveKnuckleSpan, 4);
+      expect(tieLeft.distanceTo(tieRight)).toBeCloseTo(restTieLength, 2);
       // Drag link connects the chassis pitman arm tip directly to the right tie-rod end.
       expectVec3Close(dragStart, pitmanTip);
       expectVec3Close(dragEnd, tieRight);

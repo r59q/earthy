@@ -1,16 +1,18 @@
 import * as THREE from "three";
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
-import { createDynamicAttribute, uploadAttributeRange } from "./bufferAttributes.ts";
-import type { MaterialRenderPalette } from "./materialPalette.ts";
+import { createDynamicAttribute, updateChangedRange } from "./bufferAttributes.ts";
+import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import { meshSmoothVoxelChunk } from "./smoothVoxelMesher.ts";
+import type { MeshLayer } from "./terrainBatch.ts";
 import { createTerrainMaterial, type TerrainShaderUniforms } from "./terrainShader.ts";
+import { TerrainUpdates } from "./terrainUpdates.ts";
 import {
   ChunkMeshScratch,
   ChunkRebuildQueue,
   type ChunkRebuildSyncOptions,
-  type LayerMeshBuffer,
   meshVoxelChunk,
 } from "./voxelMesher.ts";
+import { createWaterMaterial, type WaterShaderUniforms } from "./waterShader.ts";
 
 export type TerrainStyle = "smooth" | "blocky";
 
@@ -21,10 +23,13 @@ interface ChunkGpuSlot {
   normalAttr: THREE.BufferAttribute;
   colorAttr: THREE.BufferAttribute;
   roughnessAttr: THREE.BufferAttribute | null;
+  terrainMetaAttr: THREE.BufferAttribute | null;
   uvAttr: THREE.BufferAttribute | null;
   indexAttr: THREE.BufferAttribute;
   vertexCapacity: number;
   indexCapacity: number;
+  prevVertexCount: number;
+  prevIndexCount: number;
   usesUint32Index: boolean;
 }
 
@@ -32,12 +37,14 @@ const SQRT3_HALF = Math.sqrt(3) * 0.5;
 const INITIAL_SLOT_VERTICES = 256;
 const INITIAL_SLOT_INDICES = 384;
 const UINT16_MAX_VERTICES = 65535;
+const MAX_WORKER_BATCH_CHUNKS = 8;
 
 interface ChunkVertexAttributes {
   readonly positionAttr: THREE.BufferAttribute;
   readonly normalAttr: THREE.BufferAttribute;
   readonly colorAttr: THREE.BufferAttribute;
   readonly roughnessAttr: THREE.BufferAttribute | null;
+  readonly terrainMetaAttr: THREE.BufferAttribute | null;
   readonly uvAttr: THREE.BufferAttribute | null;
 }
 
@@ -55,16 +62,19 @@ function attachChunkVertexAttributes(
   geometry.setAttribute("color", colorAttr);
 
   let roughnessAttr: THREE.BufferAttribute | null = null;
+  let terrainMetaAttr: THREE.BufferAttribute | null = null;
   let uvAttr: THREE.BufferAttribute | null = null;
   if (isWater) {
     uvAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 2), 2);
     geometry.setAttribute("uv", uvAttr);
   } else {
-    roughnessAttr = createDynamicAttribute(new Float32Array(vertexCapacity).fill(0.91), 1);
+    roughnessAttr = createDynamicAttribute(new Float32Array(vertexCapacity), 1);
     geometry.setAttribute("aRoughness", roughnessAttr);
+    terrainMetaAttr = createDynamicAttribute(new Float32Array(vertexCapacity * 4), 4);
+    geometry.setAttribute("aTerrainMeta", terrainMetaAttr);
   }
 
-  return { positionAttr, normalAttr, colorAttr, roughnessAttr, uvAttr };
+  return { positionAttr, normalAttr, colorAttr, roughnessAttr, terrainMetaAttr, uvAttr };
 }
 
 function attachChunkIndexAttribute(
@@ -155,9 +165,15 @@ export class VoxelChunkGpuStore {
   private readonly terrainMaterial: THREE.MeshStandardMaterial;
   private readonly terrainShaderUniforms: TerrainShaderUniforms;
   private waterMaterial: THREE.MeshPhysicalMaterial | null = null;
+  private waterShaderUniforms: WaterShaderUniforms | null = null;
   private waterNormalMap: THREE.DataTexture | null = null;
   private terrainStyle: TerrainStyle;
 
+  private updates: TerrainUpdates | null = null;
+  private workerDisabled = false;
+  private trackedWorld: VoxelWorld | null = null;
+  private lastRebuilt = 0;
+  private totalRebuilt = 0;
   private readonly rebuildQueue = new ChunkRebuildQueue();
   private scratch = new ChunkMeshScratch(8);
   private currentChunkSize = 8;
@@ -170,8 +186,9 @@ export class VoxelChunkGpuStore {
   private layoutChunkSize = 0;
   private activeOpaqueCount = 0;
   private activeWaterCount = 0;
-  private activeWorld: VoxelWorld | null = null;
   private disposed = false;
+
+  private readonly meshOptions = { cullBottomBoundary: true, greedy: true };
 
   private readonly rebuildChunkCallback = (
     cx: number,
@@ -179,20 +196,12 @@ export class VoxelChunkGpuStore {
     cz: number,
     chunkIndex: number,
   ): void => {
-    const world = this.activeWorld;
+    const world = this.trackedWorld;
     if (!world) {
       return;
     }
-    if (this.terrainStyle === "smooth") {
-      meshSmoothVoxelChunk(world, cx, cy, cz, this.scratch, this.palette, {
-        cullBottomBoundary: true,
-      });
-    } else {
-      meshVoxelChunk(world, cx, cy, cz, this.scratch, this.palette, {
-        cullBottomBoundary: true,
-        greedy: true,
-      });
-    }
+    const mesh = this.terrainStyle === "smooth" ? meshSmoothVoxelChunk : meshVoxelChunk;
+    mesh(world, cx, cy, cz, this.scratch, this.palette, this.meshOptions);
     this.uploadChunkLayer(cx, cy, cz, chunkIndex, this.scratch.opaque, false);
     this.uploadChunkLayer(cx, cy, cz, chunkIndex, this.scratch.water, true);
   };
@@ -207,8 +216,12 @@ export class VoxelChunkGpuStore {
 
     this.terrainGroup = new THREE.Group();
     this.terrainGroup.name = "voxel-terrain";
+    this.terrainGroup.matrixAutoUpdate = false;
+    this.terrainGroup.updateMatrix();
     this.waterGroup = new THREE.Group();
     this.waterGroup.name = "voxel-water";
+    this.waterGroup.matrixAutoUpdate = false;
+    this.waterGroup.updateMatrix();
     scene.add(this.terrainGroup, this.waterGroup);
 
     // Distinct matte/mineral PBR terrain material with optional procedural micro-detail;
@@ -228,7 +241,20 @@ export class VoxelChunkGpuStore {
     }
     this.terrainStyle = style;
     this.terrainShaderUniforms.uTerrainDetailStrength.value = style === "smooth" ? 1.0 : 0.0;
-    this.rebuildQueue.reset();
+    this.resetQueue();
+  }
+
+  setEnvironmentAtmosphere(
+    sunDir: THREE.Vector3,
+    mistRgb: readonly [number, number, number],
+    mistStrength: number,
+  ): void {
+    this.terrainShaderUniforms.uTerrainSunDir.value.copy(sunDir);
+    this.terrainShaderUniforms.uTerrainMistColor.value.set(mistRgb[0], mistRgb[1], mistRgb[2]);
+    this.terrainShaderUniforms.uTerrainMistStrength.value = mistStrength;
+    if (this.waterShaderUniforms) {
+      this.waterShaderUniforms.uWaterSunDir.value.copy(sunDir);
+    }
   }
 
   private getOrCreateWaterMaterial(): THREE.MeshPhysicalMaterial {
@@ -236,18 +262,12 @@ export class VoxelChunkGpuStore {
       return this.waterMaterial;
     }
     this.waterNormalMap = createWaterNormalTexture(64);
-    this.waterMaterial = new THREE.MeshPhysicalMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.72,
-      roughness: 0.08,
-      metalness: 0.04,
-      clearcoat: 0.9,
-      clearcoatRoughness: 0.06,
-      depthWrite: false,
-      normalMap: this.waterNormalMap,
-      normalScale: new THREE.Vector2(0.2, 0.2),
-    });
+    const bundle = createWaterMaterial(this.waterNormalMap);
+    this.waterMaterial = bundle.material;
+    this.waterShaderUniforms = bundle.uniforms;
+    this.waterShaderUniforms.uWaterSunDir.value.copy(
+      this.terrainShaderUniforms.uTerrainSunDir.value,
+    );
     return this.waterMaterial;
   }
 
@@ -264,11 +284,11 @@ export class VoxelChunkGpuStore {
   }
 
   get lastRebuiltChunks(): number {
-    return this.rebuildQueue.lastRebuiltCount;
+    return this.lastRebuilt;
   }
 
   get totalRebuiltChunks(): number {
-    return this.rebuildQueue.totalRebuiltCount;
+    return this.totalRebuilt;
   }
 
   /** Synchronize dirty voxel chunks to GPU buffers and advance animated water ripples. */
@@ -277,17 +297,92 @@ export class VoxelChunkGpuStore {
       return;
     }
     this.ensureWorldChunkStorage(world);
-    this.activeWorld = world;
-    this.rebuildQueue.sync(world, this.rebuildChunkCallback, options);
-    this.activeWorld = null;
+    this.lastRebuilt = this.syncTerrain(world, options);
+    this.totalRebuilt += this.lastRebuilt;
 
-    if (this.activeWaterCount > 0 && this.waterNormalMap) {
-      this.waterNormalMap.offset.set((elapsedSeconds * 0.032) % 1, (elapsedSeconds * 0.021) % 1);
+    this.terrainShaderUniforms.uTerrainTime.value = elapsedSeconds;
+    if (this.activeWaterCount > 0) {
+      if (this.waterNormalMap) {
+        this.waterNormalMap.offset.set((elapsedSeconds * 0.032) % 1, (elapsedSeconds * 0.021) % 1);
+      }
+      if (this.waterShaderUniforms) {
+        this.waterShaderUniforms.uWaterTime.value = elapsedSeconds;
+      }
     }
+  }
+
+  private syncTerrain(world: VoxelWorld, options?: ChunkRebuildSyncOptions): number {
+    // Bootstrap and resets replace the entire map. Never publish old worker results over them.
+    if (
+      this.trackedWorld !== world ||
+      (this.updates && world.dirtyChunkCount === world.chunkCount)
+    ) {
+      this.resetQueue();
+      this.trackedWorld = world;
+      const built = this.rebuildQueue.sync(world, this.rebuildChunkCallback);
+      if (
+        world.chunkSize === 32 &&
+        !this.workerDisabled &&
+        this.palette === DEFAULT_MATERIAL_PALETTE &&
+        typeof Worker !== "undefined"
+      ) {
+        try {
+          this.updates = new TerrainUpdates(world);
+        } catch {
+          this.workerDisabled = true;
+        }
+      }
+      return built;
+    }
+    const updates = this.updates;
+    if (!updates) return this.rebuildQueue.sync(world, this.rebuildChunkCallback, options);
+    if (updates.failed) {
+      // Retry the exact edits on the main thread if worker startup or processing failed.
+      this.rebuildQueue.retry(updates.chunks);
+      updates.dispose();
+      this.updates = null;
+      this.workerDisabled = true;
+      return this.rebuildQueue.sync(world, this.rebuildChunkCallback, options);
+    }
+
+    let built = 0;
+    const result = updates.result;
+    if (result) {
+      // Publish every neighbor from the same snapshot before drawing the next frame.
+      for (const index of updates.chunks) {
+        const cx = index % world.chunksX;
+        const cy = Math.floor(index / (world.chunksX * world.chunksZ));
+        const cz = Math.floor(index / world.chunksX) % world.chunksZ;
+        this.uploadChunkLayer(cx, cy, cz, index, result.layers[built * 2] ?? null, false);
+        this.uploadChunkLayer(cx, cy, cz, index, result.layers[built * 2 + 1] ?? null, true);
+        built++;
+      }
+      updates.release(result);
+    }
+    if (
+      updates.chunks.length === 0 &&
+      (world.dirtyChunkCount > 0 || this.rebuildQueue.pendingChunkCount > 0)
+    ) {
+      const workerMaxRebuilds =
+        options?.maxRebuilds !== undefined && options.maxRebuilds > 0
+          ? Math.min(options.maxRebuilds, MAX_WORKER_BATCH_CHUNKS)
+          : MAX_WORKER_BATCH_CHUNKS;
+      const workerOptions: ChunkRebuildSyncOptions = options
+        ? { ...options, maxRebuilds: workerMaxRebuilds }
+        : { maxRebuilds: workerMaxRebuilds };
+      if (this.rebuildQueue.sync(world, updates.collect, workerOptions) > 0) {
+        updates.submit(world, this.terrainStyle);
+      }
+    }
+    return built;
   }
 
   /** Reset the dirty-chunk tracking queue (e.g. after WebGL context restoration). */
   resetQueue(): void {
+    this.updates?.dispose();
+    this.updates = null;
+    this.trackedWorld = null;
+    this.lastRebuilt = 0;
     this.rebuildQueue.reset();
   }
 
@@ -304,7 +399,7 @@ export class VoxelChunkGpuStore {
     this.waterMaterial = null;
     this.waterNormalMap?.dispose();
     this.waterNormalMap = null;
-    this.rebuildQueue.reset();
+    this.resetQueue();
   }
 
   private ensureWorldChunkStorage(world: VoxelWorld): void {
@@ -337,20 +432,24 @@ export class VoxelChunkGpuStore {
     cy: number,
     cz: number,
     chunkIndex: number,
-    layer: LayerMeshBuffer,
+    layer: MeshLayer | null,
     isWater: boolean,
   ): void {
     const slots = isWater ? this.waterSlots : this.opaqueSlots;
     const existing = slots[chunkIndex] ?? null;
 
-    if (layer.indexCount === 0) {
-      if (existing?.mesh.visible) {
-        existing.mesh.visible = false;
-        existing.geometry.setDrawRange(0, 0);
-        if (isWater) {
-          this.activeWaterCount -= 1;
-        } else {
-          this.activeOpaqueCount -= 1;
+    if (!layer || layer.indexCount === 0) {
+      if (existing) {
+        existing.prevVertexCount = 0;
+        existing.prevIndexCount = 0;
+        if (existing.mesh.visible) {
+          existing.mesh.visible = false;
+          existing.geometry.setDrawRange(0, 0);
+          if (isWater) {
+            this.activeWaterCount -= 1;
+          } else {
+            this.activeOpaqueCount -= 1;
+          }
         }
       }
       return;
@@ -391,29 +490,39 @@ export class VoxelChunkGpuStore {
       slot.geometry = nextGeometry;
       slot.vertexCapacity = nextVertCap;
       slot.indexCapacity = nextIdxCap;
+      slot.prevVertexCount = 0;
+      slot.prevIndexCount = 0;
       slot.usesUint32Index = useUint32;
       slot.positionAttr = attrs.positionAttr;
       slot.normalAttr = attrs.normalAttr;
       slot.colorAttr = attrs.colorAttr;
       slot.roughnessAttr = attrs.roughnessAttr;
+      slot.terrainMetaAttr = attrs.terrainMetaAttr;
       slot.uvAttr = attrs.uvAttr;
       slot.indexAttr = indexAttr;
     }
 
-    uploadAttributeRange(slot.positionAttr, layer.positions, posFloats);
-    uploadAttributeRange(slot.normalAttr, layer.normals, posFloats);
-    uploadAttributeRange(slot.colorAttr, layer.colors, posFloats);
+    const prevVertCount = slot.prevVertexCount;
+    const prevPosFloats = prevVertCount * 3;
+    updateChangedRange(slot.positionAttr, layer.positions, posFloats, prevPosFloats);
+    updateChangedRange(slot.normalAttr, layer.normals, posFloats, prevPosFloats);
+    updateChangedRange(slot.colorAttr, layer.colors, posFloats, prevPosFloats);
 
     if (!isWater && slot.roughnessAttr && layer.roughness) {
-      uploadAttributeRange(slot.roughnessAttr, layer.roughness, vertCount);
+      updateChangedRange(slot.roughnessAttr, layer.roughness, vertCount, prevVertCount);
+    }
+    if (!isWater && slot.terrainMetaAttr && layer.terrainMeta) {
+      updateChangedRange(slot.terrainMetaAttr, layer.terrainMeta, vertCount * 4, prevVertCount * 4);
     }
 
     if (isWater && slot.uvAttr && layer.uvs) {
-      uploadAttributeRange(slot.uvAttr, layer.uvs, uvFloats);
+      updateChangedRange(slot.uvAttr, layer.uvs, uvFloats, prevVertCount * 2);
     }
 
-    uploadAttributeRange(slot.indexAttr, layer.indices, idxCount);
+    updateChangedRange(slot.indexAttr, layer.indices, idxCount, slot.prevIndexCount);
 
+    slot.prevVertexCount = vertCount;
+    slot.prevIndexCount = idxCount;
     slot.geometry.setDrawRange(0, idxCount);
 
     if (!slot.mesh.visible) {
@@ -431,7 +540,7 @@ export class VoxelChunkGpuStore {
     cy: number,
     cz: number,
     chunkIndex: number,
-    layer: LayerMeshBuffer,
+    layer: MeshLayer,
     isWater: boolean,
   ): ChunkGpuSlot {
     const group = isWater ? this.waterGroup : this.terrainGroup;
@@ -449,7 +558,7 @@ export class VoxelChunkGpuStore {
     const usesUint32Index = vertexCapacity > UINT16_MAX_VERTICES;
 
     const geometry = new THREE.BufferGeometry();
-    const { positionAttr, normalAttr, colorAttr, roughnessAttr, uvAttr } =
+    const { positionAttr, normalAttr, colorAttr, roughnessAttr, terrainMetaAttr, uvAttr } =
       attachChunkVertexAttributes(geometry, vertexCapacity, isWater);
     const indexAttr = attachChunkIndexAttribute(geometry, indexCapacity, usesUint32Index);
 
@@ -466,6 +575,8 @@ export class VoxelChunkGpuStore {
     mesh.castShadow = !isWater;
     mesh.receiveShadow = true;
     mesh.renderOrder = isWater ? 1 : 0;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
     group.add(mesh);
 
     const slot: ChunkGpuSlot = {
@@ -475,10 +586,13 @@ export class VoxelChunkGpuStore {
       normalAttr,
       colorAttr,
       roughnessAttr,
+      terrainMetaAttr,
       uvAttr,
       indexAttr,
       vertexCapacity,
       indexCapacity,
+      prevVertexCount: 0,
+      prevIndexCount: 0,
       usesUint32Index,
     };
 

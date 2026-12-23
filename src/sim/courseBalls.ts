@@ -1,6 +1,8 @@
 import type { Buggy, BuggyWheel } from "./buggy.ts";
+import { EXCAVATOR_BUCKET_WIDTH, type ExcavatorArmPose } from "./excavator.ts";
 import { MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
+import type { PlayerCharacter } from "./player.ts";
 import {
   integrateQuaternion,
   interpolatePose,
@@ -8,7 +10,13 @@ import {
   type PoseSnapshot,
 } from "./quat.ts";
 import { SKID_STEER_BUCKET_WIDTH, type SkidSteerBucketPose } from "./skidSteer.ts";
-import { findSupportSurfaceY, type TerrainReadTarget, type WorldDimensions } from "./voxelTypes.ts";
+import {
+  findSupportSurfaceFrom,
+  findSupportSurfaceY,
+  type SupportSurfaceHit,
+  type TerrainReadTarget,
+  type WorldDimensions,
+} from "./voxelTypes.ts";
 
 export { createDefaultCourseBallSpawns } from "./courseBallSpawns.ts";
 
@@ -96,6 +104,7 @@ export class CourseBall implements PoseSnapshot {
   grounded = false;
   sleeping = false;
   sleepSupportY = -1;
+  sleepRawSurfaceY = -2;
   active = true;
 
   constructor(spawn: CourseBallSpawn, terrain?: CourseBallTerrain) {
@@ -196,6 +205,10 @@ export class CourseBallSystem {
   readonly balls: readonly CourseBall[];
   private readonly terrain: CourseBallTerrain;
   private readonly wheelSupportFloor = new Float32Array(4);
+  private readonly supportScratch: SupportSurfaceHit = {
+    cellY: -1,
+    material: MaterialId.Empty,
+  };
 
   constructor(terrain: CourseBallTerrain, spawns: readonly CourseBallSpawn[]) {
     this.terrain = terrain;
@@ -248,8 +261,13 @@ export class CourseBallSystem {
     }
   }
 
-  /** Advance all active balls by `dtSeconds`, resolving buggy impacts, ball-ball hits, and terrain. */
-  step(buggy: Buggy | null, dtSeconds = 1 / 60, gravityScale = 1): void {
+  /** Advance all active balls by `dtSeconds`, resolving vehicle/player impacts, ball-ball hits, and terrain. */
+  step(
+    vehicles: Buggy | readonly Buggy[] | null,
+    dtSeconds = 1 / 60,
+    gravityScale = 1,
+    player: PlayerCharacter | null = null,
+  ): void {
     const dt = Number.isFinite(dtSeconds) ? clamp(dtSeconds, 0, 0.25) : 0;
     if (dt === 0 || this.balls.length === 0) {
       return;
@@ -262,30 +280,105 @@ export class CourseBallSystem {
         ball.snapshotPrevious();
         // Wake sleeping ball if the terrain directly underneath it dropped (e.g., crater/excavation).
         if (ball.sleeping) {
-          const curTopY = findBallSupportTopY(this.terrain, Math.floor(ball.x), Math.floor(ball.z));
-          if (curTopY !== ball.sleepSupportY) {
-            ball.sleeping = false;
+          const ix = Math.floor(ball.x);
+          const iz = Math.floor(ball.z);
+          const curRawY =
+            ix >= 0 && ix < this.terrain.width && iz >= 0 && iz < this.terrain.depth
+              ? this.terrain.getSurfaceY(ix, iz)
+              : -1;
+          if (curRawY !== ball.sleepRawSurfaceY) {
+            const curTopY = findBallSupportTopY(this.terrain, ix, iz);
+            if (curTopY !== ball.sleepSupportY) {
+              ball.sleeping = false;
+            } else {
+              ball.sleepRawSurfaceY = curRawY;
+            }
           }
         }
       }
     }
 
-    if (buggy) {
-      this.resolveBuggyInteractions(buggy, dt);
+    if (vehicles) {
+      if (Array.isArray(vehicles)) {
+        for (let i = 0; i < vehicles.length; i += 1) {
+          const v = vehicles[i];
+          if (v) this.resolveBuggyInteractions(v, dt);
+        }
+      } else {
+        this.resolveBuggyInteractions(vehicles as Buggy, dt);
+      }
+    }
+    if (player && player.mountedVehicle === null) {
+      this.resolvePlayerInteractions(player);
     }
 
+    let anyAwake = false;
     for (let i = 0; i < this.balls.length; i += 1) {
       const ball = this.balls[i];
       if (ball?.active && !ball.sleeping) {
+        anyAwake = true;
         this.stepSingleBall(ball, dt, safeGravityScale);
       }
     }
 
+    if (!anyAwake) {
+      return;
+    }
+
     this.resolveBallPairCollisions();
 
-    if (buggy) {
-      // Second pass prevents fast-moving balls or buggy movement from ending overlapped.
-      this.resolveBuggyInteractions(buggy, dt);
+    if (vehicles) {
+      // Second pass prevents fast-moving balls or vehicle movement from ending overlapped.
+      if (Array.isArray(vehicles)) {
+        for (let i = 0; i < vehicles.length; i += 1) {
+          const v = vehicles[i];
+          if (v) this.resolveBuggyInteractions(v, dt);
+        }
+      } else {
+        this.resolveBuggyInteractions(vehicles as Buggy, dt);
+      }
+    }
+    if (player && player.mountedVehicle === null) {
+      this.resolvePlayerInteractions(player);
+    }
+  }
+
+  private resolvePlayerInteractions(player: PlayerCharacter): void {
+    const playerMidY = player.y + player.height * 0.45;
+    for (let b = 0; b < this.balls.length; b += 1) {
+      const ball = this.balls[b];
+      if (!ball?.active) continue;
+      if (ball.y + ball.radius < player.y || ball.y - ball.radius > player.y + player.height) {
+        continue;
+      }
+      const dx = ball.x - player.x;
+      const dz = ball.z - player.z;
+      const minDist = ball.radius + player.radius;
+      const distSq = dx * dx + dz * dz;
+      if (distSq >= minDist * minDist) {
+        continue;
+      }
+      const dist = Math.sqrt(distSq);
+      const nx = dist > 1e-6 ? dx / dist : 1;
+      const nz = dist > 1e-6 ? dz / dist : 0;
+      const overlap = minDist - dist;
+      ball.x += nx * overlap * 0.85;
+      ball.z += nz * overlap * 0.85;
+      player.x -= nx * overlap * 0.15;
+      player.z -= nz * overlap * 0.15;
+      ball.wake();
+
+      const rvx = player.vx - ball.vx;
+      const rvz = player.vz - ball.vz;
+      const vn = rvx * nx + rvz * nz;
+      if (vn > 0) {
+        const kick = Math.min(95, vn * 1.35 + 14);
+        ball.vx += nx * kick;
+        ball.vz += nz * kick;
+        if (ball.y < playerMidY + 6) {
+          ball.vy = Math.max(ball.vy, Math.min(26, kick * 0.22));
+        }
+      }
     }
   }
 
@@ -296,8 +389,9 @@ export class CourseBallSystem {
     const buggyVx = buggy.speed * cos;
     const buggyVz = buggy.speed * sin;
     const bucket = (buggy as { readonly bucket?: SkidSteerBucketPose }).bucket;
+    const arm = (buggy as { readonly arm?: ExcavatorArmPose }).arm;
     const chassisHalfLength = spec.wheelbase * 0.5 + 8;
-    const extraReach = bucket ? 28 : 14;
+    const extraReach = arm ? 105 : bucket ? 28 : 14;
 
     for (let b = 0; b < this.balls.length; b += 1) {
       const ball = this.balls[b];
@@ -323,9 +417,28 @@ export class CourseBallSystem {
       // 2. Chassis body oriented-box collision (bumper/grille/sides/underbody).
       this.resolveChassisBallCollision(buggy, ball, cos, sin, buggyVx, buggyVz);
 
-      // 3. Optional front loader scoop collision (skid-steer pushes, scoops, and tosses balls).
+      // 3. Optional front loader scoop or excavator digging bucket collision.
       if (bucket) {
-        this.resolveBucketBallCollision(bucket, ball, cos, sin, buggyVx, buggyVz);
+        this.resolveBucketBallCollision(
+          bucket,
+          SKID_STEER_BUCKET_WIDTH,
+          ball,
+          cos,
+          sin,
+          buggyVx,
+          buggyVz,
+        );
+      } else if (arm) {
+        const armHeading = chassis.heading + arm.slewAngle;
+        this.resolveBucketBallCollision(
+          arm,
+          EXCAVATOR_BUCKET_WIDTH,
+          ball,
+          Math.cos(armHeading),
+          Math.sin(armHeading),
+          buggyVx,
+          buggyVz,
+        );
       }
     }
   }
@@ -554,9 +667,13 @@ export class CourseBallSystem {
     }
   }
 
-  /** Push and lift course balls contacting the skid-steer's articulated front loader scoop. */
+  /** Push and lift course balls contacting an articulated loader scoop or excavator bucket. */
   private resolveBucketBallCollision(
-    bucket: SkidSteerBucketPose,
+    bucket: Pick<
+      SkidSteerBucketPose,
+      "edgeWorldX" | "edgeWorldY" | "edgeWorldZ" | "heelWorldX" | "heelWorldY" | "heelWorldZ"
+    >,
+    bucketWidth: number,
     ball: CourseBall,
     cos: number,
     sin: number,
@@ -567,7 +684,7 @@ export class CourseBallSystem {
     const cy = (bucket.edgeWorldY + bucket.heelWorldY) * 0.5 + 4.5;
     const cz = (bucket.edgeWorldZ + bucket.heelWorldZ) * 0.5;
     const halfLen = 8.5;
-    const halfWid = SKID_STEER_BUCKET_WIDTH * 0.5;
+    const halfWid = bucketWidth * 0.5;
     const halfH = 6.5;
 
     const relX = ball.x - cx;
@@ -685,11 +802,11 @@ export class CourseBallSystem {
         ball.wy = 0;
         ball.wz = 0;
         ball.sleeping = true;
-        ball.sleepSupportY = findBallSupportTopY(
-          this.terrain,
-          Math.floor(ball.x),
-          Math.floor(ball.z),
-        );
+        const ix = Math.floor(ball.x);
+        const iz = Math.floor(ball.z);
+        const inCol = ix >= 0 && ix < this.terrain.width && iz >= 0 && iz < this.terrain.depth;
+        ball.sleepRawSurfaceY = inCol ? this.terrain.getSurfaceY(ix, iz) : -1;
+        ball.sleepSupportY = inCol ? findBallSupportTopY(this.terrain, ix, iz) : -1;
       }
     }
 
@@ -742,8 +859,17 @@ export class CourseBallSystem {
         const horizSq = dx * dx + dzSq;
         if (horizSq >= rSq) continue;
 
-        const topY = findBallSupportTopY(this.terrain, ix, iz);
-        if (topY <= 0) continue;
+        const rawY = this.terrain.getSurfaceY(ix, iz);
+        if (rawY < 0) continue;
+        const rawTopY = rawY + 1;
+        if (ball.y > rawTopY) {
+          const rawDy = ball.y - rawTopY;
+          if (horizSq + rawDy * rawDy >= rSq) continue;
+        }
+
+        const cellY = findSupportSurfaceFrom(this.terrain, ix, iz, rawY, this.supportScratch);
+        if (cellY < 0) continue;
+        const topY = cellY + 1;
 
         const cy = clamp(ball.y, 0, topY);
         const dy = ball.y - cy;
@@ -777,7 +903,7 @@ export class CourseBallSystem {
         }
         if (pen > bestPenForMat) {
           bestPenForMat = pen;
-          bestMat = this.terrain.get(ix, topY - 1, iz);
+          bestMat = this.supportScratch.material;
         }
         hitCount += 1;
       }

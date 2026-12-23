@@ -12,9 +12,168 @@ const PHASE_POWDER = 1;
 const PHASE_LIQUID = 2;
 const MAX_OVERBURDEN_SCAN = 16;
 
-const LAYER_CHUNK_SCRATCH_CAP = 64;
-const layerChunkScratch = new Int32Array(LAYER_CHUNK_SCRATCH_CAP);
-const layerKeyScratch = new Int32Array(LAYER_CHUNK_SCRATCH_CAP);
+// Reusable dynamically-grown per-layer bucketing scratch (zero allocs in steady state).
+let bucketCap = 256;
+let bucketChunkIdx = new Int32Array(bucketCap);
+let bucketCx = new Int32Array(bucketCap);
+let bucketCz = new Int32Array(bucketCap);
+let bucketKey = new Int32Array(bucketCap);
+
+let layerScratchCap = 32;
+let layerOffsets = new Int32Array(layerScratchCap);
+let layerWritePos = new Int32Array(layerScratchCap);
+
+// Fixed stack for zero-allocation iterative quicksort of large active layers.
+const qsortStackLo = new Int32Array(64);
+const qsortStackHi = new Int32Array(64);
+
+function ensureBucketCapacity(needed: number): void {
+  if (needed <= bucketCap) {
+    return;
+  }
+  while (bucketCap < needed) {
+    bucketCap <<= 1;
+  }
+  bucketChunkIdx = new Int32Array(bucketCap);
+  bucketCx = new Int32Array(bucketCap);
+  bucketCz = new Int32Array(bucketCap);
+  bucketKey = new Int32Array(bucketCap);
+}
+
+function ensureLayerScratchCapacity(chunksY: number): void {
+  if (chunksY <= layerScratchCap) {
+    return;
+  }
+  while (layerScratchCap < chunksY) {
+    layerScratchCap <<= 1;
+  }
+  layerOffsets = new Int32Array(layerScratchCap);
+  layerWritePos = new Int32Array(layerScratchCap);
+}
+
+function insertionSortBuckets(start: number, end: number): void {
+  for (let i = start + 1; i < end; i += 1) {
+    const key = bucketKey[i] as number;
+    const idx = bucketChunkIdx[i] as number;
+    const cx = bucketCx[i] as number;
+    const cz = bucketCz[i] as number;
+    let pos = i;
+    while (pos > start && (bucketKey[pos - 1] as number) > key) {
+      bucketKey[pos] = bucketKey[pos - 1] as number;
+      bucketChunkIdx[pos] = bucketChunkIdx[pos - 1] as number;
+      bucketCx[pos] = bucketCx[pos - 1] as number;
+      bucketCz[pos] = bucketCz[pos - 1] as number;
+      pos -= 1;
+    }
+    bucketKey[pos] = key;
+    bucketChunkIdx[pos] = idx;
+    bucketCx[pos] = cx;
+    bucketCz[pos] = cz;
+  }
+}
+
+function swapBucketEntries(a: number, b: number): void {
+  const tk = bucketKey[a] as number;
+  bucketKey[a] = bucketKey[b] as number;
+  bucketKey[b] = tk;
+  const ti = bucketChunkIdx[a] as number;
+  bucketChunkIdx[a] = bucketChunkIdx[b] as number;
+  bucketChunkIdx[b] = ti;
+  const tx = bucketCx[a] as number;
+  bucketCx[a] = bucketCx[b] as number;
+  bucketCx[b] = tx;
+  const tz = bucketCz[a] as number;
+  bucketCz[a] = bucketCz[b] as number;
+  bucketCz[b] = tz;
+}
+
+function sortBucketRange(start: number, end: number): void {
+  const len = end - start;
+  if (len <= 1) {
+    return;
+  }
+  if (len <= 24) {
+    insertionSortBuckets(start, end);
+    return;
+  }
+  let top = 0;
+  qsortStackLo[top] = start;
+  qsortStackHi[top] = end - 1;
+  top += 1;
+
+  while (top > 0) {
+    top -= 1;
+    const lo = qsortStackLo[top] as number;
+    const hi = qsortStackHi[top] as number;
+    if (hi - lo < 24) {
+      insertionSortBuckets(lo, hi + 1);
+      continue;
+    }
+
+    const mid = (lo + hi) >>> 1;
+    if ((bucketKey[mid] as number) < (bucketKey[lo] as number)) swapBucketEntries(lo, mid);
+    if ((bucketKey[hi] as number) < (bucketKey[lo] as number)) swapBucketEntries(lo, hi);
+    if ((bucketKey[mid] as number) < (bucketKey[hi] as number)) swapBucketEntries(mid, hi);
+    const pivot = bucketKey[hi] as number;
+
+    let i = lo - 1;
+    for (let j = lo; j < hi; j += 1) {
+      if ((bucketKey[j] as number) <= pivot) {
+        i += 1;
+        if (i !== j) {
+          swapBucketEntries(i, j);
+        }
+      }
+    }
+    const p = i + 1;
+    if (p !== hi) {
+      swapBucketEntries(p, hi);
+    }
+
+    // Push larger partition first so stack depth stays O(log N).
+    const leftLen = p - 1 - lo;
+    const rightLen = hi - (p + 1);
+    if (leftLen > rightLen) {
+      if (lo < p - 1) {
+        qsortStackLo[top] = lo;
+        qsortStackHi[top] = p - 1;
+        top += 1;
+      }
+      if (p + 1 < hi) {
+        qsortStackLo[top] = p + 1;
+        qsortStackHi[top] = hi;
+        top += 1;
+      }
+    } else {
+      if (p + 1 < hi) {
+        qsortStackLo[top] = p + 1;
+        qsortStackHi[top] = hi;
+        top += 1;
+      }
+      if (lo < p - 1) {
+        qsortStackLo[top] = lo;
+        qsortStackHi[top] = p - 1;
+        top += 1;
+      }
+    }
+  }
+}
+
+// Flat permutation direction-index table matching CARDINAL_PERMS / DIAGONAL_PERMS ordering.
+const PERM_DIR_IDX = new Uint8Array(PERM_INDICES.length * 4);
+{
+  let cursor = 0;
+  for (const perm of PERM_INDICES) {
+    PERM_DIR_IDX[cursor++] = perm[0];
+    PERM_DIR_IDX[cursor++] = perm[1];
+    PERM_DIR_IDX[cursor++] = perm[2];
+    PERM_DIR_IDX[cursor++] = perm[3];
+  }
+}
+const CARDINAL_DX = new Int8Array([1, -1, 0, 0]);
+const CARDINAL_DZ = new Int8Array([0, 0, 1, -1]);
+const DIAG_DX = new Int8Array([1, -1, 1, -1]);
+const DIAG_DZ = new Int8Array([1, 1, -1, -1]);
 
 const BUILTIN_MATERIAL_COUNT = Math.max(...Object.values(MaterialId)) + 1;
 const BUILTIN_PHASE = new Uint8Array(BUILTIN_MATERIAL_COUNT);
@@ -164,11 +323,14 @@ function stepSliceRect(
   const yLocalBase = ly * chunkArea;
   const maxInteriorLx = Math.min(cs - 1, host.width - 1 - chunkXMin);
   const maxInteriorLz = Math.min(cs - 1, host.depth - 1 - chunkZMin);
+  const maxLiquidInteriorLx = maxInteriorLx - WATER_DISPERSION;
+  const maxLiquidInteriorLz = maxInteriorLz - WATER_DISPERSION;
 
   for (let z = zStart; z !== zEnd; z += zStep) {
     const lz = z - chunkZMin;
     const rowLocalBase = yLocalBase + lz * cs;
     const interiorZ = lz > 0 && lz < maxInteriorLz;
+    const liquidInteriorZ = lz >= WATER_DISPERSION && lz <= maxLiquidInteriorLz;
 
     for (let x = xStart; x !== xEnd; x += xStep) {
       const lx = x - chunkXMin;
@@ -190,60 +352,64 @@ function stepSliceRect(
 
       if (phase === PHASE_POWDER) {
         // Ultra-fast direct-buffer path for interior powder in a liquid-free world.
+        // All swaps here are strictly same-chunk so `chunkCells` cannot become null.
         if (!hasLiquid && ly > 0 && interiorZ && lx > 0 && lx < maxInteriorLx) {
           const belowIdx = localIdx - chunkArea;
           const belowMat = (chunkCells[belowIdx] ?? EMPTY) as MaterialId;
           if (belowMat === EMPTY) {
             host.swapVoxels(x, y, z, x, y - 1, z, stamp);
-            chunkCells = storage.cells[chunkIdx];
-            if (!chunkCells) return;
-            chunkUpd = storage.updatedAt[chunkIdx];
+            if (!chunkUpd) chunkUpd = storage.updatedAt[chunkIdx];
             continue;
           }
 
-          if (
-            chunkCells[belowIdx - 1] === EMPTY ||
-            chunkCells[belowIdx + 1] === EMPTY ||
-            chunkCells[belowIdx - cs] === EMPTY ||
-            chunkCells[belowIdx + cs] === EMPTY
-          ) {
-            const cardinalBase = host.nextInt(PERM_INDICES.length) * 8;
-            for (let k = 0; k < 8; k += 2) {
-              const dx = CARDINAL_PERMS[cardinalBase + k] ?? 0;
-              const dz = CARDINAL_PERMS[cardinalBase + k + 1] ?? 0;
-              if (chunkCells[belowIdx + dz * cs + dx] === EMPTY) {
-                host.swapVoxels(x, y, z, x + dx, y - 1, z + dz, stamp);
-                chunkCells = storage.cells[chunkIdx];
-                if (!chunkCells) return;
-                chunkUpd = storage.updatedAt[chunkIdx];
+          let cardMask = 0;
+          if (chunkCells[belowIdx + 1] === EMPTY) cardMask |= 1;
+          if (chunkCells[belowIdx - 1] === EMPTY) cardMask |= 2;
+          if (chunkCells[belowIdx + cs] === EMPTY) cardMask |= 4;
+          if (chunkCells[belowIdx - cs] === EMPTY) cardMask |= 8;
+          if (cardMask !== 0) {
+            const permBase = host.nextInt(PERM_INDICES.length) * 4;
+            for (let k = 0; k < 4; k += 1) {
+              const dir = PERM_DIR_IDX[permBase + k] as number;
+              if ((cardMask & (1 << dir)) !== 0) {
+                host.swapVoxels(
+                  x,
+                  y,
+                  z,
+                  x + (CARDINAL_DX[dir] as number),
+                  y - 1,
+                  z + (CARDINAL_DZ[dir] as number),
+                  stamp,
+                );
+                if (!chunkUpd) chunkUpd = storage.updatedAt[chunkIdx];
                 break;
               }
             }
             continue;
           }
 
-          if (
-            chunkCells[belowIdx - cs - 1] === EMPTY ||
-            chunkCells[belowIdx - cs + 1] === EMPTY ||
-            chunkCells[belowIdx + cs - 1] === EMPTY ||
-            chunkCells[belowIdx + cs + 1] === EMPTY
-          ) {
-            const diagBase = host.nextInt(PERM_INDICES.length) * 8;
+          let diagMask = 0;
+          if (chunkCells[belowIdx + cs + 1] === EMPTY) diagMask |= 1;
+          if (chunkCells[belowIdx + cs - 1] === EMPTY) diagMask |= 2;
+          if (chunkCells[belowIdx - cs + 1] === EMPTY) diagMask |= 4;
+          if (chunkCells[belowIdx - cs - 1] === EMPTY) diagMask |= 8;
+          if (diagMask !== 0) {
+            const permBase = host.nextInt(PERM_INDICES.length) * 4;
             let moved = false;
-            for (let k = 0; k < 8; k += 2) {
-              const dx = DIAGONAL_PERMS[diagBase + k] ?? 0;
-              const dz = DIAGONAL_PERMS[diagBase + k + 1] ?? 0;
+            for (let k = 0; k < 4; k += 1) {
+              const dir = PERM_DIR_IDX[permBase + k] as number;
+              if ((diagMask & (1 << dir)) === 0) {
+                continue;
+              }
+              const dx = DIAG_DX[dir] as number;
+              const dz = DIAG_DZ[dir] as number;
               if (chunkCells[localIdx + dx] !== EMPTY && chunkCells[localIdx + dz * cs] !== EMPTY) {
                 continue;
               }
-              if (chunkCells[belowIdx + dz * cs + dx] === EMPTY) {
-                host.swapVoxels(x, y, z, x + dx, y - 1, z + dz, stamp);
-                chunkCells = storage.cells[chunkIdx];
-                if (!chunkCells) return;
-                chunkUpd = storage.updatedAt[chunkIdx];
-                moved = true;
-                break;
-              }
+              host.swapVoxels(x, y, z, x + dx, y - 1, z + dz, stamp);
+              if (!chunkUpd) chunkUpd = storage.updatedAt[chunkIdx];
+              moved = true;
+              break;
             }
             if (moved) {
               continue;
@@ -262,9 +428,7 @@ function stepSliceRect(
           }
 
           tryOverburdenCompaction(host, x, y, z, material, belowMat, stamp);
-          chunkCells = storage.cells[chunkIdx];
-          if (!chunkCells) return;
-          chunkUpd = storage.updatedAt[chunkIdx];
+          if (!chunkUpd) chunkUpd = storage.updatedAt[chunkIdx];
           continue;
         }
 
@@ -273,12 +437,124 @@ function stepSliceRect(
         if (!chunkCells) return;
         chunkUpd = storage.updatedAt[chunkIdx];
       } else {
+        // Direct-buffer interior fast path for liquid strictly inside a dense chunk by WATER_DISPERSION.
+        if (ly > 0 && liquidInteriorZ && lx >= WATER_DISPERSION && lx <= maxLiquidInteriorLx) {
+          stepLiquidInterior(host, chunkCells, cs, chunkArea, localIdx, x, y, z, material, stamp);
+          if (!chunkUpd) chunkUpd = storage.updatedAt[chunkIdx];
+          continue;
+        }
         stepLiquid(host, x, y, z, material, stamp);
         chunkCells = storage.cells[chunkIdx];
         if (!chunkCells) return;
         chunkUpd = storage.updatedAt[chunkIdx];
       }
     }
+  }
+}
+
+function stepLiquidInterior(
+  host: VoxelCellularHost,
+  chunkCells: Uint8Array,
+  cs: number,
+  chunkArea: number,
+  localIdx: number,
+  x: number,
+  y: number,
+  z: number,
+  material: MaterialId,
+  stamp: number,
+): void {
+  const sourceDensity = getDensity(material);
+  const belowIdx = localIdx - chunkArea;
+  const belowY = y - 1;
+
+  if (canDisplaceCell(chunkCells[belowIdx] as number, sourceDensity)) {
+    host.swapVoxels(x, y, z, x, belowY, z, stamp);
+    return;
+  }
+
+  let cardDownMask = 0;
+  if (canDisplaceCell(chunkCells[belowIdx + 1] as number, sourceDensity)) cardDownMask |= 1;
+  if (canDisplaceCell(chunkCells[belowIdx - 1] as number, sourceDensity)) cardDownMask |= 2;
+  if (canDisplaceCell(chunkCells[belowIdx + cs] as number, sourceDensity)) cardDownMask |= 4;
+  if (canDisplaceCell(chunkCells[belowIdx - cs] as number, sourceDensity)) cardDownMask |= 8;
+  if (cardDownMask !== 0) {
+    const permBase = host.nextInt(PERM_INDICES.length) * 4;
+    for (let k = 0; k < 4; k += 1) {
+      const dir = PERM_DIR_IDX[permBase + k] as number;
+      if ((cardDownMask & (1 << dir)) !== 0) {
+        host.swapVoxels(
+          x,
+          y,
+          z,
+          x + (CARDINAL_DX[dir] as number),
+          belowY,
+          z + (CARDINAL_DZ[dir] as number),
+          stamp,
+        );
+        return;
+      }
+    }
+  }
+
+  let diagDownMask = 0;
+  if (canDisplaceCell(chunkCells[belowIdx + cs + 1] as number, sourceDensity)) diagDownMask |= 1;
+  if (canDisplaceCell(chunkCells[belowIdx + cs - 1] as number, sourceDensity)) diagDownMask |= 2;
+  if (canDisplaceCell(chunkCells[belowIdx - cs + 1] as number, sourceDensity)) diagDownMask |= 4;
+  if (canDisplaceCell(chunkCells[belowIdx - cs - 1] as number, sourceDensity)) diagDownMask |= 8;
+  if (diagDownMask !== 0) {
+    const permBase = host.nextInt(PERM_INDICES.length) * 4;
+    for (let k = 0; k < 4; k += 1) {
+      const dir = PERM_DIR_IDX[permBase + k] as number;
+      if ((diagDownMask & (1 << dir)) === 0) {
+        continue;
+      }
+      const dx = DIAG_DX[dir] as number;
+      const dz = DIAG_DZ[dir] as number;
+      if (
+        !canDisplaceCell(chunkCells[localIdx + dx] as number, sourceDensity) &&
+        !canDisplaceCell(chunkCells[localIdx + dz * cs] as number, sourceDensity)
+      ) {
+        continue;
+      }
+      host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+      return;
+    }
+  }
+
+  let latMask = 0;
+  if (chunkCells[localIdx + 1] === EMPTY) latMask |= 1;
+  if (chunkCells[localIdx - 1] === EMPTY) latMask |= 2;
+  if (chunkCells[localIdx + cs] === EMPTY) latMask |= 4;
+  if (chunkCells[localIdx - cs] === EMPTY) latMask |= 8;
+  if (latMask === 0) {
+    return;
+  }
+
+  const permBase = host.nextInt(PERM_INDICES.length) * 4;
+  for (let k = 0; k < 4; k += 1) {
+    const dir = PERM_DIR_IDX[permBase + k] as number;
+    if ((latMask & (1 << dir)) === 0) {
+      continue;
+    }
+    const dx = CARDINAL_DX[dir] as number;
+    const dz = CARDINAL_DZ[dir] as number;
+    const stepLocal = dz * cs + dx;
+    let bestDist = 1;
+    if (chunkCells[belowIdx + stepLocal] !== EMPTY) {
+      for (let dist = 2; dist <= WATER_DISPERSION; dist += 1) {
+        const off = stepLocal * dist;
+        if (chunkCells[localIdx + off] !== EMPTY) {
+          break;
+        }
+        bestDist = dist;
+        if (chunkCells[belowIdx + off] === EMPTY) {
+          break;
+        }
+      }
+    }
+    host.swapVoxels(x, y, z, x + dx * bestDist, y, z + dz * bestDist, stamp);
+    return;
   }
 }
 
@@ -326,12 +602,35 @@ function stepChunkAtSlice(
   }
 
   const subSize = chunks.subSize;
-  const subY = Math.floor((y - yMin) / subSize);
+  const subY = chunks.subIsPow2 ? (y - yMin) >> chunks.subShift : Math.floor((y - yMin) / subSize);
   const xzMask =
     subY < 2
       ? ((chunks.currentActiveSubMasksLo[chunkIdx] ?? 0) >>> (subY << 4)) & 0xffff
       : ((chunks.currentActiveSubMasksHi[chunkIdx] ?? 0) >>> ((subY - 2) << 4)) & 0xffff;
   if (xzMask === 0) {
+    return;
+  }
+
+  if (xzMask === 0xffff) {
+    const xMax = Math.min(host.width, xMin + chunkSize);
+    const zMax = Math.min(host.depth, zMin + chunkSize);
+    stepSliceRect(
+      host,
+      storage,
+      chunkIdx,
+      xMin,
+      yMin,
+      zMin,
+      xMin,
+      xMax,
+      zMin,
+      zMax,
+      y,
+      xForward,
+      zForward,
+      hasLiquid,
+      stamp,
+    );
     return;
   }
 
@@ -407,9 +706,9 @@ export function stepVoxelCellular(
   const zForward = ((sweepTick >> 1) & 1) === 1;
   const chunkSize = chunks.chunkSize;
   const chunksX = chunks.chunksX;
+  const chunksY = chunks.chunksY;
   const chunksZ = chunks.chunksZ;
   const layerStride = chunksX * chunksZ;
-  const activeChunks = chunks.currentActiveChunks;
   const activeLayerCounts = chunks.currentActiveLayerCounts;
   const activeList = chunks.currentActiveList;
   const activeTotal = chunks.activeChunkCount;
@@ -417,112 +716,67 @@ export function stepVoxelCellular(
   const storage = host.storage;
   const hasLiquid = host.hasLiquidVoxels ?? true;
 
-  const czStart = zForward ? 0 : chunksZ - 1;
-  const czEnd = zForward ? chunksZ : -1;
-  const czStep = zForward ? 1 : -1;
+  // Single-pass O(activeTotal) bucketing of active mobile chunks by `cy` layer.
+  ensureLayerScratchCapacity(chunksY);
+  ensureBucketCapacity(activeTotal);
+  let prefix = 0;
+  for (let cy = 0; cy < chunksY; cy += 1) {
+    layerOffsets[cy] = prefix;
+    layerWritePos[cy] = prefix;
+    prefix += activeLayerCounts[cy] ?? 0;
+  }
 
-  const cxStart = xForward ? 0 : chunksX - 1;
-  const cxEnd = xForward ? chunksX : -1;
-  const cxStep = xForward ? 1 : -1;
-
-  for (let cy = 0; cy < chunks.chunksY; cy += 1) {
-    const layerActiveCount = activeLayerCounts[cy] ?? 0;
-    if (layerActiveCount === 0) {
+  for (let i = 0; i < activeTotal; i += 1) {
+    const idx = activeList[i] ?? 0;
+    if ((mobileCellCounts[idx] ?? 0) === 0) {
       continue;
     }
+    const cy = Math.floor(idx / layerStride);
+    const rem = idx - cy * layerStride;
+    const cz = Math.floor(rem / chunksX);
+    const cx = rem - cz * chunksX;
+    const oz = zForward ? cz : chunksZ - 1 - cz;
+    const ox = xForward ? cx : chunksX - 1 - cx;
+    const pos = layerWritePos[cy] as number;
+    layerWritePos[cy] = pos + 1;
+    bucketChunkIdx[pos] = idx;
+    bucketCx[pos] = cx;
+    bucketCz[pos] = cz;
+    bucketKey[pos] = oz * chunksX + ox;
+  }
+
+  for (let cy = 0; cy < chunksY; cy += 1) {
+    const start = layerOffsets[cy] as number;
+    const end = layerWritePos[cy] as number;
+    if (start >= end) {
+      continue;
+    }
+
+    sortBucketRange(start, end);
 
     const yMin = cy * chunkSize;
     const yMax = Math.min(host.height, yMin + chunkSize);
-    const layerStartIdx = cy * layerStride;
-    const layerEndIdx = layerStartIdx + layerStride;
 
-    // Sparse path: when few chunks are active in this Y layer, gather and insertion-sort them
-    // into exact (cz, cx) sweep order once per layer instead of scanning every (cz, cx) 32 times.
-    if (layerActiveCount <= LAYER_CHUNK_SCRATCH_CAP) {
-      let count = 0;
-      for (let i = 0; i < activeTotal; i += 1) {
-        const idx = activeList[i] ?? 0;
-        if (idx < layerStartIdx || idx >= layerEndIdx) {
-          continue;
-        }
-        if ((mobileCellCounts[idx] ?? 0) === 0) {
-          continue;
-        }
-        const rem = idx - layerStartIdx;
-        const cz = Math.floor(rem / chunksX);
-        const cx = rem - cz * chunksX;
-        const oz = zForward ? cz : chunksZ - 1 - cz;
-        const ox = xForward ? cx : chunksX - 1 - cx;
-        const key = oz * chunksX + ox;
-
-        let pos = count;
-        while (pos > 0 && (layerKeyScratch[pos - 1] ?? 0) > key) {
-          layerKeyScratch[pos] = layerKeyScratch[pos - 1] ?? 0;
-          layerChunkScratch[pos] = layerChunkScratch[pos - 1] ?? 0;
-          pos -= 1;
-        }
-        layerKeyScratch[pos] = key;
-        layerChunkScratch[pos] = idx;
-        count += 1;
-      }
-
-      if (count === 0) {
-        continue;
-      }
-
-      for (let y = yMin; y < yMax; y += 1) {
-        for (let i = 0; i < count; i += 1) {
-          const chunkIdx = layerChunkScratch[i] ?? 0;
-          if ((mobileCellCounts[chunkIdx] ?? 0) === 0) {
-            continue;
-          }
-          const rem = chunkIdx - layerStartIdx;
-          const cz = Math.floor(rem / chunksX);
-          const cx = rem - cz * chunksX;
-          stepChunkAtSlice(
-            host,
-            storage,
-            chunks,
-            chunkIdx,
-            cx,
-            cy,
-            cz,
-            y,
-            xForward,
-            zForward,
-            hasLiquid,
-            stamp,
-          );
-        }
-      }
-      continue;
-    }
-
-    // Dense fallback: many active chunks in this Y layer.
-    const chunkLayerBase = cy * chunksZ;
     for (let y = yMin; y < yMax; y += 1) {
-      for (let cz = czStart; cz !== czEnd; cz += czStep) {
-        const chunkRowBase = (chunkLayerBase + cz) * chunksX;
-        for (let cx = cxStart; cx !== cxEnd; cx += cxStep) {
-          const chunkIdx = chunkRowBase + cx;
-          if (activeChunks[chunkIdx] === 0 || (mobileCellCounts[chunkIdx] ?? 0) === 0) {
-            continue;
-          }
-          stepChunkAtSlice(
-            host,
-            storage,
-            chunks,
-            chunkIdx,
-            cx,
-            cy,
-            cz,
-            y,
-            xForward,
-            zForward,
-            hasLiquid,
-            stamp,
-          );
+      for (let i = start; i < end; i += 1) {
+        const chunkIdx = bucketChunkIdx[i] as number;
+        if ((mobileCellCounts[chunkIdx] ?? 0) === 0) {
+          continue;
         }
+        stepChunkAtSlice(
+          host,
+          storage,
+          chunks,
+          chunkIdx,
+          bucketCx[i] as number,
+          cy,
+          bucketCz[i] as number,
+          y,
+          xForward,
+          zForward,
+          hasLiquid,
+          stamp,
+        );
       }
     }
   }
@@ -564,8 +818,9 @@ function tryOverburdenCompaction(
     return;
   }
 
+  const maxScan = belowSolidCompactable ? MAX_OVERBURDEN_SCAN : selfReq;
   let overburden = 0;
-  const maxScanY = Math.min(host.height - 1, y + MAX_OVERBURDEN_SCAN);
+  const maxScanY = Math.min(host.height - 1, y + maxScan);
   for (let ay = y + 1; ay <= maxScanY; ay += 1) {
     const aboveMat = host.getCell(x, ay, z);
     if (!contributesWeight(aboveMat)) {
@@ -626,40 +881,49 @@ function stepPowder(
     }
 
     if (x > 0 && x < host.width - 1 && z > 0 && z < host.depth - 1) {
-      if (
-        host.getCell(x - 1, belowY, z) === EMPTY ||
-        host.getCell(x + 1, belowY, z) === EMPTY ||
-        host.getCell(x, belowY, z - 1) === EMPTY ||
-        host.getCell(x, belowY, z + 1) === EMPTY
-      ) {
-        const cardinalBase = host.nextInt(PERM_INDICES.length) * 8;
-        for (let k = 0; k < 8; k += 2) {
-          const dx = CARDINAL_PERMS[cardinalBase + k] ?? 0;
-          const dz = CARDINAL_PERMS[cardinalBase + k + 1] ?? 0;
-          if (host.getCell(x + dx, belowY, z + dz) === EMPTY) {
-            host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+      let cardMask = 0;
+      if (host.getCell(x + 1, belowY, z) === EMPTY) cardMask |= 1;
+      if (host.getCell(x - 1, belowY, z) === EMPTY) cardMask |= 2;
+      if (host.getCell(x, belowY, z + 1) === EMPTY) cardMask |= 4;
+      if (host.getCell(x, belowY, z - 1) === EMPTY) cardMask |= 8;
+      if (cardMask !== 0) {
+        const permBase = host.nextInt(PERM_INDICES.length) * 4;
+        for (let k = 0; k < 4; k += 1) {
+          const dir = PERM_DIR_IDX[permBase + k] as number;
+          if ((cardMask & (1 << dir)) !== 0) {
+            host.swapVoxels(
+              x,
+              y,
+              z,
+              x + (CARDINAL_DX[dir] as number),
+              belowY,
+              z + (CARDINAL_DZ[dir] as number),
+              stamp,
+            );
             return;
           }
         }
       }
 
-      if (
-        host.getCell(x - 1, belowY, z - 1) === EMPTY ||
-        host.getCell(x + 1, belowY, z - 1) === EMPTY ||
-        host.getCell(x - 1, belowY, z + 1) === EMPTY ||
-        host.getCell(x + 1, belowY, z + 1) === EMPTY
-      ) {
-        const diagBase = host.nextInt(PERM_INDICES.length) * 8;
-        for (let k = 0; k < 8; k += 2) {
-          const dx = DIAGONAL_PERMS[diagBase + k] ?? 0;
-          const dz = DIAGONAL_PERMS[diagBase + k + 1] ?? 0;
+      let diagMask = 0;
+      if (host.getCell(x + 1, belowY, z + 1) === EMPTY) diagMask |= 1;
+      if (host.getCell(x - 1, belowY, z + 1) === EMPTY) diagMask |= 2;
+      if (host.getCell(x + 1, belowY, z - 1) === EMPTY) diagMask |= 4;
+      if (host.getCell(x - 1, belowY, z - 1) === EMPTY) diagMask |= 8;
+      if (diagMask !== 0) {
+        const permBase = host.nextInt(PERM_INDICES.length) * 4;
+        for (let k = 0; k < 4; k += 1) {
+          const dir = PERM_DIR_IDX[permBase + k] as number;
+          if ((diagMask & (1 << dir)) === 0) {
+            continue;
+          }
+          const dx = DIAG_DX[dir] as number;
+          const dz = DIAG_DZ[dir] as number;
           if (host.getCell(x + dx, y, z) !== EMPTY && host.getCell(x, y, z + dz) !== EMPTY) {
             continue;
           }
-          if (host.getCell(x + dx, belowY, z + dz) === EMPTY) {
-            host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
-            return;
-          }
+          host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+          return;
         }
       }
 
@@ -676,51 +940,60 @@ function stepPowder(
     return;
   }
 
-  // Interior fast path: skip PRNG and permutation loops when all 8 slope neighbors are blocked.
+  // Interior fast path: cache 4-bit masks so permutation loops never re-query `getCell`.
   if (x > 0 && x < host.width - 1 && z > 0 && z < host.depth - 1) {
-    const canCardinal =
-      canDisplaceCell(host.getCell(x - 1, belowY, z), sourceDensity) ||
-      canDisplaceCell(host.getCell(x + 1, belowY, z), sourceDensity) ||
-      canDisplaceCell(host.getCell(x, belowY, z - 1), sourceDensity) ||
-      canDisplaceCell(host.getCell(x, belowY, z + 1), sourceDensity);
+    let cardMask = 0;
+    if (canDisplaceCell(host.getCell(x + 1, belowY, z), sourceDensity)) cardMask |= 1;
+    if (canDisplaceCell(host.getCell(x - 1, belowY, z), sourceDensity)) cardMask |= 2;
+    if (canDisplaceCell(host.getCell(x, belowY, z + 1), sourceDensity)) cardMask |= 4;
+    if (canDisplaceCell(host.getCell(x, belowY, z - 1), sourceDensity)) cardMask |= 8;
 
-    if (canCardinal) {
-      const cardinalBase = host.nextInt(PERM_INDICES.length) * 8;
-      for (let k = 0; k < 8; k += 2) {
-        const dx = CARDINAL_PERMS[cardinalBase + k] ?? 0;
-        const dz = CARDINAL_PERMS[cardinalBase + k + 1] ?? 0;
-        if (canDisplaceCell(host.getCell(x + dx, belowY, z + dz), sourceDensity)) {
-          host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+    if (cardMask !== 0) {
+      const permBase = host.nextInt(PERM_INDICES.length) * 4;
+      for (let k = 0; k < 4; k += 1) {
+        const dir = PERM_DIR_IDX[permBase + k] as number;
+        if ((cardMask & (1 << dir)) !== 0) {
+          host.swapVoxels(
+            x,
+            y,
+            z,
+            x + (CARDINAL_DX[dir] as number),
+            belowY,
+            z + (CARDINAL_DZ[dir] as number),
+            stamp,
+          );
           return;
         }
       }
     }
 
-    const canDiag =
-      canDisplaceCell(host.getCell(x - 1, belowY, z - 1), sourceDensity) ||
-      canDisplaceCell(host.getCell(x + 1, belowY, z - 1), sourceDensity) ||
-      canDisplaceCell(host.getCell(x - 1, belowY, z + 1), sourceDensity) ||
-      canDisplaceCell(host.getCell(x + 1, belowY, z + 1), sourceDensity);
+    let diagMask = 0;
+    if (canDisplaceCell(host.getCell(x + 1, belowY, z + 1), sourceDensity)) diagMask |= 1;
+    if (canDisplaceCell(host.getCell(x - 1, belowY, z + 1), sourceDensity)) diagMask |= 2;
+    if (canDisplaceCell(host.getCell(x + 1, belowY, z - 1), sourceDensity)) diagMask |= 4;
+    if (canDisplaceCell(host.getCell(x - 1, belowY, z - 1), sourceDensity)) diagMask |= 8;
 
-    if (!canDiag) {
+    if (diagMask === 0) {
       tryOverburdenCompaction(host, x, y, z, material, belowMat, stamp);
       return;
     }
 
-    const diagBase = host.nextInt(PERM_INDICES.length) * 8;
-    for (let k = 0; k < 8; k += 2) {
-      const dx = DIAGONAL_PERMS[diagBase + k] ?? 0;
-      const dz = DIAGONAL_PERMS[diagBase + k + 1] ?? 0;
+    const permBase = host.nextInt(PERM_INDICES.length) * 4;
+    for (let k = 0; k < 4; k += 1) {
+      const dir = PERM_DIR_IDX[permBase + k] as number;
+      if ((diagMask & (1 << dir)) === 0) {
+        continue;
+      }
+      const dx = DIAG_DX[dir] as number;
+      const dz = DIAG_DZ[dir] as number;
       if (
         !canDisplaceCell(host.getCell(x + dx, y, z), sourceDensity) &&
         !canDisplaceCell(host.getCell(x, y, z + dz), sourceDensity)
       ) {
         continue;
       }
-      if (canDisplaceCell(host.getCell(x + dx, belowY, z + dz), sourceDensity)) {
-        host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
-        return;
-      }
+      host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+      return;
     }
     tryOverburdenCompaction(host, x, y, z, material, belowMat, stamp);
     return;
@@ -766,6 +1039,7 @@ function stepLiquid(
   stamp: number,
 ): void {
   const sourceDensity = getDensity(material);
+  let latMask = -1;
 
   if (y > 0) {
     const belowY = y - 1;
@@ -776,53 +1050,62 @@ function stepLiquid(
 
     const isInterior = x > 0 && x < host.width - 1 && z > 0 && z < host.depth - 1;
     if (isInterior) {
-      const canCardinalDown =
-        canDisplaceCell(host.getCell(x - 1, belowY, z), sourceDensity) ||
-        canDisplaceCell(host.getCell(x + 1, belowY, z), sourceDensity) ||
-        canDisplaceCell(host.getCell(x, belowY, z - 1), sourceDensity) ||
-        canDisplaceCell(host.getCell(x, belowY, z + 1), sourceDensity);
-      if (canCardinalDown) {
-        const cardinalDownBase = host.nextInt(PERM_INDICES.length) * 8;
-        for (let k = 0; k < 8; k += 2) {
-          const dx = CARDINAL_PERMS[cardinalDownBase + k] ?? 0;
-          const dz = CARDINAL_PERMS[cardinalDownBase + k + 1] ?? 0;
-          if (canDisplaceCell(host.getCell(x + dx, belowY, z + dz), sourceDensity)) {
-            host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+      let cardDownMask = 0;
+      if (canDisplaceCell(host.getCell(x + 1, belowY, z), sourceDensity)) cardDownMask |= 1;
+      if (canDisplaceCell(host.getCell(x - 1, belowY, z), sourceDensity)) cardDownMask |= 2;
+      if (canDisplaceCell(host.getCell(x, belowY, z + 1), sourceDensity)) cardDownMask |= 4;
+      if (canDisplaceCell(host.getCell(x, belowY, z - 1), sourceDensity)) cardDownMask |= 8;
+      if (cardDownMask !== 0) {
+        const permBase = host.nextInt(PERM_INDICES.length) * 4;
+        for (let k = 0; k < 4; k += 1) {
+          const dir = PERM_DIR_IDX[permBase + k] as number;
+          if ((cardDownMask & (1 << dir)) !== 0) {
+            host.swapVoxels(
+              x,
+              y,
+              z,
+              x + (CARDINAL_DX[dir] as number),
+              belowY,
+              z + (CARDINAL_DZ[dir] as number),
+              stamp,
+            );
             return;
           }
         }
       }
 
-      const canDiagDown =
-        canDisplaceCell(host.getCell(x - 1, belowY, z - 1), sourceDensity) ||
-        canDisplaceCell(host.getCell(x + 1, belowY, z - 1), sourceDensity) ||
-        canDisplaceCell(host.getCell(x - 1, belowY, z + 1), sourceDensity) ||
-        canDisplaceCell(host.getCell(x + 1, belowY, z + 1), sourceDensity);
-      if (canDiagDown) {
-        const diagDownBase = host.nextInt(PERM_INDICES.length) * 8;
-        for (let k = 0; k < 8; k += 2) {
-          const dx = DIAGONAL_PERMS[diagDownBase + k] ?? 0;
-          const dz = DIAGONAL_PERMS[diagDownBase + k + 1] ?? 0;
+      let diagDownMask = 0;
+      if (canDisplaceCell(host.getCell(x + 1, belowY, z + 1), sourceDensity)) diagDownMask |= 1;
+      if (canDisplaceCell(host.getCell(x - 1, belowY, z + 1), sourceDensity)) diagDownMask |= 2;
+      if (canDisplaceCell(host.getCell(x + 1, belowY, z - 1), sourceDensity)) diagDownMask |= 4;
+      if (canDisplaceCell(host.getCell(x - 1, belowY, z - 1), sourceDensity)) diagDownMask |= 8;
+      if (diagDownMask !== 0) {
+        const permBase = host.nextInt(PERM_INDICES.length) * 4;
+        for (let k = 0; k < 4; k += 1) {
+          const dir = PERM_DIR_IDX[permBase + k] as number;
+          if ((diagDownMask & (1 << dir)) === 0) {
+            continue;
+          }
+          const dx = DIAG_DX[dir] as number;
+          const dz = DIAG_DZ[dir] as number;
           if (
             !canDisplaceCell(host.getCell(x + dx, y, z), sourceDensity) &&
             !canDisplaceCell(host.getCell(x, y, z + dz), sourceDensity)
           ) {
             continue;
           }
-          if (canDisplaceCell(host.getCell(x + dx, belowY, z + dz), sourceDensity)) {
-            host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
-            return;
-          }
+          host.swapVoxels(x, y, z, x + dx, belowY, z + dz, stamp);
+          return;
         }
       }
 
-      // Skip lateral PRNG when all 4 cardinal horizontal neighbors are blocked.
-      if (
-        host.getCell(x - 1, y, z) !== EMPTY &&
-        host.getCell(x + 1, y, z) !== EMPTY &&
-        host.getCell(x, y, z - 1) !== EMPTY &&
-        host.getCell(x, y, z + 1) !== EMPTY
-      ) {
+      // Cache lateral 4-bit mask to skip PRNG when all 4 neighbors are blocked and skip blocked dirs.
+      latMask = 0;
+      if (host.getCell(x + 1, y, z) === EMPTY) latMask |= 1;
+      if (host.getCell(x - 1, y, z) === EMPTY) latMask |= 2;
+      if (host.getCell(x, y, z + 1) === EMPTY) latMask |= 4;
+      if (host.getCell(x, y, z - 1) === EMPTY) latMask |= 8;
+      if (latMask === 0) {
         return;
       }
     } else {
@@ -852,20 +1135,42 @@ function stepLiquid(
         }
       }
     }
-  } else if (
-    x > 0 &&
-    x < host.width - 1 &&
-    z > 0 &&
-    z < host.depth - 1 &&
-    host.getCell(x - 1, y, z) !== EMPTY &&
-    host.getCell(x + 1, y, z) !== EMPTY &&
-    host.getCell(x, y, z - 1) !== EMPTY &&
-    host.getCell(x, y, z + 1) !== EMPTY
-  ) {
-    return;
+  } else if (x > 0 && x < host.width - 1 && z > 0 && z < host.depth - 1) {
+    latMask = 0;
+    if (host.getCell(x + 1, y, z) === EMPTY) latMask |= 1;
+    if (host.getCell(x - 1, y, z) === EMPTY) latMask |= 2;
+    if (host.getCell(x, y, z + 1) === EMPTY) latMask |= 4;
+    if (host.getCell(x, y, z - 1) === EMPTY) latMask |= 8;
+    if (latMask === 0) {
+      return;
+    }
   }
 
   // Flow laterally across both X and Z axes in uniformly random order.
+  if (latMask >= 0) {
+    const permBase = host.nextInt(PERM_INDICES.length) * 4;
+    for (let k = 0; k < 4; k += 1) {
+      const dir = PERM_DIR_IDX[permBase + k] as number;
+      if ((latMask & (1 << dir)) === 0) {
+        continue;
+      }
+      if (
+        tryFlowHorizontally(
+          host,
+          x,
+          y,
+          z,
+          CARDINAL_DX[dir] as number,
+          CARDINAL_DZ[dir] as number,
+          stamp,
+        )
+      ) {
+        return;
+      }
+    }
+    return;
+  }
+
   const flowBase = host.nextInt(PERM_INDICES.length) * 8;
   for (let k = 0; k < 8; k += 2) {
     const dx = CARDINAL_PERMS[flowBase + k] ?? 0;

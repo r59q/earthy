@@ -1,5 +1,12 @@
 import type { Boulder3D, Boulder3DSpawn, Boulder3DTuning } from "./boulder3d.ts";
-import { getCompactedMaterial, isMobileMaterial, MATERIALS, MaterialId } from "./materials.ts";
+import { type CraterMapLayout, type CraterMapOptions, seedCraterMap } from "./craterMap.ts";
+import {
+  getCompactedMaterial,
+  isLiquidMaterial,
+  isMobileMaterial,
+  MATERIALS,
+  MaterialId,
+} from "./materials.ts";
 import { SeededRng } from "./prng.ts";
 import { stepVoxelCellular, type VoxelCellularHost, WATER_DISPERSION } from "./voxelCellular.ts";
 import { type ChunkBounds, VoxelChunkTracker } from "./voxelChunks.ts";
@@ -65,10 +72,6 @@ for (const id of Object.values(MaterialId)) {
   BUILTIN_PALETTE_SIZES[id] = MATERIALS[id].palette.length;
 }
 
-function isLiquidMaterial(material: MaterialId): boolean {
-  return MATERIALS[material]?.phase === "liquid";
-}
-
 function getPaletteSize(material: MaterialId): number {
   if (material < BUILTIN_PALETTE_SIZES.length) {
     return BUILTIN_PALETTE_SIZES[material] ?? 0;
@@ -112,10 +115,13 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
   private readonly rng: SeededRng;
   private readonly debris: VoxelDebrisSystem;
   private readonly impact = new VoxelImpactController();
+  private solidBlocker: ((x: number, y: number, z: number) => boolean) | null = null;
   private currentTick = 0;
   private currentTickStamp = 0;
   private particleCount = 0;
   private liquidCount = 0;
+  private _terrainRevision = 0;
+  private bulkSeeding = false;
 
   constructor(
     width = DEFAULT_VOXEL_WORLD_WIDTH,
@@ -166,6 +172,26 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
 
   get tick(): number {
     return this.currentTick;
+  }
+
+  /** Monotonically increasing revision bumped on voxel mutations and `clear()`. */
+  get terrainRevision(): number {
+    return this._terrainRevision;
+  }
+
+  /** Defer per-column dirty-chunk marking during whole-world map seeding. */
+  beginBulkSeed(): void {
+    this.bulkSeeding = true;
+  }
+
+  /** Finish bulk seeding by marking all chunks dirty once and bumping `terrainRevision`. */
+  endBulkSeed(): void {
+    if (!this.bulkSeeding) {
+      return;
+    }
+    this.bulkSeeding = false;
+    this.chunks.markAllChunksDirty();
+    this._terrainRevision += 1;
   }
 
   /** Total conserved voxels currently in the grid plus airborne sprays and multi-voxel clods. */
@@ -280,6 +306,16 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     return this.debris.flushDirectionalBatch(this, out);
   }
 
+  /** Register or clear an external rigid-body solid blocker (e.g., loader steel bucket shell). */
+  setSolidBlocker(blocker: ((x: number, y: number, z: number) => boolean) | null): void {
+    this.solidBlocker = blocker;
+  }
+
+  /** True when cell `(x, y, z)` is occupied by a registered external rigid-body solid. */
+  isBlockedBySolid(x: number, y: number, z: number): boolean {
+    return this.solidBlocker?.(x, y, z) ?? false;
+  }
+
   /**
    * Queue any newly undercut, non-unyielding solid voxels in the clamped region to collapse
    * and slump under gravity.
@@ -384,23 +420,40 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     if (!this.inBounds(x, y, z)) {
       return;
     }
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const chunkIdx = this.storage.chunkIndexOf(cx, cy, cz);
-    if ((this.storage.states[chunkIdx] ?? CHUNK_EMPTY) === CHUNK_EMPTY) {
+    const storage = this.storage;
+    let cx: number;
+    let cy: number;
+    let cz: number;
+    let localIdx: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cy = y >> s;
+      cz = z >> s;
+      localIdx = ((((y & m) << s) | (z & m)) << s) | (x & m);
+    } else {
+      const cs = this.chunkSize;
+      cx = Math.floor(x / cs);
+      cy = Math.floor(y / cs);
+      cz = Math.floor(z / cs);
+      localIdx = ((y - cy * cs) * cs + (z - cz * cs)) * cs + (x - cx * cs);
+    }
+    const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+    if ((storage.states[chunkIdx] ?? CHUNK_EMPTY) === CHUNK_EMPTY) {
       return;
     }
-    this.storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
-    const cells = this.storage.cells[chunkIdx] as Uint8Array;
-    const shades = this.storage.shades[chunkIdx] as Uint8Array;
-    const localIdx = this.storage.localIndexForVoxel(x, y, z);
+    storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
+    const cells = storage.cells[chunkIdx] as Uint8Array;
+    const shades = storage.shades[chunkIdx] as Uint8Array;
     if ((cells[localIdx] ?? MaterialId.Empty) === MaterialId.Empty) {
       return;
     }
     shades[localIdx] = shade;
-    this.chunks.markDirtyForVoxel(x, y, z);
+    if (!this.bulkSeeding) {
+      this.chunks.markDirtyForVoxel(x, y, z);
+      this._terrainRevision += 1;
+    }
   }
 
   /** Read the cellular tick stamp at `(x, y, z)`, or `0` when never stamped / out of bounds. */
@@ -476,9 +529,29 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
   ): void {
     const storage = this.storage;
     const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cz = Math.floor(z / cs);
-    for (let cy = Math.floor((clearedY - 1) / cs); cy >= 0; cy -= 1) {
+    let cx: number;
+    let cz: number;
+    let lx: number;
+    let lz: number;
+    let startCy: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cz = z >> s;
+      lx = x & m;
+      lz = z & m;
+      startCy = (clearedY - 1) >> s;
+    } else {
+      cx = Math.floor(x / cs);
+      cz = Math.floor(z / cs);
+      lx = x - cx * cs;
+      lz = z - cz * cs;
+      startCy = Math.floor((clearedY - 1) / cs);
+    }
+    const colLocal = lz * cs + lx;
+    const chunkArea = storage.chunkArea;
+    for (let cy = startCy; cy >= 0; cy -= 1) {
       const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
       const state = storage.states[chunkIdx] ?? CHUNK_EMPTY;
       if (state === CHUNK_EMPTY) {
@@ -491,10 +564,6 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       }
       const minY = cy * cs;
       const buf = storage.cells[chunkIdx] as Uint8Array;
-      const lx = x - cx * cs;
-      const lz = z - cz * cs;
-      const colLocal = lz * cs + lx;
-      const chunkArea = storage.chunkArea;
       for (let y = topY; y >= minY; y -= 1) {
         if ((buf[(y - minY) * chunkArea + colLocal] ?? MaterialId.Empty) !== MaterialId.Empty) {
           this.surfaceHeights[colOffset] = y;
@@ -509,28 +578,41 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     if (!this.inBounds(x, y, z)) {
       return;
     }
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const chunkIdx = this.storage.chunkIndexOf(cx, cy, cz);
-    const state = this.storage.states[chunkIdx] ?? CHUNK_EMPTY;
+    const storage = this.storage;
+    let cx: number;
+    let cy: number;
+    let cz: number;
+    let localIdx: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cy = y >> s;
+      cz = z >> s;
+      localIdx = ((((y & m) << s) | (z & m)) << s) | (x & m);
+    } else {
+      const cs = this.chunkSize;
+      cx = Math.floor(x / cs);
+      cy = Math.floor(y / cs);
+      cz = Math.floor(z / cs);
+      localIdx = ((y - cy * cs) * cs + (z - cz * cs)) * cs + (x - cx * cs);
+    }
+    const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+    const state = storage.states[chunkIdx] ?? CHUNK_EMPTY;
     const previous =
       state === CHUNK_EMPTY
         ? MaterialId.Empty
         : state === CHUNK_UNIFORM
-          ? ((this.storage.uniformMaterials[chunkIdx] ?? MaterialId.Empty) as MaterialId)
-          : ((this.storage.cells[chunkIdx]?.[this.storage.localIndexForVoxel(x, y, z)] ??
-              MaterialId.Empty) as MaterialId);
+          ? ((storage.uniformMaterials[chunkIdx] ?? MaterialId.Empty) as MaterialId)
+          : ((storage.cells[chunkIdx]?.[localIdx] ?? MaterialId.Empty) as MaterialId);
     if (previous === material) {
       return;
     }
 
     const colOffset = z * this.strideZ + x;
-    this.storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
-    const cells = this.storage.cells[chunkIdx] as Uint8Array;
-    const shades = this.storage.shades[chunkIdx] as Uint8Array;
-    const localIdx = this.storage.localIndexForVoxel(x, y, z);
+    storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
+    const cells = storage.cells[chunkIdx] as Uint8Array;
+    const shades = storage.shades[chunkIdx] as Uint8Array;
 
     cells[localIdx] = material;
     const paletteSize = getPaletteSize(material);
@@ -538,17 +620,14 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
 
     if (previous === MaterialId.Empty && material !== MaterialId.Empty) {
       this.particleCount += 1;
-      this.storage.solidCounts[chunkIdx] = (this.storage.solidCounts[chunkIdx] ?? 0) + 1;
+      storage.solidCounts[chunkIdx] = (storage.solidCounts[chunkIdx] ?? 0) + 1;
       if (y > (this.surfaceHeights[colOffset] ?? -1)) {
         this.surfaceHeights[colOffset] = y;
       }
     } else if (previous !== MaterialId.Empty && material === MaterialId.Empty) {
       this.particleCount -= 1;
-      this.storage.solidCounts[chunkIdx] = Math.max(
-        0,
-        (this.storage.solidCounts[chunkIdx] ?? 0) - 1,
-      );
-      this.storage.collapseIfEmpty(chunkIdx);
+      storage.solidCounts[chunkIdx] = Math.max(0, (storage.solidCounts[chunkIdx] ?? 0) - 1);
+      storage.collapseIfEmpty(chunkIdx);
       if (y === (this.surfaceHeights[colOffset] ?? -1)) {
         this.recomputeColumnSurfaceBelow(x, z, colOffset, y);
       }
@@ -566,7 +645,10 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       this.chunks.adjustMobileCellCountByIndex(chunkIdx, nextMobile ? 1 : -1);
     }
 
-    this.chunks.markDirtyForVoxel(x, y, z);
+    if (!this.bulkSeeding) {
+      this.chunks.markDirtyForVoxel(x, y, z);
+      this._terrainRevision += 1;
+    }
     if (nextMobile || material === MaterialId.Empty || prevMobile) {
       this.chunks.wakeCurrentForVoxel(
         x,
@@ -636,9 +718,12 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       }
     }
 
-    // Mark the chunk and its 6 face neighbors dirty.
-    this.chunks.markDirtyForVoxel(minX, minY, minZ);
-    this.chunks.markDirtyForVoxel(maxX - 1, maxY - 1, maxZ - 1);
+    // Mark the chunk and its 6 face neighbors dirty unless bulk-seeding.
+    if (!this.bulkSeeding) {
+      this.chunks.markDirtyForVoxel(minX, minY, minZ);
+      this.chunks.markDirtyForVoxel(maxX - 1, maxY - 1, maxZ - 1);
+      this._terrainRevision += 1;
+    }
   }
 
   /**
@@ -649,8 +734,8 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     if (x < 0 || x >= this.width || z < 0 || z >= this.depth) {
       return;
     }
-    const minY = Math.max(0, yStart);
-    const maxY = Math.min(this.height, yEnd);
+    const minY = Math.max(yStart, 0);
+    const maxY = Math.min(yEnd, this.height);
     if (minY >= maxY) {
       return;
     }
@@ -662,29 +747,49 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     }
 
     const paletteSize = getPaletteSize(material);
+    const paletteIsPow2 = paletteSize > 1 && (paletteSize & (paletteSize - 1)) === 0;
+    const paletteMask = paletteSize - 1;
     const mobile = isMobileMaterial(material);
     const liquid = isLiquidMaterial(material);
     const storage = this.storage;
     const colOffset = z * this.strideZ + x;
     const cs = this.chunkSize;
     const chunkArea = storage.chunkArea;
-    const cx = Math.floor(x / cs);
-    const cz = Math.floor(z / cs);
-    const lx = x - cx * cs;
-    const lz = z - cz * cs;
+    let cx: number;
+    let cz: number;
+    let lx: number;
+    let lz: number;
+    let minCy: number;
+    let maxCy: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cz = z >> s;
+      lx = x & m;
+      lz = z & m;
+      minCy = minY >> s;
+      maxCy = (maxY - 1) >> s;
+    } else {
+      cx = Math.floor(x / cs);
+      cz = Math.floor(z / cs);
+      lx = x - cx * cs;
+      lz = z - cz * cs;
+      minCy = Math.floor(minY / cs);
+      maxCy = Math.floor((maxY - 1) / cs);
+    }
     const colLocal = lz * cs + lx;
     const rng = this.rng;
 
     let firstChangedY = -1;
     let lastChangedY = -1;
 
-    const minCy = Math.floor(minY / cs);
-    const maxCy = Math.floor((maxY - 1) / cs);
-
     for (let cy = minCy; cy <= maxCy; cy += 1) {
       const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
-      const yFrom = Math.max(minY, cy * cs);
-      const yTo = Math.min(maxY, (cy + 1) * cs);
+      const cyMinY = cy * cs;
+      const yFrom = Math.max(minY, cyMinY);
+      const cyMaxY = cyMinY + cs;
+      const yTo = Math.min(maxY, cyMaxY);
 
       // Skip entirely if this chunk is already uniform with the target material.
       if (
@@ -699,52 +804,93 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       const shades = storage.shades[chunkIdx] as Uint8Array;
       let chunkMobileDelta = 0;
       let chunkSolidDelta = 0;
-      let localIdx = (yFrom - cy * cs) * chunkArea + colLocal;
+      let chunkLiquidDelta = 0;
+      let localIdx = (yFrom - cyMinY) * chunkArea + colLocal;
 
-      for (let y = yFrom; y < yTo; y += 1, localIdx += chunkArea) {
-        const previous = (cells[localIdx] ?? MaterialId.Empty) as MaterialId;
-        if (previous === material) {
-          continue;
+      if (paletteIsPow2) {
+        for (let y = yFrom; y < yTo; y += 1, localIdx += chunkArea) {
+          const previous = (cells[localIdx] ?? MaterialId.Empty) as MaterialId;
+          if (previous === material) {
+            continue;
+          }
+          if (firstChangedY < 0) {
+            firstChangedY = y;
+          }
+          lastChangedY = y;
+
+          cells[localIdx] = material;
+          shades[localIdx] = rng.nextUint32() & paletteMask;
+
+          if (previous === MaterialId.Empty) {
+            chunkSolidDelta += 1;
+          } else {
+            const prevLiquid = isLiquidMaterial(previous);
+            if (prevLiquid !== liquid) {
+              chunkLiquidDelta += liquid ? 1 : -1;
+            }
+            const prevMobile = isMobileMaterial(previous);
+            if (prevMobile !== mobile) {
+              chunkMobileDelta += mobile ? 1 : -1;
+            }
+            if (prevMobile && !mobile) {
+              this.chunks.wakeCurrentForVoxel(
+                x,
+                y,
+                z,
+                this.wakeHorizontalMarginFor(material, previous),
+              );
+            }
+          }
         }
-        if (firstChangedY < 0) {
-          firstChangedY = y;
-        }
-        lastChangedY = y;
+      } else {
+        for (let y = yFrom; y < yTo; y += 1, localIdx += chunkArea) {
+          const previous = (cells[localIdx] ?? MaterialId.Empty) as MaterialId;
+          if (previous === material) {
+            continue;
+          }
+          if (firstChangedY < 0) {
+            firstChangedY = y;
+          }
+          lastChangedY = y;
 
-        cells[localIdx] = material;
-        shades[localIdx] = paletteSize > 1 ? rng.nextInt(paletteSize) : 0;
+          cells[localIdx] = material;
+          shades[localIdx] = paletteSize > 1 ? rng.nextInt(paletteSize) : 0;
 
-        if (previous === MaterialId.Empty) {
-          this.particleCount += 1;
-          chunkSolidDelta += 1;
-          if (liquid) {
-            this.liquidCount += 1;
-          }
-          if (mobile) {
-            chunkMobileDelta += 1;
-          }
-        } else {
-          const prevLiquid = isLiquidMaterial(previous);
-          if (prevLiquid !== liquid) {
-            this.liquidCount += liquid ? 1 : -1;
-          }
-          const prevMobile = isMobileMaterial(previous);
-          if (prevMobile !== mobile) {
-            chunkMobileDelta += mobile ? 1 : -1;
-          }
-          if (prevMobile && !mobile) {
-            this.chunks.wakeCurrentForVoxel(
-              x,
-              y,
-              z,
-              this.wakeHorizontalMarginFor(material, previous),
-            );
+          if (previous === MaterialId.Empty) {
+            chunkSolidDelta += 1;
+          } else {
+            const prevLiquid = isLiquidMaterial(previous);
+            if (prevLiquid !== liquid) {
+              chunkLiquidDelta += liquid ? 1 : -1;
+            }
+            const prevMobile = isMobileMaterial(previous);
+            if (prevMobile !== mobile) {
+              chunkMobileDelta += mobile ? 1 : -1;
+            }
+            if (prevMobile && !mobile) {
+              this.chunks.wakeCurrentForVoxel(
+                x,
+                y,
+                z,
+                this.wakeHorizontalMarginFor(material, previous),
+              );
+            }
           }
         }
       }
 
       if (chunkSolidDelta !== 0) {
+        this.particleCount += chunkSolidDelta;
         storage.solidCounts[chunkIdx] = (storage.solidCounts[chunkIdx] ?? 0) + chunkSolidDelta;
+        if (liquid) {
+          chunkLiquidDelta += chunkSolidDelta;
+        }
+        if (mobile) {
+          chunkMobileDelta += chunkSolidDelta;
+        }
+      }
+      if (chunkLiquidDelta !== 0) {
+        this.liquidCount += chunkLiquidDelta;
       }
       if (chunkMobileDelta !== 0) {
         this.chunks.adjustMobileCellCountByIndex(chunkIdx, chunkMobileDelta);
@@ -755,7 +901,10 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       if (lastChangedY > (this.surfaceHeights[colOffset] ?? -1)) {
         this.surfaceHeights[colOffset] = lastChangedY;
       }
-      this.chunks.markDirtyForColumnSpan(x, firstChangedY, lastChangedY, z);
+      if (!this.bulkSeeding) {
+        this.chunks.markDirtyForColumnSpan(x, firstChangedY, lastChangedY, z);
+        this._terrainRevision += 1;
+      }
       if (mobile) {
         this.chunks.wakeCurrentForColumnSpan(
           x,
@@ -861,6 +1010,8 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     this.currentTickStamp = 0;
     this.particleCount = 0;
     this.liquidCount = 0;
+    this.bulkSeeding = false;
+    this._terrainRevision += 1;
 
     if (hadParticles) {
       this.chunks.markAllChunksDirty();
@@ -888,6 +1039,15 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
    */
   seedDrivingCourse(options: DrivingCourseOptions = {}): DrivingCourseLayout {
     return seedDrivingCourse(this, options);
+  }
+
+  /**
+   * Seed the deterministic large Crater Escape map: an enclosing diggable earthen crater
+   * surrounded by forested highlands, a sweeping paved highland road, and a roadside
+   * Collection Point turnout pad.
+   */
+  seedCraterMap(options: CraterMapOptions = {}): CraterMapLayout {
+    return seedCraterMap(this, options);
   }
 
   /**
@@ -977,24 +1137,46 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     if (!this.inBounds(x, y, z)) {
       return false;
     }
-    if (this.storage.getCellUnchecked(x, y, z) !== MaterialId.Empty) {
-      return false;
+    const storage = this.storage;
+    let cx: number;
+    let cy: number;
+    let cz: number;
+    let localIdx: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cy = y >> s;
+      cz = z >> s;
+      localIdx = ((((y & m) << s) | (z & m)) << s) | (x & m);
+    } else {
+      const cs = this.chunkSize;
+      cx = Math.floor(x / cs);
+      cy = Math.floor(y / cs);
+      cz = Math.floor(z / cs);
+      localIdx = ((y - cy * cs) * cs + (z - cz * cs)) * cs + (x - cx * cs);
     }
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const chunkIdx = this.storage.chunkIndexOf(cx, cy, cz);
-    this.storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
-    const cells = this.storage.cells[chunkIdx] as Uint8Array;
-    const shades = this.storage.shades[chunkIdx] as Uint8Array;
-    const localIdx = this.storage.localIndexForVoxel(x, y, z);
+    const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+    const state = storage.states[chunkIdx] ?? CHUNK_EMPTY;
+    if (state === CHUNK_UNIFORM) {
+      if ((storage.uniformMaterials[chunkIdx] ?? MaterialId.Empty) !== MaterialId.Empty) {
+        return false;
+      }
+    } else if (state === CHUNK_DENSE) {
+      if ((storage.cells[chunkIdx]?.[localIdx] ?? MaterialId.Empty) !== MaterialId.Empty) {
+        return false;
+      }
+    }
+
+    storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
+    const cells = storage.cells[chunkIdx] as Uint8Array;
+    const shades = storage.shades[chunkIdx] as Uint8Array;
 
     cells[localIdx] = material;
     shades[localIdx] = shade;
-    this.storage.ensureUpdatedAtChunk(chunkIdx)[localIdx] = this.currentTickStamp;
+    storage.ensureUpdatedAtChunk(chunkIdx)[localIdx] = this.currentTickStamp;
     this.particleCount += 1;
-    this.storage.solidCounts[chunkIdx] = (this.storage.solidCounts[chunkIdx] ?? 0) + 1;
+    storage.solidCounts[chunkIdx] = (storage.solidCounts[chunkIdx] ?? 0) + 1;
     if (isLiquidMaterial(material)) {
       this.liquidCount += 1;
     }
@@ -1004,6 +1186,7 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       this.surfaceHeights[colOffset] = y;
     }
     this.chunks.markDirtyForVoxel(x, y, z);
+    this._terrainRevision += 1;
     if (isMobileMaterial(material)) {
       this.chunks.adjustMobileCellCountByIndex(chunkIdx, 1);
       this.chunks.wakeCurrentForVoxel(
@@ -1020,9 +1203,18 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
   /** @internal Host callback for {@link VoxelDebrisSystem}. */
   moveDebrisVoxel(sx: number, sy: number, sz: number, tx: number, ty: number, tz: number): void {
     this.swapVoxels(sx, sy, sz, tx, ty, tz, this.currentTickStamp);
-    const margin = this.liquidCount > 0 ? WATER_DISPERSION : 1;
-    this.chunks.wakeCurrentForVoxel(sx, sy, sz, margin);
-    this.chunks.wakeCurrentForVoxel(tx, ty, tz, margin);
+    if (this.chunks.mobileCellCount > 0) {
+      const margin = this.liquidCount > 0 ? WATER_DISPERSION : 1;
+      this.chunks.wakeCurrentForBox(
+        Math.min(sx, tx),
+        Math.max(sx, tx),
+        Math.min(sy, ty),
+        Math.max(sy, ty),
+        Math.min(sz, tz),
+        Math.max(sz, tz),
+        margin,
+      );
+    }
   }
 
   /** @internal Host callback for {@link VoxelDebrisSystem}. */
@@ -1070,21 +1262,35 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     stamp: number,
     wakeNext: boolean,
   ): boolean {
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const chunkIdx = this.storage.chunkIndexOf(cx, cy, cz);
-    this.storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
-    const cells = this.storage.cells[chunkIdx] as Uint8Array;
-    const shades = this.storage.shades[chunkIdx] as Uint8Array;
-    const localIdx = this.storage.localIndexForVoxel(x, y, z);
+    const storage = this.storage;
+    let cx: number;
+    let cy: number;
+    let cz: number;
+    let localIdx: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cy = y >> s;
+      cz = z >> s;
+      localIdx = ((((y & m) << s) | (z & m)) << s) | (x & m);
+    } else {
+      const cs = this.chunkSize;
+      cx = Math.floor(x / cs);
+      cy = Math.floor(y / cs);
+      cz = Math.floor(z / cs);
+      localIdx = ((y - cy * cs) * cs + (z - cz * cs)) * cs + (x - cx * cs);
+    }
+    const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+    storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
+    const cells = storage.cells[chunkIdx] as Uint8Array;
+    const shades = storage.shades[chunkIdx] as Uint8Array;
 
     cells[localIdx] = nextMaterial;
     const paletteSize = getPaletteSize(nextMaterial);
     const currentShade = shades[localIdx] ?? 0;
     shades[localIdx] = paletteSize > 1 ? currentShade % paletteSize : 0;
-    this.storage.ensureUpdatedAtChunk(chunkIdx)[localIdx] = stamp;
+    storage.ensureUpdatedAtChunk(chunkIdx)[localIdx] = stamp;
 
     const prevLiquid = isLiquidMaterial(previous);
     const nextLiquid = isLiquidMaterial(nextMaterial);
@@ -1098,6 +1304,7 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       this.chunks.adjustMobileCellCountByIndex(chunkIdx, nextMobile ? 1 : -1);
     }
     this.chunks.markDirtyForVoxel(x, y, z);
+    this._terrainRevision += 1;
     const margin = this.wakeHorizontalMarginFor(nextMaterial, previous);
     if (wakeNext) {
       this.chunks.wakeNextForVoxel(x, y, z, margin);
@@ -1117,27 +1324,50 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     bz: number,
     stamp: number,
   ): void {
-    const cs = this.chunkSize;
-    const aCx = Math.floor(ax / cs);
-    const aCy = Math.floor(ay / cs);
-    const aCz = Math.floor(az / cs);
-    const aChunkIdx = this.storage.chunkIndexOf(aCx, aCy, aCz);
-    const aLocalIdx = this.storage.localIndexForVoxel(ax, ay, az);
-
-    const bCx = Math.floor(bx / cs);
-    const bCy = Math.floor(by / cs);
-    const bCz = Math.floor(bz / cs);
-    const bChunkIdx = this.storage.chunkIndexOf(bCx, bCy, bCz);
-    const bLocalIdx = this.storage.localIndexForVoxel(bx, by, bz);
-
-    this.storage.ensureDenseChunk(aCx, aCy, aCz, aChunkIdx);
-    if (aChunkIdx !== bChunkIdx) {
-      this.storage.ensureDenseChunk(bCx, bCy, bCz, bChunkIdx);
+    const storage = this.storage;
+    let aCx: number;
+    let aCy: number;
+    let aCz: number;
+    let aLocalIdx: number;
+    let bCx: number;
+    let bCy: number;
+    let bCz: number;
+    let bLocalIdx: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      aCx = ax >> s;
+      aCy = ay >> s;
+      aCz = az >> s;
+      aLocalIdx = ((((ay & m) << s) | (az & m)) << s) | (ax & m);
+      bCx = bx >> s;
+      bCy = by >> s;
+      bCz = bz >> s;
+      bLocalIdx = ((((by & m) << s) | (bz & m)) << s) | (bx & m);
+    } else {
+      const cs = this.chunkSize;
+      aCx = Math.floor(ax / cs);
+      aCy = Math.floor(ay / cs);
+      aCz = Math.floor(az / cs);
+      aLocalIdx = ((ay - aCy * cs) * cs + (az - aCz * cs)) * cs + (ax - aCx * cs);
+      bCx = Math.floor(bx / cs);
+      bCy = Math.floor(by / cs);
+      bCz = Math.floor(bz / cs);
+      bLocalIdx = ((by - bCy * cs) * cs + (bz - bCz * cs)) * cs + (bx - bCx * cs);
     }
-    const aCells = this.storage.cells[aChunkIdx] as Uint8Array;
-    const aShades = this.storage.shades[aChunkIdx] as Uint8Array;
-    const bCells = this.storage.cells[bChunkIdx] as Uint8Array;
-    const bShades = this.storage.shades[bChunkIdx] as Uint8Array;
+    const aChunkIdx = storage.chunkIndexOf(aCx, aCy, aCz);
+    const bChunkIdx =
+      aCx === bCx && aCy === bCy && aCz === bCz ? aChunkIdx : storage.chunkIndexOf(bCx, bCy, bCz);
+
+    storage.ensureDenseChunk(aCx, aCy, aCz, aChunkIdx);
+    const sameChunk = aChunkIdx === bChunkIdx;
+    if (!sameChunk) {
+      storage.ensureDenseChunk(bCx, bCy, bCz, bChunkIdx);
+    }
+    const aCells = storage.cells[aChunkIdx] as Uint8Array;
+    const aShades = storage.shades[aChunkIdx] as Uint8Array;
+    const bCells = sameChunk ? aCells : (storage.cells[bChunkIdx] as Uint8Array);
+    const bShades = sameChunk ? aShades : (storage.shades[bChunkIdx] as Uint8Array);
 
     const matA = (aCells[aLocalIdx] ?? MaterialId.Empty) as MaterialId;
     const matB = (bCells[bLocalIdx] ?? MaterialId.Empty) as MaterialId;
@@ -1149,84 +1379,143 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
     aShades[aLocalIdx] = shadeB;
     bShades[bLocalIdx] = shadeA;
 
-    const aUpd = this.storage.ensureUpdatedAtChunk(aChunkIdx);
+    const aUpd = storage.ensureUpdatedAtChunk(aChunkIdx);
     aUpd[aLocalIdx] = stamp;
-    const bUpd = aChunkIdx === bChunkIdx ? aUpd : this.storage.ensureUpdatedAtChunk(bChunkIdx);
+    const bUpd = sameChunk ? aUpd : storage.ensureUpdatedAtChunk(bChunkIdx);
     bUpd[bLocalIdx] = stamp;
 
-    if (aChunkIdx !== bChunkIdx) {
+    if (!sameChunk) {
       const aOccupied = matA !== MaterialId.Empty;
       const bOccupied = matB !== MaterialId.Empty;
       if (aOccupied !== bOccupied) {
         const deltaA = bOccupied ? 1 : -1;
-        this.storage.solidCounts[aChunkIdx] = Math.max(
+        storage.solidCounts[aChunkIdx] = Math.max(
           0,
-          (this.storage.solidCounts[aChunkIdx] ?? 0) + deltaA,
+          (storage.solidCounts[aChunkIdx] ?? 0) + deltaA,
         );
-        this.storage.solidCounts[bChunkIdx] = Math.max(
+        storage.solidCounts[bChunkIdx] = Math.max(
           0,
-          (this.storage.solidCounts[bChunkIdx] ?? 0) - deltaA,
+          (storage.solidCounts[bChunkIdx] ?? 0) - deltaA,
         );
         if (deltaA < 0) {
-          this.storage.collapseIfEmpty(aChunkIdx);
+          storage.collapseIfEmpty(aChunkIdx);
         } else {
-          this.storage.collapseIfEmpty(bChunkIdx);
+          storage.collapseIfEmpty(bChunkIdx);
         }
+      }
+      const aMobile = isMobileMaterial(matA);
+      const bMobile = isMobileMaterial(matB);
+      if (aMobile !== bMobile) {
+        const deltaA = bMobile ? 1 : -1;
+        this.chunks.adjustMobileCellCountByIndex(aChunkIdx, deltaA);
+        this.chunks.adjustMobileCellCountByIndex(bChunkIdx, -deltaA);
       }
     }
 
-    // Update O(1) surface heightmap for both columns (handle non-empty raises before empty clears).
+    // Update O(1) surface heightmap (fast-path vertical 1-voxel fall in same column).
     const colA = az * this.strideZ + ax;
-    const colB = bz * this.strideZ + bx;
-    if (matB !== MaterialId.Empty && ay > (this.surfaceHeights[colA] ?? -1)) {
-      this.surfaceHeights[colA] = ay;
-    }
-    if (matA !== MaterialId.Empty && by > (this.surfaceHeights[colB] ?? -1)) {
-      this.surfaceHeights[colB] = by;
-    }
-    if (matB === MaterialId.Empty && ay === (this.surfaceHeights[colA] ?? -1)) {
-      this.recomputeColumnSurfaceBelow(ax, az, colA, ay);
-    }
-    if (matA === MaterialId.Empty && by === (this.surfaceHeights[colB] ?? -1)) {
-      this.recomputeColumnSurfaceBelow(bx, bz, colB, by);
-    }
-
-    const aMobile = isMobileMaterial(matA);
-    const bMobile = isMobileMaterial(matB);
-    if (aMobile !== bMobile && aChunkIdx !== bChunkIdx) {
-      const deltaA = bMobile ? 1 : -1;
-      this.chunks.adjustMobileCellCountByIndex(aChunkIdx, deltaA);
-      this.chunks.adjustMobileCellCountByIndex(bChunkIdx, -deltaA);
+    if (ax === bx && az === bz) {
+      if (
+        by === ay - 1 &&
+        matA !== MaterialId.Empty &&
+        matB === MaterialId.Empty &&
+        ay === (this.surfaceHeights[colA] ?? -1)
+      ) {
+        this.surfaceHeights[colA] = by;
+      } else {
+        if (matB !== MaterialId.Empty && ay > (this.surfaceHeights[colA] ?? -1)) {
+          this.surfaceHeights[colA] = ay;
+        }
+        if (matA !== MaterialId.Empty && by > (this.surfaceHeights[colA] ?? -1)) {
+          this.surfaceHeights[colA] = by;
+        }
+        if (matB === MaterialId.Empty && ay === (this.surfaceHeights[colA] ?? -1)) {
+          this.recomputeColumnSurfaceBelow(ax, az, colA, ay);
+        }
+        if (matA === MaterialId.Empty && by === (this.surfaceHeights[colA] ?? -1)) {
+          this.recomputeColumnSurfaceBelow(bx, bz, colA, by);
+        }
+      }
+    } else {
+      const colB = bz * this.strideZ + bx;
+      if (matB !== MaterialId.Empty && ay > (this.surfaceHeights[colA] ?? -1)) {
+        this.surfaceHeights[colA] = ay;
+      }
+      if (matA !== MaterialId.Empty && by > (this.surfaceHeights[colB] ?? -1)) {
+        this.surfaceHeights[colB] = by;
+      }
+      if (matB === MaterialId.Empty && ay === (this.surfaceHeights[colA] ?? -1)) {
+        this.recomputeColumnSurfaceBelow(ax, az, colA, ay);
+      }
+      if (matA === MaterialId.Empty && by === (this.surfaceHeights[colB] ?? -1)) {
+        this.recomputeColumnSurfaceBelow(bx, bz, colB, by);
+      }
     }
 
     this.chunks.markDirtyForVoxel(ax, ay, az);
     this.chunks.markDirtyForVoxel(bx, by, bz);
-    const wakeMargin = this.wakeHorizontalMarginFor(matA, matB);
-    this.chunks.wakeNextForVoxel(ax, ay, az, wakeMargin, this.wakeVerticalBelowMarginFor(matB));
-    this.chunks.wakeNextForVoxel(bx, by, bz, wakeMargin, this.wakeVerticalBelowMarginFor(matA));
+    this._terrainRevision += 1;
+
+    if (this.chunks.mobileCellCount > 0 || isMobileMaterial(matA) || isMobileMaterial(matB)) {
+      const wakeMargin = this.wakeHorizontalMarginFor(matA, matB);
+      const vBelowA = this.wakeVerticalBelowMarginFor(matB);
+      const vBelowB = this.wakeVerticalBelowMarginFor(matA);
+      this.chunks.wakeNextForBox(
+        Math.min(ax, bx),
+        Math.max(ax, bx),
+        Math.min(ay, by),
+        Math.max(ay, by),
+        Math.min(az, bz),
+        Math.max(az, bz),
+        wakeMargin,
+        Math.max(vBelowA, vBelowB),
+      );
+    }
   }
 
   /** @internal Host callback for {@link VoxelImpactController}. */
   excavateCellRaw(x: number, y: number, z: number): void {
-    const previous = this.storage.getCellUnchecked(x, y, z);
+    const storage = this.storage;
+    let cx: number;
+    let cy: number;
+    let cz: number;
+    let localIdx: number;
+    if (storage.isPow2) {
+      const s = storage.csShift;
+      const m = storage.csMask;
+      cx = x >> s;
+      cy = y >> s;
+      cz = z >> s;
+      localIdx = ((((y & m) << s) | (z & m)) << s) | (x & m);
+    } else {
+      const cs = this.chunkSize;
+      cx = Math.floor(x / cs);
+      cy = Math.floor(y / cs);
+      cz = Math.floor(z / cs);
+      localIdx = ((y - cy * cs) * cs + (z - cz * cs)) * cs + (x - cx * cs);
+    }
+    const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+    const state = storage.states[chunkIdx] ?? CHUNK_EMPTY;
+    if (state === CHUNK_EMPTY) {
+      return;
+    }
+    const previous =
+      state === CHUNK_UNIFORM
+        ? ((storage.uniformMaterials[chunkIdx] ?? MaterialId.Empty) as MaterialId)
+        : ((storage.cells[chunkIdx]?.[localIdx] ?? MaterialId.Empty) as MaterialId);
     if (previous === MaterialId.Empty) {
       return;
     }
-    const cs = this.chunkSize;
-    const cx = Math.floor(x / cs);
-    const cy = Math.floor(y / cs);
-    const cz = Math.floor(z / cs);
-    const chunkIdx = this.storage.chunkIndexOf(cx, cy, cz);
-    this.storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
-    const cells = this.storage.cells[chunkIdx] as Uint8Array;
-    const shades = this.storage.shades[chunkIdx] as Uint8Array;
-    const localIdx = this.storage.localIndexForVoxel(x, y, z);
+
+    storage.ensureDenseChunk(cx, cy, cz, chunkIdx);
+    const cells = storage.cells[chunkIdx] as Uint8Array;
+    const shades = storage.shades[chunkIdx] as Uint8Array;
 
     cells[localIdx] = MaterialId.Empty;
     shades[localIdx] = 0;
     this.particleCount -= 1;
-    this.storage.solidCounts[chunkIdx] = Math.max(0, (this.storage.solidCounts[chunkIdx] ?? 0) - 1);
-    this.storage.collapseIfEmpty(chunkIdx);
+    storage.solidCounts[chunkIdx] = Math.max(0, (storage.solidCounts[chunkIdx] ?? 0) - 1);
+    storage.collapseIfEmpty(chunkIdx);
 
     if (isLiquidMaterial(previous)) {
       this.liquidCount -= 1;
@@ -1239,6 +1528,7 @@ export class VoxelWorld implements VoxelDebrisHost, VoxelCellularHost, VoxelImpa
       this.chunks.adjustMobileCellCountByIndex(chunkIdx, -1);
     }
     this.chunks.markDirtyForVoxel(x, y, z);
+    this._terrainRevision += 1;
     this.chunks.wakeCurrentForVoxel(
       x,
       y,

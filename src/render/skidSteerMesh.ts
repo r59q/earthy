@@ -15,7 +15,8 @@ import {
   SKID_STEER_TRACK_LENGTH,
   type SkidSteer,
 } from "../sim/skidSteer.ts";
-import { VoxelWorld } from "../sim/voxelWorld.ts";
+import { CHUNK_DENSE, VoxelChunkStorage } from "../sim/voxelStorage.ts";
+import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import {
   createDynamicAttribute,
   createDynamicInstancedAttribute,
@@ -33,7 +34,14 @@ import {
 } from "./skidSteerParts.ts";
 import { meshSmoothVoxelChunk } from "./smoothVoxelMesher.ts";
 import { createTerrainMaterial } from "./terrainShader.ts";
+import {
+  createContactShadowMesh,
+  createVehicleMaterial,
+  dirtTintForMaterial,
+  type VehicleShaderUniforms,
+} from "./vehicleMaterial.ts";
 import { ChunkMeshScratch } from "./voxelMeshBuffers.ts";
+import type { MeshWorld } from "./voxelMesher.ts";
 import type { TerrainStyle, VoxelSceneContext, VoxelSceneOverlay } from "./voxelRenderer.ts";
 
 const UNIT_Z = new THREE.Vector3(0, 0, 1);
@@ -57,6 +65,112 @@ const INITIAL_SMOOTH_CARGO_INDICES = 6144;
 
 type Part = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
 
+let sharedBeaconGlowTexture: THREE.DataTexture | null = null;
+
+function getSharedBeaconGlowTexture(): THREE.DataTexture {
+  if (sharedBeaconGlowTexture) {
+    return sharedBeaconGlowTexture;
+  }
+  const size = 64;
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y += 1) {
+    const ny = (y / (size - 1)) * 2 - 1;
+    for (let x = 0; x < size; x += 1) {
+      const nx = (x / (size - 1)) * 2 - 1;
+      const r = Math.hypot(nx, ny);
+      const glow = Math.max(0, 1 - r);
+      const alpha = Math.round(glow * glow * glow * 255);
+      const off = (y * size + x) * 4;
+      data[off] = 255;
+      data[off + 1] = 255;
+      data[off + 2] = 255;
+      data[off + 3] = alpha;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  sharedBeaconGlowTexture = tex;
+  return tex;
+}
+
+class CargoMeshWorld implements MeshWorld {
+  readonly width: number;
+  readonly height: number;
+  readonly depth: number;
+  readonly chunkSize: number;
+  readonly chunksX = 1;
+  readonly chunksY = 1;
+  readonly chunksZ = 1;
+  readonly storage: VoxelChunkStorage;
+  hasLiquidVoxels = false;
+  private readonly cellsBuf: Uint8Array;
+  private readonly shadesBuf: Uint8Array;
+
+  constructor(width: number, height: number, depth: number, chunkSize: number) {
+    this.width = width;
+    this.height = height;
+    this.depth = depth;
+    this.chunkSize = chunkSize;
+    this.storage = new VoxelChunkStorage(width, height, depth, chunkSize);
+    this.storage.ensureDenseChunk(0, 0, 0, 0);
+    this.cellsBuf = this.storage.cells[0] as Uint8Array;
+    this.shadesBuf = this.storage.shades[0] as Uint8Array;
+  }
+
+  clear(): void {
+    this.cellsBuf.fill(0);
+    this.shadesBuf.fill(0);
+    this.storage.solidCounts[0] = 0;
+    this.storage.states[0] = CHUNK_DENSE;
+    this.hasLiquidVoxels = false;
+  }
+
+  inBounds(x: number, y: number, z: number): boolean {
+    return x >= 0 && x < this.width && y >= 0 && y < this.height && z >= 0 && z < this.depth;
+  }
+
+  setVoxel(x: number, y: number, z: number, material: MaterialId, shade: number): void {
+    const idx = this.storage.localIndexForVoxel(x, y, z);
+    const prev = this.cellsBuf[idx] ?? 0;
+    if (prev === 0 && material !== MaterialId.Empty) {
+      this.storage.solidCounts[0] = (this.storage.solidCounts[0] ?? 0) + 1;
+    } else if (prev !== 0 && material === MaterialId.Empty) {
+      this.storage.solidCounts[0] = Math.max(0, (this.storage.solidCounts[0] ?? 0) - 1);
+    }
+    this.cellsBuf[idx] = material;
+    this.shadesBuf[idx] = shade;
+    if (material === MaterialId.Water) {
+      this.hasLiquidVoxels = true;
+    }
+  }
+
+  getCell(x: number, y: number, z: number): MaterialId {
+    if (!this.inBounds(x, y, z)) return MaterialId.Empty;
+    return (this.cellsBuf[this.storage.localIndexForVoxel(x, y, z)] ??
+      MaterialId.Empty) as MaterialId;
+  }
+
+  getShade(x: number, y: number, z: number): number {
+    if (!this.inBounds(x, y, z)) return 0;
+    return this.shadesBuf[this.storage.localIndexForVoxel(x, y, z)] ?? 0;
+  }
+
+  inChunkBounds(cx: number, cy: number, cz: number): boolean {
+    return cx === 0 && cy === 0 && cz === 0;
+  }
+
+  isChunkEmpty(cx: number, cy: number, cz: number): boolean {
+    if (cx !== 0 || cy !== 0 || cz !== 0) return true;
+    return (this.storage.solidCounts[0] ?? 0) === 0;
+  }
+
+  isChunkUniformOpaque(_cx: number, _cy: number, _cz: number): boolean {
+    return false;
+  }
+}
+
 /**
  * 3D Three.js overlay for the tracked skid-steer loader:
  * - Articulated yellow chassis & ROPS safety cab
@@ -67,10 +181,16 @@ type Part = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
  */
 export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
   private readonly loader: SkidSteer;
-  private readonly material = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.78,
-  });
+  private readonly material: THREE.MeshStandardMaterial;
+  private readonly vehicleUniforms: VehicleShaderUniforms;
+  private readonly beaconGlowMaterial: THREE.SpriteMaterial;
+  private readonly beaconGlowSprite: THREE.Sprite;
+  private readonly contactShadow: {
+    mesh: THREE.Mesh;
+    geometry: THREE.PlaneGeometry;
+    material: THREE.MeshBasicMaterial;
+  };
+  private dirtAmount = 0.1;
   private readonly cargoMaterial = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     roughness: 0.94,
@@ -93,11 +213,10 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
 
   private readonly cargoMatrices = new Float32Array(SKID_STEER_BUCKET_CAPACITY * 16);
   private readonly cargoColors = new Float32Array(SKID_STEER_BUCKET_CAPACITY * 3);
-  private readonly cargoWorld = new VoxelWorld(
+  private readonly cargoWorld = new CargoMeshWorld(
     SKID_STEER_CARGO_GRID_X,
     CARGO_SMOOTH_GRID_Y,
     SKID_STEER_CARGO_GRID_Z,
-    1,
     CARGO_SMOOTH_CHUNK_SIZE,
   );
   private readonly cargoScratch = new ChunkMeshScratch(16);
@@ -105,12 +224,26 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
   private smoothCargoNormAttr: THREE.BufferAttribute;
   private smoothCargoColAttr: THREE.BufferAttribute;
   private smoothCargoRoughAttr: THREE.BufferAttribute;
+  private smoothCargoMetaAttr: THREE.BufferAttribute;
   private smoothCargoIdxAttr: THREE.BufferAttribute;
   private smoothCargoVertCap = INITIAL_SMOOTH_CARGO_VERTS;
   private smoothCargoIdxCap = INITIAL_SMOOTH_CARGO_INDICES;
   private terrainStyle: TerrainStyle = "smooth";
   private lastCargoRevision = -1;
   private lastSmoothCargoRevision = -1;
+  private lastLeftScroll = Number.NaN;
+  private lastRightScroll = Number.NaN;
+  private lastChassisX = Number.NaN;
+  private lastChassisY = Number.NaN;
+  private lastChassisZ = Number.NaN;
+  private lastChassisQx = Number.NaN;
+  private lastChassisQy = Number.NaN;
+  private lastChassisQz = Number.NaN;
+  private lastChassisQw = Number.NaN;
+  private lastBoomAngle = Number.NaN;
+  private lastBucketAngle = Number.NaN;
+  private lastHingeX = Number.NaN;
+  private lastHingeY = Number.NaN;
 
   private readonly tmpFrom = new THREE.Vector3();
   private readonly tmpTo = new THREE.Vector3();
@@ -125,8 +258,34 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
 
   constructor(loader: SkidSteer) {
     this.loader = loader;
+    const matBundle = createVehicleMaterial();
+    this.material = matBundle.material;
+    this.vehicleUniforms = matBundle.uniforms;
 
     this.chassis = this.part(skidSteerChassisGeometry());
+    this.contactShadow = createContactShadowMesh(
+      SKID_STEER_TRACK_LENGTH * 1.56,
+      SKID_STEER_TRACK_GAUGE * 1.55,
+      0.54,
+    );
+    this.contactShadow.mesh.position.set(0, -SKID_STEER_RIDE_HEIGHT + 0.35, 0);
+    this.chassis.add(this.contactShadow.mesh);
+
+    this.beaconGlowMaterial = new THREE.SpriteMaterial({
+      map: getSharedBeaconGlowTexture(),
+      color: 0xff9b28,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.beaconGlowSprite = new THREE.Sprite(this.beaconGlowMaterial);
+    this.beaconGlowSprite.name = "skidsteer-beacon-glow";
+    this.beaconGlowSprite.position.set(-6.5, 35.2, 0);
+    this.beaconGlowSprite.scale.set(10, 10, 1);
+    this.beaconGlowSprite.renderOrder = 3;
+    this.chassis.add(this.beaconGlowSprite);
+
     this.boom = this.part(skidSteerBoomGeometry());
     this.boom.position.set(SKID_STEER_BOOM_PIVOT_X, SKID_STEER_BOOM_PIVOT_Y, 0);
     this.chassis.add(this.boom);
@@ -169,11 +328,18 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
       new Float32Array(this.smoothCargoVertCap).fill(0.91),
       1,
     );
+    const initialMeta = new Float32Array(this.smoothCargoVertCap * 4);
+    for (let i = 0; i < this.smoothCargoVertCap; i += 1) {
+      initialMeta[i * 4] = MaterialId.Earth;
+      initialMeta[i * 4 + 1] = 1;
+    }
+    this.smoothCargoMetaAttr = createDynamicAttribute(initialMeta, 4);
     this.smoothCargoIdxAttr = createDynamicAttribute(new Uint32Array(this.smoothCargoIdxCap), 1);
     smoothGeo.setAttribute("position", this.smoothCargoPosAttr);
     smoothGeo.setAttribute("normal", this.smoothCargoNormAttr);
     smoothGeo.setAttribute("color", this.smoothCargoColAttr);
     smoothGeo.setAttribute("aRoughness", this.smoothCargoRoughAttr);
+    smoothGeo.setAttribute("aTerrainMeta", this.smoothCargoMetaAttr);
     smoothGeo.setIndex(this.smoothCargoIdxAttr);
     smoothGeo.setDrawRange(0, 0);
     this.smoothCargoMesh = new THREE.Mesh(smoothGeo, this.smoothCargoMaterial);
@@ -193,6 +359,7 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
     const cleatGeom = skidSteerCleatGeometry();
     this.resources.add(cleatGeom);
     this.trackCleats = new THREE.InstancedMesh(cleatGeom, this.material, CLEATS_PER_TRACK * 2);
+    this.trackCleats.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.trackCleats.castShadow = true;
     this.trackCleats.receiveShadow = true;
     this.chassis.add(this.trackCleats);
@@ -200,17 +367,17 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
     const barrelGeom = skidSteerCylinderBarrelGeometry();
     const rodGeom = skidSteerCylinderRodGeometry();
     this.liftBarrels = [this.part(barrelGeom), this.part(barrelGeom)];
-    this.liftRods = [this.part(rodGeom), this.part(rodGeom)];
-    this.tiltRods = [this.part(rodGeom), this.part(rodGeom)];
+    this.liftRods = [this.part(rodGeom, false), this.part(rodGeom, false)];
+    this.tiltRods = [this.part(rodGeom, false), this.part(rodGeom, false)];
     this.chassis.add(...this.liftBarrels, ...this.liftRods, ...this.tiltRods);
 
     this.update();
   }
 
-  private part(geometry: THREE.BufferGeometry): Part {
+  private part(geometry: THREE.BufferGeometry, castShadow = true): Part {
     this.resources.add(geometry);
     const mesh = new THREE.Mesh(geometry, this.material);
-    mesh.castShadow = true;
+    mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
     return mesh;
   }
@@ -229,81 +396,157 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
     this.syncCargoVisibility();
   }
 
-  update(): void {
+  update(_world?: VoxelWorld, _alpha = 1, elapsedSeconds = 0): void {
     if (this.disposed) {
       return;
     }
     const { chassis: body, bucket: b } = this.loader;
-    this.chassis.position.set(body.x, body.y, body.z);
-    this.chassis.quaternion.set(body.qx, body.qy, body.qz, body.qw).normalize();
 
-    // Articulate boom around rear pivot & bucket at the live boom tip hinge.
-    this.boom.rotation.set(0, 0, b.boomAngle);
-    this.bucket.position.set(b.hingeLocalX, b.hingeLocalY, 0);
-    this.bucket.rotation.set(0, 0, b.bucketAngle);
+    // Pulse amber roof beacon and update dynamic mud/sand/snow dirt accumulation.
+    const beaconPulse = 0.5 + 0.5 * Math.sin(elapsedSeconds * 6.4 + 1.1);
+    this.vehicleUniforms.uBeaconPulse.value = beaconPulse;
+    this.beaconGlowMaterial.opacity = 0.2 + beaconPulse * 0.48;
+    const glowScale = 8.5 + beaconPulse * 4.5;
+    this.beaconGlowSprite.scale.set(glowScale, glowScale, 1);
 
-    // Pose telescoping hydraulic lift cylinders & bucket curl rods.
-    const cosBoom = Math.cos(b.boomAngle);
-    const sinBoom = Math.sin(b.boomAngle);
-    const cosBuck = Math.cos(b.bucketAngle);
-    const sinBuck = Math.sin(b.bucketAngle);
-    const pinArmDist = SKID_STEER_BOOM_LENGTH * 0.52;
-    const armPinX = SKID_STEER_BOOM_PIVOT_X + cosBoom * pinArmDist + sinBoom * 0.8;
-    const armPinY = SKID_STEER_BOOM_PIVOT_Y + sinBoom * pinArmDist - cosBoom * 0.8;
-
-    const tiltBaseDist = SKID_STEER_BOOM_LENGTH * 0.78;
-    const tiltBaseX = SKID_STEER_BOOM_PIVOT_X + cosBoom * tiltBaseDist - sinBoom * 1.4;
-    const tiltBaseY = SKID_STEER_BOOM_PIVOT_Y + sinBoom * tiltBaseDist + cosBoom * 1.4;
-    const tiltTipX = b.hingeLocalX - sinBuck * 6.2;
-    const tiltTipY = b.hingeLocalY + cosBuck * 6.2;
-
-    for (let s = 0; s < 2; s += 1) {
-      const side = s === 0 ? -1 : 1;
-      const zLift = side * 12.8;
-      this.tmpFrom.set(SKID_STEER_BOOM_PIVOT_X + 2, 1.5, zLift);
-      this.tmpTo.set(armPinX, armPinY, zLift);
-      this.tmpDir.subVectors(this.tmpTo, this.tmpFrom);
-      const span = this.tmpDir.length();
-      const barrelLen = Math.min(span * 0.68, 16);
-      if (span > 1e-4) {
-        this.tmpMid.copy(this.tmpFrom).addScaledVector(this.tmpDir, barrelLen / span);
-        const barrel = this.liftBarrels[s];
-        const rod = this.liftRods[s];
-        if (barrel && rod) {
-          this.alignLink(barrel, this.tmpFrom, this.tmpMid);
-          this.alignLink(rod, this.tmpMid, this.tmpTo);
+    if (Math.abs(this.loader.speed) > 0.5 || b.cargoCount > 0) {
+      let dirtTint: readonly [number, number, number] | null = null;
+      for (let i = 0; i < this.loader.tracks.length; i += 1) {
+        const tr = this.loader.tracks[i];
+        if (!tr) continue;
+        const tint = dirtTintForMaterial(tr.material);
+        if (tint) {
+          dirtTint = tint;
+          break;
         }
       }
+      if (dirtTint) {
+        this.dirtAmount = Math.min(0.88, this.dirtAmount + 0.005);
+        this.vehicleUniforms.uDirtColor.value.lerp(
+          this.tmpDir.set(dirtTint[0], dirtTint[1], dirtTint[2]),
+          0.06,
+        );
+      }
+    }
+    this.vehicleUniforms.uDirtAmount.value = this.dirtAmount;
 
-      const zTilt = side * 7.2;
-      this.tmpFrom.set(tiltBaseX, tiltBaseY, zTilt);
-      this.tmpTo.set(tiltTipX, tiltTipY, zTilt);
-      const tiltRod = this.tiltRods[s];
-      if (tiltRod) {
-        this.alignLink(tiltRod, this.tmpFrom, this.tmpTo);
+    if (
+      body.x !== this.lastChassisX ||
+      body.y !== this.lastChassisY ||
+      body.z !== this.lastChassisZ ||
+      body.qx !== this.lastChassisQx ||
+      body.qy !== this.lastChassisQy ||
+      body.qz !== this.lastChassisQz ||
+      body.qw !== this.lastChassisQw
+    ) {
+      this.lastChassisX = body.x;
+      this.lastChassisY = body.y;
+      this.lastChassisZ = body.z;
+      this.lastChassisQx = body.qx;
+      this.lastChassisQy = body.qy;
+      this.lastChassisQz = body.qz;
+      this.lastChassisQw = body.qw;
+      this.chassis.position.set(body.x, body.y, body.z);
+      this.chassis.quaternion.set(body.qx, body.qy, body.qz, body.qw).normalize();
+    }
+
+    if (
+      b.boomAngle !== this.lastBoomAngle ||
+      b.bucketAngle !== this.lastBucketAngle ||
+      b.hingeLocalX !== this.lastHingeX ||
+      b.hingeLocalY !== this.lastHingeY
+    ) {
+      this.lastBoomAngle = b.boomAngle;
+      this.lastBucketAngle = b.bucketAngle;
+      this.lastHingeX = b.hingeLocalX;
+      this.lastHingeY = b.hingeLocalY;
+
+      // Articulate boom around rear pivot & bucket at the live boom tip hinge.
+      this.boom.rotation.set(0, 0, b.boomAngle);
+      this.bucket.position.set(b.hingeLocalX, b.hingeLocalY, 0);
+      this.bucket.rotation.set(0, 0, b.bucketAngle);
+
+      // Pose telescoping hydraulic lift cylinders & bucket curl rods.
+      const cosBoom = Math.cos(b.boomAngle);
+      const sinBoom = Math.sin(b.boomAngle);
+      const cosBuck = Math.cos(b.bucketAngle);
+      const sinBuck = Math.sin(b.bucketAngle);
+      const pinArmDist = SKID_STEER_BOOM_LENGTH * 0.52;
+      const armPinX = SKID_STEER_BOOM_PIVOT_X + cosBoom * pinArmDist + sinBoom * 0.8;
+      const armPinY = SKID_STEER_BOOM_PIVOT_Y + sinBoom * pinArmDist - cosBoom * 0.8;
+
+      const tiltBaseDist = SKID_STEER_BOOM_LENGTH * 0.78;
+      const tiltBaseX = SKID_STEER_BOOM_PIVOT_X + cosBoom * tiltBaseDist - sinBoom * 1.4;
+      const tiltBaseY = SKID_STEER_BOOM_PIVOT_Y + sinBoom * tiltBaseDist + cosBoom * 1.4;
+      const tiltTipX = b.hingeLocalX - sinBuck * 6.2;
+      const tiltTipY = b.hingeLocalY + cosBuck * 6.2;
+
+      for (let s = 0; s < 2; s += 1) {
+        const side = s === 0 ? -1 : 1;
+        const zLift = side * 12.8;
+        this.tmpFrom.set(SKID_STEER_BOOM_PIVOT_X + 2, 1.5, zLift);
+        this.tmpTo.set(armPinX, armPinY, zLift);
+        this.tmpDir.subVectors(this.tmpTo, this.tmpFrom);
+        const span = this.tmpDir.length();
+        const barrelLen = Math.min(span * 0.68, 16);
+        if (span > 1e-4) {
+          this.tmpMid.copy(this.tmpFrom).addScaledVector(this.tmpDir, barrelLen / span);
+          const barrel = this.liftBarrels[s];
+          const rod = this.liftRods[s];
+          if (barrel && rod) {
+            this.alignLink(barrel, this.tmpFrom, this.tmpMid);
+            this.alignLink(rod, this.tmpMid, this.tmpTo);
+          }
+        }
+
+        const zTilt = side * 7.2;
+        this.tmpFrom.set(tiltBaseX, tiltBaseY, zTilt);
+        this.tmpTo.set(tiltTipX, tiltTipY, zTilt);
+        const tiltRod = this.tiltRods[s];
+        if (tiltRod) {
+          this.alignLink(tiltRod, this.tmpFrom, this.tmpTo);
+        }
       }
     }
 
-    // Update animated rubber track grouser cleats along both belt oval loops.
-    this.updateTrackBelt(0, -TRACK_HALF_GAUGE, this.loader.leftTrackScroll);
-    this.updateTrackBelt(CLEATS_PER_TRACK, TRACK_HALF_GAUGE, this.loader.rightTrackScroll);
-    this.trackCleats.instanceMatrix.needsUpdate = true;
-
-    // Sync scooped cargo inside the bucket only when cargo actually changes.
-    if (this.lastCargoRevision !== this.loader.cargoRevision) {
-      this.syncCargoVoxels();
+    // Update animated rubber track grouser cleats only when track scroll changed.
+    const leftScroll = this.loader.leftTrackScroll;
+    const rightScroll = this.loader.rightTrackScroll;
+    const leftChanged = leftScroll !== this.lastLeftScroll;
+    const rightChanged = rightScroll !== this.lastRightScroll;
+    if (leftChanged || rightChanged) {
+      if (leftChanged) {
+        this.lastLeftScroll = leftScroll;
+        this.updateTrackBelt(0, -TRACK_HALF_GAUGE, leftScroll);
+      }
+      if (rightChanged) {
+        this.lastRightScroll = rightScroll;
+        this.updateTrackBelt(CLEATS_PER_TRACK, TRACK_HALF_GAUGE, rightScroll);
+      }
+      this.trackCleats.instanceMatrix.needsUpdate = true;
     }
-    if (
-      this.terrainStyle === "smooth" &&
-      this.lastSmoothCargoRevision !== this.loader.cargoRevision
-    ) {
-      this.syncSmoothCargoMesh();
+
+    // Sync scooped cargo inside the bucket only for the active terrain style when cargo changes.
+    const cargoCount = Math.min(b.cargoCount, SKID_STEER_BUCKET_CAPACITY);
+    if (this.terrainStyle === "blocky") {
+      if (this.lastCargoRevision !== this.loader.cargoRevision) {
+        this.syncCargoVoxels();
+      }
+    } else {
+      this.cargoVoxels.count = cargoCount;
+      this.cargoVoxels.visible = false;
+      if (this.lastSmoothCargoRevision !== this.loader.cargoRevision) {
+        this.syncSmoothCargoMesh();
+      }
     }
   }
 
   private syncCargoVisibility(): void {
     const hasCargo = Math.min(this.loader.bucket.cargoCount, SKID_STEER_BUCKET_CAPACITY) > 0;
     const isSmooth = this.terrainStyle === "smooth";
+    if (!isSmooth && this.lastCargoRevision !== this.loader.cargoRevision) {
+      this.syncCargoVoxels();
+    }
     this.cargoVoxels.visible = hasCargo && !isSmooth;
     if (isSmooth && hasCargo && this.lastSmoothCargoRevision !== this.loader.cargoRevision) {
       this.syncSmoothCargoMesh();
@@ -395,8 +638,7 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
       const gz = cellZ[i] ?? 0;
       if (!cw.inBounds(gx, gy, gz)) continue;
       const mat = (materials[i] ?? MaterialId.Earth) as MaterialId;
-      cw.set(gx, gy, gz, mat);
-      cw.setShade(gx, gy, gz, shades[i] ?? 0);
+      cw.setVoxel(gx, gy, gz, mat, shades[i] ?? 0);
     }
 
     meshSmoothVoxelChunk(cw, 0, 0, 0, this.cargoScratch, DEFAULT_MATERIAL_PALETTE);
@@ -434,11 +676,18 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
         new Float32Array(this.smoothCargoVertCap).fill(0.91),
         1,
       );
+      const nextMeta = new Float32Array(this.smoothCargoVertCap * 4);
+      for (let i = 0; i < this.smoothCargoVertCap; i += 1) {
+        nextMeta[i * 4] = MaterialId.Earth;
+        nextMeta[i * 4 + 1] = 1;
+      }
+      this.smoothCargoMetaAttr = createDynamicAttribute(nextMeta, 4);
       this.smoothCargoIdxAttr = createDynamicAttribute(new Uint32Array(this.smoothCargoIdxCap), 1);
       nextGeo.setAttribute("position", this.smoothCargoPosAttr);
       nextGeo.setAttribute("normal", this.smoothCargoNormAttr);
       nextGeo.setAttribute("color", this.smoothCargoColAttr);
       nextGeo.setAttribute("aRoughness", this.smoothCargoRoughAttr);
+      nextGeo.setAttribute("aTerrainMeta", this.smoothCargoMetaAttr);
       nextGeo.setIndex(this.smoothCargoIdxAttr);
       this.smoothCargoMesh.geometry = nextGeo;
       oldGeo.dispose();
@@ -449,6 +698,9 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
     uploadAttributeRange(this.smoothCargoColAttr, layer.colors, vertCount * 3);
     if (layer.roughness) {
       uploadAttributeRange(this.smoothCargoRoughAttr, layer.roughness, vertCount);
+    }
+    if (layer.terrainMeta) {
+      uploadAttributeRange(this.smoothCargoMetaAttr, layer.terrainMeta, vertCount * 4);
     }
     uploadAttributeRange(this.smoothCargoIdxAttr, layer.indices, idxCount);
     this.smoothCargoMesh.geometry.setDrawRange(0, idxCount);
@@ -470,6 +722,9 @@ export class SkidSteerMeshOverlay implements VoxelSceneOverlay {
       geometry.dispose();
     }
     this.resources.clear();
+    this.beaconGlowMaterial.dispose();
+    this.contactShadow.geometry.dispose();
+    this.contactShadow.material.dispose();
     this.material.dispose();
     this.cargoMaterial.dispose();
   }

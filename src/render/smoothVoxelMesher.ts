@@ -1,9 +1,8 @@
 import { MaterialId } from "../sim/materials.ts";
 import { CHUNK_EMPTY, CHUNK_UNIFORM } from "../sim/voxelStorage.ts";
-import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
 import type { ChunkMeshScratch, LayerMeshBuffer } from "./voxelMeshBuffers.ts";
-import type { MeshChunkOptions } from "./voxelMesher.ts";
+import type { MeshChunkOptions, MeshWorld } from "./voxelMesher.ts";
 
 const PAD = 2;
 const POSITION_SMOOTH_PASSES = 4;
@@ -16,6 +15,72 @@ const COARSE_NORMAL_NEIGHBOR_MIN_DOT = 0.48;
 const SPLIT_NORMAL_REUSE_DOT = 0.999;
 const WATER_UV_SCALE = 0.125;
 const MIXED_MATERIAL = 255;
+const ORGANIC_SOIL_MATERIAL = 254;
+const COLOR_SMOOTH_PASSES = 3;
+
+/**
+ * Natural earthy/granular soil materials that blend organically across sculpted terrain surfaces
+ * instead of showing harsh individual 1-voxel grid seams when dug up or mixed together.
+ */
+function isBlendableSoilMaterial(mat: number): boolean {
+  return (
+    mat === MaterialId.Grass ||
+    mat === MaterialId.Earth ||
+    mat === MaterialId.Clay ||
+    mat === MaterialId.Sand ||
+    mat === MaterialId.Snow ||
+    mat === MaterialId.PackedSnow
+  );
+}
+
+function isNonMasonrySoil(mat: number): boolean {
+  return (
+    mat === MaterialId.Grass ||
+    mat === MaterialId.Sand ||
+    mat === MaterialId.Snow ||
+    mat === MaterialId.PackedSnow
+  );
+}
+
+const NON_MASONRY_SOIL_LUT = new Uint8Array(256);
+NON_MASONRY_SOIL_LUT[MaterialId.Grass] = 1;
+NON_MASONRY_SOIL_LUT[MaterialId.Sand] = 1;
+NON_MASONRY_SOIL_LUT[MaterialId.Snow] = 1;
+NON_MASONRY_SOIL_LUT[MaterialId.PackedSnow] = 1;
+
+/**
+ * Check within the `PAD = 2` horizontal neighborhood `[gx-1..gx+2] x [gy+minYOff..gy+1] x [gz-1..gz+2]`
+ * whether non-masonry organic soil (Grass, Sand, Snow, PackedSnow) is mixed into the same layer.
+ * Distinguishes organic dug Clay+Earth+Grass berms from freestanding Clay+Earth masonry brick walls.
+ */
+function hasNearbyNonMasonrySoil(
+  world: MeshWorld,
+  gx: number,
+  gy: number,
+  gz: number,
+  minYOff: number,
+): boolean {
+  const storage = world.storage;
+  const maxX = world.width - 1;
+  const maxY = world.height - 1;
+  const maxZ = world.depth - 1;
+  const x0 = Math.max(0, gx - 1);
+  const x1 = Math.min(maxX, gx + 2);
+  const y0 = Math.max(0, gy + minYOff);
+  const y1 = Math.min(maxY, gy + 1);
+  const z0 = Math.max(0, gz - 1);
+  const z1 = Math.min(maxZ, gz + 2);
+  for (let y = y0; y <= y1; y += 1) {
+    for (let z = z0; z <= z1; z += 1) {
+      for (let x = x0; x <= x1; x += 1) {
+        if (isNonMasonrySoil(storage.getCellUnchecked(x, y, z))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * 12 cube edges of a `2x2x2` dual cell with corner index `bit = (dy << 2) | (dz << 1) | dx`.
@@ -125,6 +190,10 @@ const STENCIL_OZ = new Float32Array(64);
 const STENCIL_AO_W = new Float32Array(64);
 /** Precomputed AO contribution for exact `+Y` normal `(0, 1, 0)` (zero for `sy < 2`). */
 const STENCIL_UP_AO = new Float32Array(64);
+/** Precomputed shoreline AO contribution for water exact `+Y` normal `(0, 1, 0)` (`dot > 0.12`). */
+const STENCIL_WATER_UP_AO = new Float32Array(64);
+/** Sum of `STENCIL_WY` across a fully occupied 4x4 Y-slice (`-64 * GAUSS_DW[sy]`). */
+const FULL_SLICE_WY = [64, 192, -192, -64] as const;
 let TOTAL_HEMISPHERE_AO_WEIGHT = 0;
 
 {
@@ -161,6 +230,9 @@ let TOTAL_HEMISPHERE_AO_WEIGHT = 0;
           TOTAL_HEMISPHERE_AO_WEIGHT += oyNorm * aoW;
           if (oyNorm > 0.24) {
             STENCIL_UP_AO[idx] = (oyNorm - 0.1) * aoW;
+          }
+          if (oyNorm > 0.12) {
+            STENCIL_WATER_UP_AO[idx] = oyNorm * aoW;
           }
         }
         idx += 1;
@@ -488,8 +560,13 @@ function isFlatOrBoundingCreaseNeighbor(
   tanAxis: 0 | 1 | 2,
   tanDir: -1 | 1,
 ): boolean {
-  const [tdx, tdy, tdz] = axisVec(tanAxis, tanDir);
-  const nbMask = readDualOpaqueMask(occ, occPlane, px, ox + tdx, oy + tdy, oz + tdz);
+  const tdx = tanAxis === 0 ? tanDir : 0;
+  const tdy = tanAxis === 1 ? tanDir : 0;
+  const tdz = tanAxis === 2 ? tanDir : 0;
+  const nbx = ox + tdx;
+  const nby = oy + tdy;
+  const nbz = oz + tdz;
+  const nbMask = readDualOpaqueMask(occ, occPlane, px, nbx, nby, nbz);
   if (nbMask === mask) {
     return true;
   }
@@ -497,20 +574,30 @@ function isFlatOrBoundingCreaseNeighbor(
   // Its perpendicular flat-wall neighbor lies at `(-flatDesc.sign along flatDesc.axis) + (tanDir along tanAxis)`.
   const convexWallMask = flatFaceMask(tanAxis, tanDir);
   if (nbMask === (mask & convexWallMask)) {
-    const [ndX, ndY, ndZ] = axisVec(flatDesc.axis, -flatDesc.sign);
     return (
-      readDualOpaqueMask(occ, occPlane, px, ox + tdx + ndX, oy + tdy + ndY, oz + tdz + ndZ) ===
-      convexWallMask
+      readDualOpaqueMask(
+        occ,
+        occPlane,
+        px,
+        nbx - flatDesc.nx,
+        nby - flatDesc.ny,
+        nbz - flatDesc.nz,
+      ) === convexWallMask
     );
   }
   // Concave bounding edge: wall plane faces `-tanDir` along `tanAxis`, meeting `flatDesc` at 90°.
   // Its perpendicular flat-wall neighbor lies at `(+flatDesc.sign along flatDesc.axis) + (tanDir along tanAxis)`.
   const concaveWallMask = flatFaceMask(tanAxis, -tanDir as -1 | 1);
   if (nbMask === (mask | concaveWallMask)) {
-    const [ndX, ndY, ndZ] = axisVec(flatDesc.axis, flatDesc.sign);
     return (
-      readDualOpaqueMask(occ, occPlane, px, ox + tdx + ndX, oy + tdy + ndY, oz + tdz + ndZ) ===
-      concaveWallMask
+      readDualOpaqueMask(
+        occ,
+        occPlane,
+        px,
+        nbx + flatDesc.nx,
+        nby + flatDesc.ny,
+        nbz + flatDesc.nz,
+      ) === concaveWallMask
     );
   }
   return false;
@@ -595,8 +682,6 @@ function isPlanarFaceOnBoundary(
  */
 export class SmoothMeshWorkspace {
   occ: Uint8Array = new Uint8Array(0);
-  paddedMat: Uint8Array = new Uint8Array(0);
-  paddedShade: Uint8Array = new Uint8Array(0);
   sliceClassMask: Uint8Array = new Uint8Array(0);
   cellToVert: Int32Array = new Int32Array(0);
   activeCellIndices: Int32Array = new Int32Array(0);
@@ -605,12 +690,16 @@ export class SmoothMeshWorkspace {
   activeDz: Uint16Array = new Uint16Array(0);
   activeMasks: Uint8Array = new Uint8Array(0);
   activeSharp: Uint8Array = new Uint8Array(0);
+  activeOrganicSoil: Uint8Array = new Uint8Array(0);
   activeFlagA: Uint8Array = new Uint8Array(0);
   activeFlagB: Uint8Array = new Uint8Array(0);
   activeNeighbors: Int32Array = new Int32Array(0);
   dualUniformMat: Uint8Array = new Uint8Array(0);
+  dualRepMat: Uint8Array = new Uint8Array(0);
   baseSlotClaimed: Uint8Array = new Uint8Array(0);
   baseSlotMat: Uint8Array = new Uint8Array(0);
+  hasNonMasonrySoilInHalo = false;
+  hasLiquidInHalo = false;
   splitHead: Int32Array = new Int32Array(0);
   splitNext: Int32Array = new Int32Array(0);
   splitMat: Uint8Array = new Uint8Array(0);
@@ -626,6 +715,10 @@ export class SmoothMeshWorkspace {
   pingNorm: Float32Array = new Float32Array(0);
   baseAo: Float32Array = new Float32Array(0);
   pingAo: Float32Array = new Float32Array(0);
+  baseCol: Float32Array = new Float32Array(0);
+  pingCol: Float32Array = new Float32Array(0);
+  baseRough: Float32Array = new Float32Array(0);
+  pingRough: Float32Array = new Float32Array(0);
   private gridCapacity = 0;
   private activeCapacity = 0;
   private quadCapacity = 0;
@@ -634,8 +727,6 @@ export class SmoothMeshWorkspace {
   ensureGrid(occVolume: number, dualVolume: number, py: number): void {
     if (this.occ.length < occVolume) {
       this.occ = new Uint8Array(occVolume);
-      this.paddedMat = new Uint8Array(occVolume);
-      this.paddedShade = new Uint8Array(occVolume);
     }
     if (this.sliceClassMask.length < py) {
       this.sliceClassMask = new Uint8Array(py);
@@ -678,10 +769,12 @@ export class SmoothMeshWorkspace {
     nextSharp.set(this.activeSharp);
     this.activeSharp = nextSharp;
 
+    this.activeOrganicSoil = new Uint8Array(nextCap);
     this.activeFlagA = new Uint8Array(nextCap);
     this.activeFlagB = new Uint8Array(nextCap);
     this.activeNeighbors = new Int32Array(nextCap * 6);
     this.dualUniformMat = new Uint8Array(nextCap);
+    this.dualRepMat = new Uint8Array(nextCap);
     this.baseSlotClaimed = new Uint8Array(nextCap);
     this.baseSlotMat = new Uint8Array(nextCap);
     this.splitHead = new Int32Array(nextCap).fill(-1);
@@ -695,6 +788,10 @@ export class SmoothMeshWorkspace {
     this.pingNorm = new Float32Array(nextCap * 3);
     this.baseAo = new Float32Array(nextCap);
     this.pingAo = new Float32Array(nextCap);
+    this.baseCol = new Float32Array(nextCap * 3);
+    this.pingCol = new Float32Array(nextCap * 3);
+    this.baseRough = new Float32Array(nextCap);
+    this.pingRough = new Float32Array(nextCap);
 
     this.activeCapacity = nextCap;
   }
@@ -788,7 +885,7 @@ function getWorkspace(scratch: ChunkMeshScratch): SmoothMeshWorkspace {
  * O(1) handling for empty and uniform neighbor chunks.
  */
 function fillPaddedOccupancy(
-  world: VoxelWorld,
+  world: MeshWorld,
   palette: MaterialRenderPalette,
   minX: number,
   maxX: number,
@@ -796,14 +893,13 @@ function fillPaddedOccupancy(
   maxY: number,
   minZ: number,
   maxZ: number,
-  occ: Uint8Array,
-  paddedMat: Uint8Array,
-  paddedShade: Uint8Array,
-  sliceClassMask: Uint8Array,
+  ws: SmoothMeshWorkspace,
   px: number,
   py: number,
   pz: number,
 ): void {
+  const occ = ws.occ;
+  const sliceClassMask = ws.sliceClassMask;
   const occPlane = px * pz;
   const occVol = occPlane * py;
   occ.fill(0, 0, occVol);
@@ -820,6 +916,9 @@ function fillPaddedOccupancy(
   const cs = storage.chunkSize;
   const chunkArea = storage.chunkArea;
   const classLut = palette.classLut;
+  const allNonEmptyOpaque = !world.hasLiquidVoxels && palette === DEFAULT_MATERIAL_PALETTE;
+  let hasNonMasonrySoil = false;
+  let hasLiquid = false;
 
   // Mark air class bit (bit 0) on any Y-slice that extends outside world bounds.
   const outOfWorldXZ = originX < 0 || endX > width || originZ < 0 || endZ > depth;
@@ -840,7 +939,6 @@ function fillPaddedOccupancy(
   const states = storage.states;
   const uniformMaterials = storage.uniformMaterials;
   const cellsArr = storage.cells;
-  const shadesArr = storage.shades;
 
   for (let ncy = cMinY; ncy <= cMaxY; ncy += 1) {
     const cY0 = ncy * cs;
@@ -873,7 +971,13 @@ function fillPaddedOccupancy(
 
         if (state === CHUNK_UNIFORM) {
           const mat = uniformMaterials[cIdx] ?? MaterialId.Empty;
+          if (!hasNonMasonrySoil && NON_MASONRY_SOIL_LUT[mat] !== 0) {
+            hasNonMasonrySoil = true;
+          }
           const cls = classLut[mat] ?? 0;
+          if (cls === 2) {
+            hasLiquid = true;
+          }
           const bit = 1 << cls;
           if (cls === 0) {
             for (let wy = yStart; wy < yEnd; wy += 1) {
@@ -890,13 +994,7 @@ function fillPaddedOccupancy(
             const yOff = ly * occPlane;
             for (let wz = zStart; wz < zEnd; wz += 1) {
               const rowOff = yOff + (wz - originZ) * px;
-              const start = rowOff + lxStart;
-              const end = rowOff + lxEnd;
-              occ.fill(cls, start, end);
-              if (cls === 1) {
-                paddedMat.fill(mat, start, end);
-                paddedShade.fill(0, start, end);
-              }
+              occ.fill(cls, rowOff + lxStart, rowOff + lxEnd);
             }
           }
           continue;
@@ -904,39 +1002,87 @@ function fillPaddedOccupancy(
 
         const chunkCells = cellsArr[cIdx];
         if (!chunkCells) continue;
-        const chunkShades = shadesArr[cIdx];
 
-        for (let wy = yStart; wy < yEnd; wy += 1) {
-          const ly = wy - originY;
-          const yOff = ly * occPlane;
-          const srcYOff = (wy - cY0) * chunkArea;
-          let yMask = sliceClassMask[ly] ?? 0;
+        if (allNonEmptyOpaque) {
+          for (let wy = yStart; wy < yEnd; wy += 1) {
+            const ly = wy - originY;
+            const yOff = ly * occPlane;
+            const srcYOff = (wy - cY0) * chunkArea;
+            let yMask = sliceClassMask[ly] ?? 0;
 
-          for (let wz = zStart; wz < zEnd; wz += 1) {
-            const rowOff = yOff + (wz - originZ) * px - originX;
-            const srcRowOff = srcYOff + (wz - cZ0) * cs - cX0;
-            for (let wx = xStart; wx < xEnd; wx += 1) {
-              const srcIdx = srcRowOff + wx;
-              const mat = chunkCells[srcIdx] ?? MaterialId.Empty;
-              if (mat === MaterialId.Empty) {
-                yMask |= 1;
-                continue;
+            if (hasNonMasonrySoil) {
+              for (let wz = zStart; wz < zEnd; wz += 1) {
+                const rowOff = yOff + (wz - originZ) * px - originX;
+                const srcRowOff = srcYOff + (wz - cZ0) * cs - cX0;
+                for (let wx = xStart; wx < xEnd; wx += 1) {
+                  if ((chunkCells[srcRowOff + wx] as number) !== 0) {
+                    occ[rowOff + wx] = 1;
+                    yMask |= 2;
+                  } else {
+                    yMask |= 1;
+                  }
+                }
               }
-              const cls = classLut[mat] ?? 0;
-              const dstIdx = rowOff + wx;
-              occ[dstIdx] = cls;
-              if (cls === 1) {
-                paddedMat[dstIdx] = mat;
-                paddedShade[dstIdx] = chunkShades ? (chunkShades[srcIdx] ?? 0) & 3 : 0;
+            } else {
+              let foundNonMasonry = 0;
+              for (let wz = zStart; wz < zEnd; wz += 1) {
+                const rowOff = yOff + (wz - originZ) * px - originX;
+                const srcRowOff = srcYOff + (wz - cZ0) * cs - cX0;
+                for (let wx = xStart; wx < xEnd; wx += 1) {
+                  const mat = chunkCells[srcRowOff + wx] as number;
+                  if (mat !== 0) {
+                    occ[rowOff + wx] = 1;
+                    yMask |= 2;
+                    foundNonMasonry |= NON_MASONRY_SOIL_LUT[mat] as number;
+                  } else {
+                    yMask |= 1;
+                  }
+                }
               }
-              yMask |= 1 << cls;
+              if (foundNonMasonry !== 0) {
+                hasNonMasonrySoil = true;
+              }
             }
+            sliceClassMask[ly] = yMask;
           }
-          sliceClassMask[ly] = yMask;
+        } else {
+          for (let wy = yStart; wy < yEnd; wy += 1) {
+            const ly = wy - originY;
+            const yOff = ly * occPlane;
+            const srcYOff = (wy - cY0) * chunkArea;
+            let yMask = sliceClassMask[ly] ?? 0;
+            let foundNonMasonry = hasNonMasonrySoil ? 1 : 0;
+
+            for (let wz = zStart; wz < zEnd; wz += 1) {
+              const rowOff = yOff + (wz - originZ) * px - originX;
+              const srcRowOff = srcYOff + (wz - cZ0) * cs - cX0;
+              for (let wx = xStart; wx < xEnd; wx += 1) {
+                const mat = chunkCells[srcRowOff + wx] ?? MaterialId.Empty;
+                if (mat === MaterialId.Empty) {
+                  yMask |= 1;
+                  continue;
+                }
+                const cls = classLut[mat] ?? 0;
+                occ[rowOff + wx] = cls;
+                yMask |= 1 << cls;
+                foundNonMasonry |= NON_MASONRY_SOIL_LUT[mat] ?? 0;
+              }
+            }
+            if (foundNonMasonry !== 0) {
+              hasNonMasonrySoil = true;
+            }
+            if ((yMask & 0b100) !== 0) {
+              hasLiquid = true;
+            }
+            sliceClassMask[ly] = yMask;
+          }
         }
       }
     }
   }
+
+  ws.hasNonMasonrySoilInHalo = hasNonMasonrySoil;
+  ws.hasLiquidInHalo = hasLiquid;
 }
 
 /**
@@ -1079,27 +1225,23 @@ function emitSmoothQuad(
 }
 
 /**
- * Compute linear RGB averaged strictly over solid corners of dual cell `(ox, oy, oz)` matching
+ * Compute linear RGB averaged strictly over solid corners of dual cell `(gx, gy, gz)` matching
  * `targetMat` (preserving subtle same-material shade variation with zero cross-material bleed).
  */
 function sampleMaterialFilteredColor(
-  paddedMat: Uint8Array,
-  paddedShade: Uint8Array,
+  world: MeshWorld,
   palette: MaterialRenderPalette,
-  occPlane: number,
-  px: number,
-  ox: number,
-  oy: number,
-  oz: number,
+  gx: number,
+  gy: number,
+  gz: number,
   mask: number,
   targetMat: number,
   aoFactor: number,
   colOut: Float32Array,
   destOff: number,
 ): void {
+  const storage = world.storage;
   const rgbLut = palette.linearRgbLut;
-  const y0 = oy * occPlane + oz * px + ox;
-  const y1 = y0 + occPlane;
   let cr = 0;
   let cg = 0;
   let cb = 0;
@@ -1109,11 +1251,13 @@ function sampleMaterialFilteredColor(
     if ((mask & (1 << c)) === 0) {
       continue;
     }
-    const pIdx = ((c & 4) !== 0 ? y1 : y0) + ((c & 2) !== 0 ? px : 0) + (c & 1);
-    if (paddedMat[pIdx] !== targetMat) {
+    const vx = gx + (c & 1);
+    const vy = gy + ((c >>> 2) & 1);
+    const vz = gz + ((c >>> 1) & 1);
+    if (storage.getCellUnchecked(vx, vy, vz) !== targetMat) {
       continue;
     }
-    const shade = paddedShade[pIdx] ?? 0;
+    const shade = storage.getShadeUnchecked(vx, vy, vz) & 3;
     const lutOff = palette.colorOffset(targetMat, shade);
     cr += rgbLut[lutOff] ?? 0;
     cg += rgbLut[lutOff + 1] ?? 0;
@@ -1140,13 +1284,15 @@ function sampleMaterialFilteredColor(
  * sharp 90° structural crease (top-level to keep `meshSmoothOpaqueLayer` closure-free for V8).
  */
 function resolveOpaqueCornerVertex(
+  world: MeshWorld,
   ws: SmoothMeshWorkspace,
   out: LayerMeshBuffer,
   palette: MaterialRenderPalette,
   normSrc: Float32Array,
   aoSrc: Float32Array,
-  occPlane: number,
-  px: number,
+  minX: number,
+  minY: number,
+  minZ: number,
   baseV: number,
   quadMat: number,
   useFaceNormal: boolean,
@@ -1155,7 +1301,11 @@ function resolveOpaqueCornerVertex(
   qnz: number,
 ): number {
   const uMat = ws.dualUniformMat[baseV] ?? MIXED_MATERIAL;
-  if (!useFaceNormal && uMat === quadMat) {
+  if (
+    !useFaceNormal &&
+    (uMat === quadMat ||
+      ((ws.activeOrganicSoil[baseV] ?? 0) !== 0 && isBlendableSoilMaterial(quadMat)))
+  ) {
     return baseV;
   }
 
@@ -1175,14 +1325,11 @@ function resolveOpaqueCornerVertex(
     nOut[baseOff + 2] = nz;
     if (uMat !== quadMat) {
       sampleMaterialFilteredColor(
-        ws.paddedMat,
-        ws.paddedShade,
+        world,
         palette,
-        occPlane,
-        px,
-        (ws.activeDx[baseV] ?? 0) + 1,
-        (ws.activeDy[baseV] ?? 0) + 1,
-        (ws.activeDz[baseV] ?? 0) + 1,
+        minX - 1 + (ws.activeDx[baseV] ?? 0),
+        minY - 1 + (ws.activeDy[baseV] ?? 0),
+        minZ - 1 + (ws.activeDz[baseV] ?? 0),
         ws.activeMasks[baseV] ?? 0,
         quadMat,
         aoSrc[baseV] ?? 1,
@@ -1191,6 +1338,9 @@ function resolveOpaqueCornerVertex(
       );
       if (out.roughness) {
         out.roughness[baseV] = roughnessLut[quadMat] ?? 0.91;
+      }
+      if (out.terrainMeta) {
+        out.terrainMeta[baseV * 4] = quadMat;
       }
     }
     return baseV;
@@ -1236,6 +1386,7 @@ function resolveOpaqueCornerVertex(
   const nArr = out.normals;
   const cArr = out.colors;
   const rArr = out.roughness;
+  const mArr = out.terrainMeta;
   const newOff = newV * 3;
   pArr[newOff] = pArr[baseOff] ?? 0;
   pArr[newOff + 1] = pArr[baseOff + 1] ?? 0;
@@ -1243,6 +1394,15 @@ function resolveOpaqueCornerVertex(
   nArr[newOff] = nx;
   nArr[newOff + 1] = ny;
   nArr[newOff + 2] = nz;
+
+  if (mArr) {
+    const bmOff = baseV * 4;
+    const nmOff = newV * 4;
+    mArr[nmOff] = quadMat;
+    mArr[nmOff + 1] = mArr[bmOff + 1] ?? aoSrc[baseV] ?? 1;
+    mArr[nmOff + 2] = mArr[bmOff + 2] ?? 0;
+    mArr[nmOff + 3] = mArr[bmOff + 3] ?? 0;
+  }
 
   if (uMat === quadMat) {
     cArr[newOff] = cArr[baseOff] ?? 0;
@@ -1253,14 +1413,11 @@ function resolveOpaqueCornerVertex(
     }
   } else {
     sampleMaterialFilteredColor(
-      ws.paddedMat,
-      ws.paddedShade,
+      world,
       palette,
-      occPlane,
-      px,
-      (ws.activeDx[baseV] ?? 0) + 1,
-      (ws.activeDy[baseV] ?? 0) + 1,
-      (ws.activeDz[baseV] ?? 0) + 1,
+      minX - 1 + (ws.activeDx[baseV] ?? 0),
+      minY - 1 + (ws.activeDy[baseV] ?? 0),
+      minZ - 1 + (ws.activeDz[baseV] ?? 0),
       ws.activeMasks[baseV] ?? 0,
       quadMat,
       aoSrc[baseV] ?? 1,
@@ -1288,7 +1445,7 @@ function resolveOpaqueCornerVertex(
  * smooth hemisphere AO, and crisp per-material vertex colors & PBR roughness.
  */
 function meshSmoothOpaqueLayer(
-  world: VoxelWorld,
+  world: MeshWorld,
   palette: MaterialRenderPalette,
   ws: SmoothMeshWorkspace,
   out: LayerMeshBuffer,
@@ -1321,6 +1478,7 @@ function meshSmoothOpaqueLayer(
   const occ = ws.occ;
   const sliceClassMask = ws.sliceClassMask;
   const cellToVert = ws.cellToVert;
+  const hasNonMasonrySoilInHalo = ws.hasNonMasonrySoilInHalo;
 
   // Dual grid coordinate (dx, dy, dz) in [0..spanX] x [0..spanY] x [0..spanZ]
   // corresponds to world dual cell (gx = minX - 1 + dx, gy = minY - 1 + dy, gz = minZ - 1 + dz)
@@ -1351,17 +1509,22 @@ function meshSmoothOpaqueLayer(
       const r11 = occY1 + z1Off;
       const dualRowOff = dualYOff + dz * dSpanX;
 
+      // Seed the 4 left-face bits at ox = 1 and shift rightBits -> leftBits across dx (4 reads/step).
+      let leftBits =
+        (occ[r00 + 1] === 1 ? 1 : 0) |
+        (occ[r01 + 1] === 1 ? 4 : 0) |
+        (occ[r10 + 1] === 1 ? 16 : 0) |
+        (occ[r11 + 1] === 1 ? 64 : 0);
+
       for (let dx = 0; dx < dSpanX; dx += 1) {
-        const ox = dx + 1;
-        const b0 = occ[r00 + ox] === 1 ? 1 : 0;
-        const b1 = occ[r00 + ox + 1] === 1 ? 2 : 0;
-        const b2 = occ[r01 + ox] === 1 ? 4 : 0;
-        const b3 = occ[r01 + ox + 1] === 1 ? 8 : 0;
-        const b4 = occ[r10 + ox] === 1 ? 16 : 0;
-        const b5 = occ[r10 + ox + 1] === 1 ? 32 : 0;
-        const b6 = occ[r11 + ox] === 1 ? 64 : 0;
-        const b7 = occ[r11 + ox + 1] === 1 ? 128 : 0;
-        const mask = b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7;
+        const oxRight = dx + 2;
+        const rightBits =
+          (occ[r00 + oxRight] === 1 ? 2 : 0) |
+          (occ[r01 + oxRight] === 1 ? 8 : 0) |
+          (occ[r10 + oxRight] === 1 ? 32 : 0) |
+          (occ[r11 + oxRight] === 1 ? 128 : 0);
+        const mask = leftBits | rightBits;
+        leftBits = rightBits >>> 1;
 
         if (mask === 0 || mask === 255) {
           continue;
@@ -1372,6 +1535,7 @@ function meshSmoothOpaqueLayer(
           continue;
         }
 
+        const ox = dx + 1;
         const vIdx = activeCount;
         activeCount += 1;
         ws.ensureActiveCapacity(activeCount);
@@ -1384,11 +1548,56 @@ function meshSmoothOpaqueLayer(
         ws.activeDz[vIdx] = dz;
         ws.activeMasks[vIdx] = mask;
 
-        const isSharp =
+        const isSharpGeometry =
           SHARP_PROBE_LUT[mask] !== null && detectSharpCrease(occ, occPlane, px, ox, oy, oz, mask);
+        const gx = minX - 1 + dx;
+        let isSharp = false;
+        if (isSharpGeometry) {
+          // Keep cutaway world-boundary diorama edges and architectural/rock creases (Stone, Ice,
+          // or Clay masonry walls) crisp, while keeping loose/mixed organic soil berms smooth.
+          const onWorldEdge =
+            gx === -1 ||
+            gx === worldW - 1 ||
+            gy === -1 ||
+            gy === worldH - 1 ||
+            gz === -1 ||
+            gz === worldD - 1;
+          if (onWorldEdge) {
+            isSharp = true;
+          } else {
+            let hasHardMat = false;
+            let hasClay = false;
+            let hasNonMasonrySoil = false;
+            const isConcaveFloorBase = (mask & 0x0f) === 0x0f && (mask & 0xf0) !== 0;
+            const baseStorage = world.storage;
+            for (let c = 0; c < 8; c += 1) {
+              if ((mask & (1 << c)) === 0) continue;
+              const mat = baseStorage.getCellUnchecked(
+                gx + (c & 1),
+                gy + ((c >>> 2) & 1),
+                gz + ((c >>> 1) & 1),
+              );
+              if (mat === MaterialId.Stone || mat === MaterialId.Ice) {
+                hasHardMat = true;
+                break;
+              }
+              if (mat === MaterialId.Clay) {
+                hasClay = true;
+              } else if ((!isConcaveFloorBase || (c & 4) !== 0) && isNonMasonrySoil(mat)) {
+                hasNonMasonrySoil = true;
+              }
+            }
+            if (hasHardMat) {
+              isSharp = true;
+            } else if (hasClay && !hasNonMasonrySoil) {
+              isSharp =
+                !hasNonMasonrySoilInHalo ||
+                !hasNearbyNonMasonrySoil(world, gx, gy, gz, isConcaveFloorBase ? 1 : 0);
+            }
+          }
+        }
         ws.activeSharp[vIdx] = isSharp ? 1 : 0;
 
-        const gx = minX - 1 + dx;
         let vx: number;
         let vy: number;
         let vz: number;
@@ -1433,8 +1642,6 @@ function meshSmoothOpaqueLayer(
   const activeDz = ws.activeDz;
   const activeMasks = ws.activeMasks;
   const activeSharp = ws.activeSharp;
-  const paddedMat = ws.paddedMat;
-  const paddedShade = ws.paddedShade;
   const rgbLut = palette.linearRgbLut;
   const roughnessLut = palette.roughnessLut;
 
@@ -1442,6 +1649,7 @@ function meshSmoothOpaqueLayer(
   // once per active vertex so position, normal, and AO relaxation never collapse thin pillars or
   // bleed across sharp creases.
   const neighbors = ws.activeNeighbors;
+  let needsRelaxation = false;
   let posDirtySrc = ws.activeFlagA;
   let posDirtyDst = ws.activeFlagB;
   const worldWMinus1 = worldW - 1;
@@ -1458,9 +1666,9 @@ function meshSmoothOpaqueLayer(
     const gy = minY - 1 + dy;
     const gz = minZ - 1 + dz;
 
-    const onChunkX = (gx + 1) % cs === 0 || gx === -1 || gx === worldWMinus1;
-    const onChunkY = (gy + 1) % cs === 0 || gy === -1 || gy === worldHMinus1;
-    const onChunkZ = (gz + 1) % cs === 0 || gz === -1 || gz === worldDMinus1;
+    const onChunkX = dx === 0 || dx === cs || gx === worldWMinus1;
+    const onChunkY = dy === 0 || dy === cs || gy === worldHMinus1;
+    const onChunkZ = dz === 0 || dz === cs || gz === worldDMinus1;
 
     const baseN = i * 6;
     const onWorldYZ = gy === -1 || gy === worldHMinus1 || gz === -1 || gz === worldDMinus1;
@@ -1581,13 +1789,14 @@ function meshSmoothOpaqueLayer(
       n3 < 0
         ? 0
         : 1;
+    if (posDirtySrc[i] !== 0) needsRelaxation = true;
   }
 
   // Pass 2A: multi-pass boundary-safe tangential position relaxation so gentle slopes (1:4 .. 1:8)
   // flatten smoothly into continuous ramps while true 90° creases and chunk seams stay locked.
   let posSrc = ws.basePos;
   let posDst = ws.pingPos;
-  for (let pass = 0; pass < POSITION_SMOOTH_PASSES; pass += 1) {
+  for (let pass = 0; needsRelaxation && pass < POSITION_SMOOTH_PASSES; pass += 1) {
     for (let i = 0; i < activeCount; i += 1) {
       const pOff = i * 3;
       const bx = posSrc[pOff] ?? 0;
@@ -1614,10 +1823,14 @@ function meshSmoothOpaqueLayer(
           (n4 < 0 || posDirtySrc[n4] === 0) &&
           (n5 < 0 || posDirtySrc[n5] === 0)
         ) {
-          posDst[pOff] = bx;
-          posDst[pOff + 1] = by;
-          posDst[pOff + 2] = bz;
-          posDirtyDst[i] = 0;
+          // A still-flat vertex has never moved. After the first pass both buffers
+          // contain its original position and flag, even next to an evolving rut.
+          if (pass === 0) {
+            posDst[pOff] = bx;
+            posDst[pOff + 1] = by;
+            posDst[pOff + 2] = bz;
+            posDirtyDst[i] = 0;
+          }
           continue;
         }
       }
@@ -1687,12 +1900,7 @@ function meshSmoothOpaqueLayer(
   }
 
   // Copy finalized relaxed vertex positions into `posOut` before emitting quads & geometric normals.
-  for (let i = 0; i < activeCount; i += 1) {
-    const pOff = i * 3;
-    posOut[pOff] = posSrc[pOff] ?? 0;
-    posOut[pOff + 1] = posSrc[pOff + 1] ?? 0;
-    posOut[pOff + 2] = posSrc[pOff + 2] ?? 0;
-  }
+  posOut.set(posSrc.subarray(0, activeCount * 3));
   out.vertexCount = activeCount;
 
   // Pass 2B: emit outward-wound CCW quads for every (opaque -> non-opaque) edge owned by
@@ -1855,6 +2063,7 @@ function meshSmoothOpaqueLayer(
   }
 
   const minValidOccY = minY === 0 ? PAD : 0;
+  let needsNormalSmoothing = false;
   let normFlatSrc = ws.activeFlagA;
   let normFlatDst = ws.activeFlagB;
   for (let i = 0; i < activeCount; i += 1) {
@@ -1867,14 +2076,14 @@ function meshSmoothOpaqueLayer(
     const gz = minZ - 1 + dz;
 
     const onBoundary =
-      (gx + 1) % cs === 0 ||
-      (gy + 1) % cs === 0 ||
-      (gz + 1) % cs === 0 ||
-      gx === -1 ||
+      dx === 0 ||
+      dx === cs ||
+      dy === 0 ||
+      dy === cs ||
+      dz === 0 ||
+      dz === cs ||
       gx === worldWMinus1 ||
-      gy === -1 ||
       gy === worldHMinus1 ||
-      gz === -1 ||
       gz === worldDMinus1;
 
     const pOff = i * 3;
@@ -1935,12 +2144,14 @@ function meshSmoothOpaqueLayer(
     normSrc[pOff] = nx;
     normSrc[pOff + 1] = ny;
     normSrc[pOff + 2] = nz;
-    normFlatSrc[i] = nx === 0 && ny === 1 && nz === 0 && (activeSharp[i] ?? 0) === 0 ? 1 : 0;
+    const flat = nx === 0 && ny === 1 && nz === 0;
+    normFlatSrc[i] = flat && activeSharp[i] === 0 ? 1 : 0;
+    if (!flat && activeSharp[i] === 0) needsNormalSmoothing = true;
   }
 
   // Pass 2D: edge-preserving bilateral smoothing of normals across surface-connected neighbors.
   // Skips sharp 90° structural creases so flat walls never pick up 45° corner pillow shading.
-  for (let pass = 0; pass < NORMAL_SMOOTH_PASSES; pass += 1) {
+  for (let pass = 0; needsNormalSmoothing && pass < NORMAL_SMOOTH_PASSES; pass += 1) {
     for (let i = 0; i < activeCount; i += 1) {
       const pOff = i * 3;
       const nx0 = normSrc[pOff] ?? 0;
@@ -1966,10 +2177,12 @@ function meshSmoothOpaqueLayer(
           }
         }
         if (allFlat) {
-          normDst[pOff] = 0;
-          normDst[pOff + 1] = 1;
-          normDst[pOff + 2] = 0;
-          normFlatDst[i] = 1;
+          if (pass === 0) {
+            normDst[pOff] = 0;
+            normDst[pOff + 1] = 1;
+            normDst[pOff + 2] = 0;
+            normFlatDst[i] = 1;
+          }
           continue;
         }
       }
@@ -1986,8 +2199,8 @@ function meshSmoothOpaqueLayer(
         const nby = normSrc[nOff + 1] ?? 1;
         const nbz = normSrc[nOff + 2] ?? 0;
         const dot = nx0 * nbx + ny0 * nby + nz0 * nbz;
-        if (dot <= 0.45) continue;
-        const t = Math.min(1, (dot - 0.45) * 2.857142857142857);
+        if (dot <= 0.25) continue;
+        const t = Math.min(1, (dot - 0.25) * 1.6666666666666667);
         const bw = t * t * (3 - 2 * t) * NORMAL_BILATERAL_WEIGHT;
         sx += nbx * bw;
         sy += nby * bw;
@@ -2016,6 +2229,7 @@ function meshSmoothOpaqueLayer(
 
   // Pass 2E: evaluate smooth hemisphere AO against the finalized normals (preserving natural
   // contact shadows in ruts, crevices, and wall bases without bleeding across sharp 90° edges).
+  let needsAoSmoothing = false;
   let aoSrc = ws.baseAo;
   let aoDst = ws.pingAo;
   for (let i = 0; i < activeCount; i += 1) {
@@ -2070,6 +2284,7 @@ function meshSmoothOpaqueLayer(
       }
       const occlusion = Math.min(1, occWeighted * INV_HEMISPHERE_AO_WEIGHT * 1.55);
       aoSrc[i] = 1.0 - occlusion * 0.65;
+      if (occlusion > 0) needsAoSmoothing = true;
       continue;
     }
 
@@ -2104,9 +2319,10 @@ function meshSmoothOpaqueLayer(
     }
     const occlusion = Math.min(1, occWeighted * INV_HEMISPHERE_AO_WEIGHT * 1.55);
     aoSrc[i] = 1.0 - occlusion * 0.65;
+    if (occlusion > 0) needsAoSmoothing = true;
   }
 
-  for (let pass = 0; pass < AO_SMOOTH_PASSES; pass += 1) {
+  for (let pass = 0; needsAoSmoothing && pass < AO_SMOOTH_PASSES; pass += 1) {
     for (let i = 0; i < activeCount; i += 1) {
       const selfAo = aoSrc[i] ?? 1;
       if ((activeSharp[i] ?? 0) !== 0) {
@@ -2157,31 +2373,37 @@ function meshSmoothOpaqueLayer(
     aoDst = tmpA;
   }
 
-  // Pass 2F: write base dual vertex attributes, then lazily split ONLY vertices on material
-  // boundaries or sharp 90° structural creases so textures, mortar lines, and wall edges stay
-  // razor-sharp while open terrain shares smooth vertices with zero overhead.
+  // Pass 2F: sample base dual vertex colors/roughness, softly diffuse mixed organic soils across
+  // surface-connected neighbors so dug/mixed dirt, clay, grass, and sand look cohesive rather than
+  // pixelated, then lazily split ONLY vertices on sharp 90° creases, vertical masonry walls, or
+  // hard non-soil boundaries (e.g. Grass|Ice).
   const dualUniformMat = ws.dualUniformMat;
+  const dualRepMat = ws.dualRepMat;
+  const activeOrganicSoil = ws.activeOrganicSoil;
   const baseSlotClaimed = ws.baseSlotClaimed;
   const baseSlotMat = ws.baseSlotMat;
   const splitHead = ws.splitHead;
   const baseNormOut = out.normals;
   const baseColOut = out.colors;
   const baseRoughOut = out.roughness;
+  let colSrc = ws.baseCol;
+  let colDst = ws.pingCol;
+  let roughSrc = ws.baseRough;
+  let roughDst = ws.pingRough;
+  let colDirtySrc = ws.activeFlagA;
+  let colDirtyDst = ws.activeFlagB;
 
+  baseNormOut.set(normSrc.subarray(0, activeCount * 3));
+
+  const chunkShades = storage.shades[chunkIdx];
+  let anyOrganicMixed = false;
   for (let i = 0; i < activeCount; i += 1) {
     const mask = activeMasks[i] ?? 0;
-    const ox = (activeDx[i] ?? 0) + 1;
-    const oy = (activeDy[i] ?? 0) + 1;
-    const oz = (activeDz[i] ?? 0) + 1;
+    const dx = activeDx[i] ?? 0;
+    const dy = activeDy[i] ?? 0;
+    const dz = activeDz[i] ?? 0;
 
     const pOff = i * 3;
-    baseNormOut[pOff] = normSrc[pOff] ?? 0;
-    baseNormOut[pOff + 1] = normSrc[pOff + 1] ?? 1;
-    baseNormOut[pOff + 2] = normSrc[pOff + 2] ?? 0;
-
-    const aoFactor = aoSrc[i] ?? 1;
-    const y0 = oy * occPlane + oz * px + ox;
-    const y1 = y0 + occPlane;
 
     let cr = 0;
     let cg = 0;
@@ -2189,38 +2411,109 @@ function meshSmoothOpaqueLayer(
     let roughSum = 0;
     let solidCount = 0;
     let firstMat = MIXED_MATERIAL;
+    let lastMat: number = MaterialId.Earth;
     let uniform = true;
-    for (let c = 0; c < 8; c += 1) {
-      if ((mask & (1 << c)) === 0) {
-        continue;
+    let allSoil = true;
+    let allMasonry = true;
+
+    if (chunkCells && dx >= 1 && dx < spanX && dy >= 1 && dy < spanY && dz >= 1 && dz < spanZ) {
+      // Interior dual cell: all 8 corners lie directly inside this chunk's dense buffers.
+      const baseLocal = (dy - 1) * chunkArea + (dz - 1) * cs + (dx - 1);
+      for (let c = 0; c < 8; c += 1) {
+        if ((mask & (1 << c)) === 0) {
+          continue;
+        }
+        const localIdx =
+          baseLocal + ((c & 4) !== 0 ? chunkArea : 0) + ((c & 2) !== 0 ? cs : 0) + (c & 1);
+        const mat = chunkCells[localIdx] ?? MaterialId.Empty;
+        lastMat = mat;
+        if (firstMat === MIXED_MATERIAL) {
+          firstMat = mat;
+        } else if (mat !== firstMat) {
+          uniform = false;
+        }
+        if (allSoil && !isBlendableSoilMaterial(mat)) {
+          allSoil = false;
+        }
+        if (allMasonry && mat !== MaterialId.Clay && mat !== MaterialId.Earth) {
+          allMasonry = false;
+        }
+        const shade = chunkShades ? (chunkShades[localIdx] ?? 0) & 3 : 0;
+        const lutOff = palette.colorOffset(mat, shade);
+        cr += rgbLut[lutOff] ?? 0;
+        cg += rgbLut[lutOff + 1] ?? 0;
+        cb += rgbLut[lutOff + 2] ?? 0;
+        roughSum += roughnessLut[mat] ?? 0.91;
+        solidCount += 1;
       }
-      const pIdx = ((c & 4) !== 0 ? y1 : y0) + ((c & 2) !== 0 ? px : 0) + (c & 1);
-      const mat = paddedMat[pIdx] ?? MaterialId.Empty;
-      if (firstMat === MIXED_MATERIAL) {
-        firstMat = mat;
-      } else if (mat !== firstMat) {
-        uniform = false;
+    } else {
+      const gx = minX - 1 + dx;
+      const gy = minY - 1 + dy;
+      const gz = minZ - 1 + dz;
+      for (let c = 0; c < 8; c += 1) {
+        if ((mask & (1 << c)) === 0) {
+          continue;
+        }
+        const vx = gx + (c & 1);
+        const vy = gy + ((c >>> 2) & 1);
+        const vz = gz + ((c >>> 1) & 1);
+        const mat = storage.getCellUnchecked(vx, vy, vz);
+        lastMat = mat;
+        if (firstMat === MIXED_MATERIAL) {
+          firstMat = mat;
+        } else if (mat !== firstMat) {
+          uniform = false;
+        }
+        if (allSoil && !isBlendableSoilMaterial(mat)) {
+          allSoil = false;
+        }
+        if (allMasonry && mat !== MaterialId.Clay && mat !== MaterialId.Earth) {
+          allMasonry = false;
+        }
+        const shade = storage.getShadeUnchecked(vx, vy, vz) & 3;
+        const lutOff = palette.colorOffset(mat, shade);
+        cr += rgbLut[lutOff] ?? 0;
+        cg += rgbLut[lutOff + 1] ?? 0;
+        cb += rgbLut[lutOff + 2] ?? 0;
+        roughSum += roughnessLut[mat] ?? 0.91;
+        solidCount += 1;
       }
-      const shade = paddedShade[pIdx] ?? 0;
-      const lutOff = palette.colorOffset(mat, shade);
-      cr += rgbLut[lutOff] ?? 0;
-      cg += rgbLut[lutOff + 1] ?? 0;
-      cb += rgbLut[lutOff + 2] ?? 0;
-      roughSum += roughnessLut[mat] ?? 0.91;
-      solidCount += 1;
     }
 
     const invSolid = solidCount > 0 ? 1 / solidCount : 1;
-    baseColOut[pOff] = Math.min(1, cr * invSolid * aoFactor);
-    baseColOut[pOff + 1] = Math.min(1, cg * invSolid * aoFactor);
-    baseColOut[pOff + 2] = Math.min(1, cb * invSolid * aoFactor);
-    if (baseRoughOut) {
-      baseRoughOut[i] = roughSum * invSolid;
+    colSrc[pOff] = cr * invSolid;
+    colSrc[pOff + 1] = cg * invSolid;
+    colSrc[pOff + 2] = cb * invSolid;
+    roughSrc[i] = roughSum * invSolid;
+    dualRepMat[i] = lastMat;
+
+    // Keep crisp per-voxel Clay/Earth mortar seams only on genuine flat vertical masonry walls;
+    // dug soil berms, rut walls, and mixed grass/dirt/clay cuts blend smoothly and organically.
+    const flatDesc = FLAT_FACE_LUT[mask] ?? null;
+    const isPlanarMasonryWall =
+      flatDesc !== null &&
+      flatDesc.axis !== 1 &&
+      allMasonry &&
+      isPlanarFaceOnBoundary(occ, occPlane, px, dx + 1, dy + 1, dz + 1, mask) !== null &&
+      (!hasNonMasonrySoilInHalo ||
+        !hasNearbyNonMasonrySoil(world, minX - 1 + dx, minY - 1 + dy, minZ - 1 + dz, 0));
+    const isOrganic =
+      allSoil && solidCount > 0 && (activeSharp[i] ?? 0) === 0 && !isPlanarMasonryWall;
+    activeOrganicSoil[i] = isOrganic ? 1 : 0;
+
+    const uMat = uniform ? firstMat : isOrganic ? ORGANIC_SOIL_MATERIAL : MIXED_MATERIAL;
+    dualUniformMat[i] = uMat;
+    if (isOrganic && !uniform) {
+      colDirtySrc[i] = 1;
+      anyOrganicMixed = true;
+    } else {
+      colDirtySrc[i] = 0;
     }
 
-    const uMat = uniform ? firstMat : MIXED_MATERIAL;
-    dualUniformMat[i] = uMat;
-    if (uMat !== MIXED_MATERIAL && (activeSharp[i] ?? 0) === 0) {
+    if (isOrganic) {
+      baseSlotClaimed[i] = 1;
+      baseSlotMat[i] = ORGANIC_SOIL_MATERIAL;
+    } else if (uMat !== MIXED_MATERIAL && (activeSharp[i] ?? 0) === 0) {
       baseSlotClaimed[i] = 1;
       baseSlotMat[i] = uMat;
     } else {
@@ -2228,6 +2521,160 @@ function meshSmoothOpaqueLayer(
       baseSlotMat[i] = MIXED_MATERIAL;
     }
     splitHead[i] = -1;
+  }
+
+  // Smoothly diffuse un-AO'd albedo & roughness across mixed organic soil vertices (strictly
+  // through boundary-safe surface `neighbors`, guaranteeing bit-for-bit chunk seam parity and
+  // skipping pure single-material plains at near-zero cost).
+  if (anyOrganicMixed) {
+    for (let pass = 0; pass < COLOR_SMOOTH_PASSES; pass += 1) {
+      for (let i = 0; i < activeCount; i += 1) {
+        const pOff = i * 3;
+        const r0 = colSrc[pOff] ?? 0;
+        const g0 = colSrc[pOff + 1] ?? 0;
+        const b0 = colSrc[pOff + 2] ?? 0;
+        const rg0 = roughSrc[i] ?? 0.91;
+
+        if ((activeOrganicSoil[i] ?? 0) === 0) {
+          if (pass === 0) {
+            colDst[pOff] = r0;
+            colDst[pOff + 1] = g0;
+            colDst[pOff + 2] = b0;
+            roughDst[i] = rg0;
+            colDirtyDst[i] = 0;
+          }
+          continue;
+        }
+
+        const baseN = i * 6;
+        const selfMat = dualUniformMat[i] ?? MIXED_MATERIAL;
+        let needsBlend = (colDirtySrc[i] ?? 0) !== 0;
+        if (!needsBlend) {
+          for (let k = 0; k < 6; k += 1) {
+            const nb = neighbors[baseN + k] ?? -1;
+            if (nb < 0 || (activeOrganicSoil[nb] ?? 0) === 0) continue;
+            if (
+              (colDirtySrc[nb] ?? 0) !== 0 ||
+              (dualUniformMat[nb] ?? MIXED_MATERIAL) !== selfMat
+            ) {
+              needsBlend = true;
+              break;
+            }
+          }
+        }
+        if (!needsBlend) {
+          if (pass === 0) {
+            colDst[pOff] = r0;
+            colDst[pOff + 1] = g0;
+            colDst[pOff + 2] = b0;
+            roughDst[i] = rg0;
+            colDirtyDst[i] = 0;
+          }
+          continue;
+        }
+
+        const nx0 = normSrc[pOff] ?? 0;
+        const ny0 = normSrc[pOff + 1] ?? 1;
+        const nz0 = normSrc[pOff + 2] ?? 0;
+        let rSum = r0;
+        let gSum = g0;
+        let bSum = b0;
+        let rgSum = rg0;
+        let wSum = 1;
+
+        for (let k = 0; k < 6; k += 1) {
+          const nb = neighbors[baseN + k] ?? -1;
+          if (nb < 0 || (activeOrganicSoil[nb] ?? 0) === 0) continue;
+          const nOff = nb * 3;
+          const dot =
+            nx0 * (normSrc[nOff] ?? 0) +
+            ny0 * (normSrc[nOff + 1] ?? 1) +
+            nz0 * (normSrc[nOff + 2] ?? 0);
+          if (dot <= 0.05) continue;
+          const w = (dot + 0.05) * 0.65;
+          rSum += (colSrc[nOff] ?? 0) * w;
+          gSum += (colSrc[nOff + 1] ?? 0) * w;
+          bSum += (colSrc[nOff + 2] ?? 0) * w;
+          rgSum += (roughSrc[nb] ?? 0.91) * w;
+          wSum += w;
+        }
+
+        const invW = 1 / wSum;
+        colDst[pOff] = rSum * invW;
+        colDst[pOff + 1] = gSum * invW;
+        colDst[pOff + 2] = bSum * invW;
+        roughDst[i] = rgSum * invW;
+        colDirtyDst[i] = 1;
+      }
+
+      const tmpC = colSrc;
+      colSrc = colDst;
+      colDst = tmpC;
+      const tmpR = roughSrc;
+      roughSrc = roughDst;
+      roughDst = tmpR;
+      const tmpD = colDirtySrc;
+      colDirtySrc = colDirtyDst;
+      colDirtyDst = tmpD;
+    }
+  }
+
+  const baseMetaOut = out.terrainMeta;
+  const hasLiquids = world.hasLiquidVoxels;
+  for (let i = 0; i < activeCount; i += 1) {
+    const pOff = i * 3;
+    const aoFactor = aoSrc[i] ?? 1;
+    baseColOut[pOff] = Math.min(1, (colSrc[pOff] ?? 0) * aoFactor);
+    baseColOut[pOff + 1] = Math.min(1, (colSrc[pOff + 1] ?? 0) * aoFactor);
+    baseColOut[pOff + 2] = Math.min(1, (colSrc[pOff + 2] ?? 0) * aoFactor);
+    if (baseRoughOut) {
+      baseRoughOut[i] = roughSrc[i] ?? 0.91;
+    }
+    if (baseMetaOut) {
+      const mOff = i * 4;
+      const uMat = dualUniformMat[i] ?? MaterialId.Earth;
+      const matId = uMat >= ORGANIC_SOIL_MATERIAL ? (dualRepMat[i] ?? MaterialId.Earth) : uMat;
+
+      let wet = 0;
+      let submerged = 0;
+      if (hasLiquids) {
+        const ox = (ws.activeDx[i] ?? 0) + 1;
+        const oy = (ws.activeDy[i] ?? 0) + 1;
+        const oz = (ws.activeDz[i] ?? 0) + 1;
+        const y0 = oy * occPlane + oz * px + ox;
+        const y1 = y0 + occPlane;
+        const topLiquid =
+          occ[y1] === 2 || occ[y1 + 1] === 2 || occ[y1 + px] === 2 || occ[y1 + px + 1] === 2;
+        const botLiquid =
+          occ[y0] === 2 || occ[y0 + 1] === 2 || occ[y0 + px] === 2 || occ[y0 + px + 1] === 2;
+        if (topLiquid) {
+          submerged = 1;
+          wet = 1;
+        } else if (botLiquid) {
+          wet = 0.85;
+        } else {
+          // Check immediate horizontal shoreline ring (1 voxel out) for capillary wetness.
+          const ym = y0 - occPlane;
+          if (
+            occ[y0 - 1] === 2 ||
+            occ[y0 + 2] === 2 ||
+            occ[y0 - px] === 2 ||
+            occ[y0 + px * 2] === 2 ||
+            occ[ym] === 2 ||
+            occ[ym + 1] === 2 ||
+            occ[ym + px] === 2 ||
+            occ[ym + px + 1] === 2
+          ) {
+            wet = 0.55;
+          }
+        }
+      }
+
+      baseMetaOut[mOff] = matId;
+      baseMetaOut[mOff + 1] = aoFactor;
+      baseMetaOut[mOff + 2] = wet;
+      baseMetaOut[mOff + 3] = submerged;
+    }
   }
 
   const quadMaterials = ws.quadMaterials;
@@ -2249,15 +2696,16 @@ function meshSmoothOpaqueLayer(
     const s2 = (activeSharp[v2] ?? 0) !== 0;
     const s3 = (activeSharp[v3] ?? 0) !== 0;
 
+    const qIsSoil = isBlendableSoilMaterial(qMat);
     if (
       !s0 &&
       !s1 &&
       !s2 &&
       !s3 &&
-      dualUniformMat[v0] === qMat &&
-      dualUniformMat[v1] === qMat &&
-      dualUniformMat[v2] === qMat &&
-      dualUniformMat[v3] === qMat
+      (dualUniformMat[v0] === qMat || (qIsSoil && (activeOrganicSoil[v0] ?? 0) !== 0)) &&
+      (dualUniformMat[v1] === qMat || (qIsSoil && (activeOrganicSoil[v1] ?? 0) !== 0)) &&
+      (dualUniformMat[v2] === qMat || (qIsSoil && (activeOrganicSoil[v2] ?? 0) !== 0)) &&
+      (dualUniformMat[v3] === qMat || (qIsSoil && (activeOrganicSoil[v3] ?? 0) !== 0))
     ) {
       continue;
     }
@@ -2273,13 +2721,15 @@ function meshSmoothOpaqueLayer(
     }
 
     const r0 = resolveOpaqueCornerVertex(
+      world,
       ws,
       out,
       palette,
       normSrc,
       aoSrc,
-      occPlane,
-      px,
+      minX,
+      minY,
+      minZ,
       v0,
       qMat,
       s0,
@@ -2288,13 +2738,15 @@ function meshSmoothOpaqueLayer(
       qnz,
     );
     const r1 = resolveOpaqueCornerVertex(
+      world,
       ws,
       out,
       palette,
       normSrc,
       aoSrc,
-      occPlane,
-      px,
+      minX,
+      minY,
+      minZ,
       v1,
       qMat,
       s1,
@@ -2303,13 +2755,15 @@ function meshSmoothOpaqueLayer(
       qnz,
     );
     const r2 = resolveOpaqueCornerVertex(
+      world,
       ws,
       out,
       palette,
       normSrc,
       aoSrc,
-      occPlane,
-      px,
+      minX,
+      minY,
+      minZ,
       v2,
       qMat,
       s2,
@@ -2318,13 +2772,15 @@ function meshSmoothOpaqueLayer(
       qnz,
     );
     const r3 = resolveOpaqueCornerVertex(
+      world,
       ws,
       out,
       palette,
       normSrc,
       aoSrc,
-      occPlane,
-      px,
+      minX,
+      minY,
+      minZ,
       v3,
       qMat,
       s3,
@@ -2363,10 +2819,13 @@ function meshSmoothOpaqueLayer(
  * This seats smooth water banks flush into curved opaque terrain with zero gaps and zero z-fighting.
  */
 function meshSmoothWaterLayer(
-  world: VoxelWorld,
+  world: MeshWorld,
   palette: MaterialRenderPalette,
   ws: SmoothMeshWorkspace,
   out: LayerMeshBuffer,
+  cx: number,
+  cy: number,
+  cz: number,
   minX: number,
   maxX: number,
   minY: number,
@@ -2413,18 +2872,23 @@ function meshSmoothWaterLayer(
       const gz = minZ - 1 + dz;
       const z0Off = oz * px;
       const z1Off = z0Off + px;
+      const r00 = occY0 + z0Off;
+      const r01 = occY0 + z1Off;
+      const r10 = occY1 + z0Off;
+      const r11 = occY1 + z1Off;
       const dualRowOff = dualYOff + dz * dSpanX;
 
+      let c0 = occ[r00 + 1] ?? 0;
+      let c2 = occ[r01 + 1] ?? 0;
+      let c4 = occ[r10 + 1] ?? 0;
+      let c6 = occ[r11 + 1] ?? 0;
+
       for (let dx = 0; dx < dSpanX; dx += 1) {
-        const ox = dx + 1;
-        const c0 = occ[occY0 + z0Off + ox] ?? 0;
-        const c1 = occ[occY0 + z0Off + ox + 1] ?? 0;
-        const c2 = occ[occY0 + z1Off + ox] ?? 0;
-        const c3 = occ[occY0 + z1Off + ox + 1] ?? 0;
-        const c4 = occ[occY1 + z0Off + ox] ?? 0;
-        const c5 = occ[occY1 + z0Off + ox + 1] ?? 0;
-        const c6 = occ[occY1 + z1Off + ox] ?? 0;
-        const c7 = occ[occY1 + z1Off + ox + 1] ?? 0;
+        const oxRight = dx + 2;
+        const c1 = occ[r00 + oxRight] ?? 0;
+        const c3 = occ[r01 + oxRight] ?? 0;
+        const c5 = occ[r10 + oxRight] ?? 0;
+        const c7 = occ[r11 + oxRight] ?? 0;
 
         // Must contain at least one liquid voxel and at least one empty voxel.
         const hasLiquid =
@@ -2436,17 +2900,22 @@ function meshSmoothWaterLayer(
           c5 === 2 ||
           c6 === 2 ||
           c7 === 2;
-        if (!hasLiquid) continue;
 
-        const mask =
-          (c0 !== 0 ? 1 : 0) |
-          (c1 !== 0 ? 2 : 0) |
-          (c2 !== 0 ? 4 : 0) |
-          (c3 !== 0 ? 8 : 0) |
-          (c4 !== 0 ? 16 : 0) |
-          (c5 !== 0 ? 32 : 0) |
-          (c6 !== 0 ? 64 : 0) |
-          (c7 !== 0 ? 128 : 0);
+        const mask = hasLiquid
+          ? (c0 !== 0 ? 1 : 0) |
+            (c1 !== 0 ? 2 : 0) |
+            (c2 !== 0 ? 4 : 0) |
+            (c3 !== 0 ? 8 : 0) |
+            (c4 !== 0 ? 16 : 0) |
+            (c5 !== 0 ? 32 : 0) |
+            (c6 !== 0 ? 64 : 0) |
+            (c7 !== 0 ? 128 : 0)
+          : 0;
+
+        c0 = c1;
+        c2 = c3;
+        c4 = c5;
+        c6 = c7;
 
         if (mask === 0 || mask === 255) {
           continue;
@@ -2464,6 +2933,9 @@ function meshSmoothWaterLayer(
         const dualIdx = dualRowOff + dx;
         cellToVert[dualIdx] = vIdx;
         ws.activeCellIndices[vIdx] = dualIdx;
+        ws.activeDx[vIdx] = dx;
+        ws.activeDy[vIdx] = dy;
+        ws.activeDz[vIdx] = dz;
         ws.activeMasks[vIdx] = mask;
 
         const gx = minX - 1 + dx;
@@ -2498,17 +2970,26 @@ function meshSmoothWaterLayer(
   const uvOut = out.uvs;
   const basePos = ws.basePos;
   const activeCells = ws.activeCellIndices;
+  const activeDx = ws.activeDx;
+  const activeDy = ws.activeDy;
+  const activeDz = ws.activeDz;
   const activeMasks = ws.activeMasks;
   const rgbLut = palette.linearRgbLut;
   const liquidMask = palette.liquidMask;
+  const storage = world.storage;
+  const cs = storage.chunkSize;
+  const chunkArea = storage.chunkArea;
+  const chunkIdx = storage.chunkIndexOf(cx, cy, cz);
+  const chunkCells = storage.cells[chunkIdx];
+  const chunkShades = storage.shades[chunkIdx];
+
+  posOut.set(basePos.subarray(0, activeCount * 3));
 
   for (let i = 0; i < activeCount; i += 1) {
-    const dualIdx = activeCells[i] ?? 0;
     const mask = activeMasks[i] ?? 0;
-    const dy = Math.floor(dualIdx / dualPlane);
-    const rem = dualIdx - dy * dualPlane;
-    const dz = Math.floor(rem / dSpanX);
-    const dx = rem - dz * dSpanX;
+    const dx = activeDx[i] ?? 0;
+    const dy = activeDy[i] ?? 0;
+    const dz = activeDz[i] ?? 0;
 
     const gx = minX - 1 + dx;
     const gy = minY - 1 + dy;
@@ -2519,97 +3000,180 @@ function meshSmoothWaterLayer(
     const vy = basePos[pOff + 1] ?? 0;
     const vz = basePos[pOff + 2] ?? 0;
 
-    posOut[pOff] = vx;
-    posOut[pOff + 1] = vy;
-    posOut[pOff + 2] = vz;
-
-    // 4x4x4 Gaussian normal on (occupied vs empty) so water surface flows smoothly.
+    // 4x4x4 Gaussian normal on (occupied vs empty) with sliceClassMask Y-skipping and flat +Y fast path.
+    const baseOccIdx = dy * occPlane + dz * px + dx;
+    const m0 = sliceClassMask[dy] ?? 0;
+    const m1 = sliceClassMask[dy + 1] ?? 0;
+    const m2 = sliceClassMask[dy + 2] ?? 0;
+    const m3 = sliceClassMask[dy + 3] ?? 0;
     let nx = 0;
     let ny = 0;
     let nz = 0;
-    const baseOccIdx = dy * occPlane + dz * px + dx;
-    let sIdx = 0;
-    for (let sy = 0; sy < 4; sy += 1) {
-      const syOff = baseOccIdx + sy * occPlane;
-      for (let sz = 0; sz < 4; sz += 1) {
-        const szOff = syOff + sz * px;
-        for (let sx = 0; sx < 4; sx += 1) {
-          if ((occ[szOff + sx] ?? 0) !== 0) {
-            nx += STENCIL_WX[sIdx] ?? 0;
-            ny += STENCIL_WY[sIdx] ?? 0;
-            nz += STENCIL_WZ[sIdx] ?? 0;
+    if (((m0 | m1) & 0b001) === 0 && ((m2 | m3) & 0b110) === 0) {
+      ny = 1;
+    } else {
+      let sIdx = 0;
+      for (let sy = 0; sy < 4; sy += 1) {
+        const yMask = sy === 0 ? m0 : sy === 1 ? m1 : sy === 2 ? m2 : m3;
+        if ((yMask & 0b110) === 0) {
+          sIdx += 16;
+          continue;
+        }
+        if ((yMask & 0b001) === 0) {
+          ny += FULL_SLICE_WY[sy] ?? 0;
+          sIdx += 16;
+          continue;
+        }
+        const syOff = baseOccIdx + sy * occPlane;
+        for (let sz = 0; sz < 4; sz += 1) {
+          const szOff = syOff + sz * px;
+          for (let sx = 0; sx < 4; sx += 1) {
+            if ((occ[szOff + sx] ?? 0) !== 0) {
+              nx += STENCIL_WX[sIdx] ?? 0;
+              ny += STENCIL_WY[sIdx] ?? 0;
+              nz += STENCIL_WZ[sIdx] ?? 0;
+            }
+            sIdx += 1;
           }
-          sIdx += 1;
         }
       }
-    }
 
-    const nLen = Math.hypot(nx, ny, nz);
-    if (nLen > 1e-5) {
-      const invLen = 1 / nLen;
-      nx *= invLen;
-      ny *= invLen;
-      nz *= invLen;
-    } else {
-      const lutOff = mask * 3;
-      nx = SURFACE_NET_NORMAL_LUT[lutOff] ?? 0;
-      ny = SURFACE_NET_NORMAL_LUT[lutOff + 1] ?? 1;
-      nz = SURFACE_NET_NORMAL_LUT[lutOff + 2] ?? 0;
+      const nLen = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (nLen > 1e-5) {
+        const invLen = 1 / nLen;
+        nx *= invLen;
+        ny *= invLen;
+        nz *= invLen;
+      } else {
+        const lutOff = mask * 3;
+        nx = SURFACE_NET_NORMAL_LUT[lutOff] ?? 0;
+        ny = SURFACE_NET_NORMAL_LUT[lutOff + 1] ?? 1;
+        nz = SURFACE_NET_NORMAL_LUT[lutOff + 2] ?? 0;
+      }
     }
 
     normOut[pOff] = nx;
     normOut[pOff + 1] = ny;
     normOut[pOff + 2] = nz;
 
-    // Soft shoreline AO from opaque banks only.
+    // Soft shoreline AO from opaque banks only, with +Y fast path and Cauchy-Schwarz Y-pruning.
     let occWeighted = 0;
-    sIdx = 0;
-    for (let sy = 0; sy < 4; sy += 1) {
-      const syOff = baseOccIdx + sy * occPlane;
-      for (let sz = 0; sz < 4; sz += 1) {
-        const szOff = syOff + sz * px;
-        for (let sx = 0; sx < 4; sx += 1) {
-          if (occ[szOff + sx] === 1) {
-            const dot =
-              (STENCIL_OX[sIdx] ?? 0) * nx +
-              (STENCIL_OY[sIdx] ?? 0) * ny +
-              (STENCIL_OZ[sIdx] ?? 0) * nz;
-            if (dot > 0.12) {
-              occWeighted += dot * (STENCIL_AO_W[sIdx] ?? 0);
+    if (nx === 0 && ny === 1 && nz === 0) {
+      if ((m2 & 0b010) !== 0) {
+        const syOff = baseOccIdx + 2 * occPlane;
+        let sIdx = 32;
+        for (let sz = 0; sz < 4; sz += 1) {
+          const szOff = syOff + sz * px;
+          for (let sx = 0; sx < 4; sx += 1) {
+            if (occ[szOff + sx] === 1) {
+              occWeighted += STENCIL_WATER_UP_AO[sIdx] ?? 0;
             }
+            sIdx += 1;
           }
-          sIdx += 1;
+        }
+      }
+      if ((m3 & 0b010) !== 0) {
+        const syOff = baseOccIdx + 3 * occPlane;
+        let sIdx = 48;
+        for (let sz = 0; sz < 4; sz += 1) {
+          const szOff = syOff + sz * px;
+          for (let sx = 0; sx < 4; sx += 1) {
+            if (occ[szOff + sx] === 1) {
+              occWeighted += STENCIL_WATER_UP_AO[sIdx] ?? 0;
+            }
+            sIdx += 1;
+          }
+        }
+      }
+    } else {
+      const syStart = ny >= 0.95 ? 2 : ny >= 0.76 ? 1 : 0;
+      const syEnd = ny <= -0.95 ? 2 : ny <= -0.76 ? 3 : 4;
+      let sIdx = syStart * 16;
+      for (let sy = syStart; sy < syEnd; sy += 1) {
+        const yMask = sy === 0 ? m0 : sy === 1 ? m1 : sy === 2 ? m2 : m3;
+        if ((yMask & 0b010) === 0) {
+          sIdx += 16;
+          continue;
+        }
+        const syOff = baseOccIdx + sy * occPlane;
+        for (let sz = 0; sz < 4; sz += 1) {
+          const szOff = syOff + sz * px;
+          for (let sx = 0; sx < 4; sx += 1) {
+            if (occ[szOff + sx] === 1) {
+              const dot =
+                (STENCIL_OX[sIdx] ?? 0) * nx +
+                (STENCIL_OY[sIdx] ?? 0) * ny +
+                (STENCIL_OZ[sIdx] ?? 0) * nz;
+              if (dot > 0.12) {
+                occWeighted += dot * (STENCIL_AO_W[sIdx] ?? 0);
+              }
+            }
+            sIdx += 1;
+          }
         }
       }
     }
     const occlusion = Math.min(1, occWeighted * INV_HEMISPHERE_AO_WEIGHT);
     const aoFactor = 1.0 - occlusion * 0.24;
 
-    // Average water color and estimate optical depth tint from liquid corners of this dual cell.
+    // Average water color and estimate optical depth tint using `occ` liquid corners directly
+    // instead of 8..48 bounds-checked world.getCell/getShade lookups per vertex.
+    const isInteriorDual =
+      chunkCells !== null &&
+      chunkCells !== undefined &&
+      dx >= 1 &&
+      dx < spanX &&
+      dy >= 1 &&
+      dy < spanY &&
+      dz >= 1 &&
+      dz < spanZ;
+    const baseLocal = isInteriorDual ? (dy - 1) * chunkArea + (dz - 1) * cs + (dx - 1) : 0;
+    const dualOccBase = (dy + 1) * occPlane + (dz + 1) * px + (dx + 1);
     let cr = 0;
     let cg = 0;
     let cb = 0;
     let depthSum = 0;
     let liqCount = 0;
     for (let c = 0; c < 8; c += 1) {
-      const cxV = gx + (c & 1);
-      const cyV = gy + ((c >>> 2) & 1);
-      const czV = gz + ((c >>> 1) & 1);
-      const mat = world.getCell(cxV, cyV, czV);
-      if ((liquidMask[mat] ?? 0) === 0) {
+      const cDy = (c >>> 2) & 1;
+      const cDz = (c >>> 1) & 1;
+      const cDx = c & 1;
+      const cornerOccIdx = dualOccBase + (cDy !== 0 ? occPlane : 0) + (cDz !== 0 ? px : 0) + cDx;
+      if (occ[cornerOccIdx] !== 2) {
         continue;
       }
-      const shade = world.getShade(cxV, cyV, czV) & 3;
+
+      const cxV = gx + cDx;
+      const cyV = gy + cDy;
+      const czV = gz + cDz;
+      let mat: number;
+      let shade: number;
+      if (isInteriorDual) {
+        const localIdx = baseLocal + (cDy !== 0 ? chunkArea : 0) + (cDz !== 0 ? cs : 0) + cDx;
+        mat = chunkCells[localIdx] ?? MaterialId.Water;
+        shade = chunkShades ? (chunkShades[localIdx] ?? 0) & 3 : 0;
+      } else {
+        mat = storage.getCellUnchecked(cxV, cyV, czV);
+        shade = storage.getShadeUnchecked(cxV, cyV, czV) & 3;
+      }
       const lutOff = palette.colorOffset(mat, shade);
       cr += rgbLut[lutOff] ?? 0;
       cg += rgbLut[lutOff + 1] ?? 0;
       cb += rgbLut[lutOff + 2] ?? 0;
 
+      const cornerOccY = dy + 1 + cDy;
       let d = 0;
       for (let step = 1; step <= 4; step += 1) {
-        const belowY = cyV - step;
-        if (belowY < 0 || (liquidMask[world.getCell(cxV, belowY, czV)] ?? 0) === 0) {
-          break;
+        const belowOccY = cornerOccY - step;
+        if (belowOccY >= 0) {
+          if (occ[cornerOccIdx - step * occPlane] !== 2) {
+            break;
+          }
+        } else {
+          const belowY = cyV - step;
+          if (belowY < 0 || (liquidMask[storage.getCellUnchecked(cxV, belowY, czV)] ?? 0) === 0) {
+            break;
+          }
         }
         d += 1;
       }
@@ -2743,7 +3307,7 @@ function meshSmoothWaterLayer(
  *   adjacent chunks so seams stay crack-free and crease-free.
  */
 export function meshSmoothVoxelChunk(
-  world: VoxelWorld,
+  world: MeshWorld,
   cx: number,
   cy: number,
   cz: number,
@@ -2799,23 +3363,7 @@ export function meshSmoothVoxelChunk(
   const ws = getWorkspace(scratch);
   ws.ensureGrid(px * py * pz, dualVolume, py);
 
-  fillPaddedOccupancy(
-    world,
-    palette,
-    minX,
-    maxX,
-    minY,
-    maxY,
-    minZ,
-    maxZ,
-    ws.occ,
-    ws.paddedMat,
-    ws.paddedShade,
-    ws.sliceClassMask,
-    px,
-    py,
-    pz,
-  );
+  fillPaddedOccupancy(world, palette, minX, maxX, minY, maxY, minZ, maxZ, ws, px, py, pz);
 
   meshSmoothOpaqueLayer(
     world,
@@ -2836,12 +3384,15 @@ export function meshSmoothVoxelChunk(
     cullBottomBoundary,
   );
 
-  if (world.hasLiquidVoxels) {
+  if (world.hasLiquidVoxels && ws.hasLiquidInHalo) {
     meshSmoothWaterLayer(
       world,
       palette,
       ws,
       scratch.water,
+      cx,
+      cy,
+      cz,
       minX,
       maxX,
       minY,

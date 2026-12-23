@@ -2,7 +2,9 @@ import type { Buggy } from "./buggy.ts";
 import { createDefaultCourseBallSpawns } from "./courseBallSpawns.ts";
 import { MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
+import type { PlayerCharacter } from "./player.ts";
 import { SeededRng } from "./prng.ts";
+import { computeVehicleParkingLayout } from "./vehicleParking.ts";
 import {
   type DrivingCourseLayout,
   sampleDrivingCourseSurfaceY,
@@ -216,6 +218,13 @@ export function createDefaultCourseProps(
   for (const ball of createDefaultCourseBallSpawns(layout)) {
     occupied.push({ x: ball.x, z: ball.z, r: ball.radius + 16 });
   }
+
+  // Reserve clearance around all parked staging vehicles so trees/shrubs/boulders never clip them.
+  const parking = computeVehicleParkingLayout(layout, worldHeight, terrain);
+  occupied.push({ x: parking.buggy.x, z: parking.buggy.z, r: 52 });
+  occupied.push({ x: parking.skidsteer.x, z: parking.skidsteer.z, r: 46 });
+  occupied.push({ x: parking.excavator.x, z: parking.excavator.z, r: 58 });
+  occupied.push({ x: parking.player.x, z: parking.player.z, r: 20 });
 
   // 1. Calibrated 1 × 1 × 1 meter reference cube resting flush on flat Grass right in the opening
   //    camera view (front-right of start, unobstructed beside the front tire and clear of the center lane & balls).
@@ -450,15 +459,125 @@ export function createDefaultCourseProps(
   };
 }
 
+/** Spatial grid cell size (`128 vx = 2^7`) for O(1) static prop collision broadphase. */
+const PROP_GRID_SHIFT = 7;
+
+interface StaticCylinderCollider {
+  readonly x: number;
+  readonly z: number;
+  readonly buggyRadius: number;
+  readonly playerRadius: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
 /**
  * Deterministic, DOM-free static collision manager for Drive course scale props
  * (the 1 × 1 × 1 m reference cube, solid tree trunks, boulders, and marker posts).
  */
 export class CoursePropSystem {
   readonly layout: CoursePropsLayout;
+  private readonly gridMinCx: number;
+  private readonly gridMinCz: number;
+  private readonly gridCols: number;
+  private readonly gridRows: number;
+  private readonly gridCells: ReadonlyArray<readonly StaticCylinderCollider[] | null>;
+  private readonly maxPropRadius: number;
 
   constructor(layout: CoursePropsLayout) {
     this.layout = layout;
+
+    const colliders: StaticCylinderCollider[] = [];
+    for (let i = 0; i < layout.trees.length; i += 1) {
+      const tree = layout.trees[i];
+      if (!tree) continue;
+      colliders.push({
+        x: tree.x,
+        z: tree.z,
+        buggyRadius: tree.trunkRadius + 1,
+        playerRadius: tree.trunkRadius + 0.8,
+        minY: tree.y,
+        maxY: tree.y + tree.height,
+      });
+    }
+    for (let i = 0; i < layout.boulders.length; i += 1) {
+      const rock = layout.boulders[i];
+      if (!rock) continue;
+      const r = rock.radius * 0.82;
+      colliders.push({
+        x: rock.x,
+        z: rock.z,
+        buggyRadius: r,
+        playerRadius: r,
+        minY: Number.NEGATIVE_INFINITY,
+        maxY: rock.y + rock.radius * rock.heightScale * 2,
+      });
+    }
+    for (let i = 0; i < layout.posts.length; i += 1) {
+      const post = layout.posts[i];
+      if (!post) continue;
+      const r = post.radius + 0.5;
+      colliders.push({
+        x: post.x,
+        z: post.z,
+        buggyRadius: r,
+        playerRadius: r,
+        minY: Number.NEGATIVE_INFINITY,
+        maxY: post.y + post.height,
+      });
+    }
+
+    if (colliders.length === 0) {
+      this.gridMinCx = 0;
+      this.gridMinCz = 0;
+      this.gridCols = 0;
+      this.gridRows = 0;
+      this.gridCells = [];
+      this.maxPropRadius = 0;
+      return;
+    }
+
+    let minCx = Number.POSITIVE_INFINITY;
+    let maxCx = Number.NEGATIVE_INFINITY;
+    let minCz = Number.POSITIVE_INFINITY;
+    let maxCz = Number.NEGATIVE_INFINITY;
+    let maxR = 0;
+    for (let i = 0; i < colliders.length; i += 1) {
+      const c = colliders[i];
+      if (!c) continue;
+      const cx = Math.floor(c.x) >> PROP_GRID_SHIFT;
+      const cz = Math.floor(c.z) >> PROP_GRID_SHIFT;
+      if (cx < minCx) minCx = cx;
+      if (cx > maxCx) maxCx = cx;
+      if (cz < minCz) minCz = cz;
+      if (cz > maxCz) maxCz = cz;
+      const r = Math.max(c.buggyRadius, c.playerRadius);
+      if (r > maxR) maxR = r;
+    }
+
+    this.gridMinCx = minCx;
+    this.gridMinCz = minCz;
+    this.gridCols = maxCx - minCx + 1;
+    this.gridRows = maxCz - minCz + 1;
+    this.maxPropRadius = maxR;
+
+    const cells: (StaticCylinderCollider[] | null)[] = new Array(
+      this.gridCols * this.gridRows,
+    ).fill(null);
+    for (let i = 0; i < colliders.length; i += 1) {
+      const c = colliders[i];
+      if (!c) continue;
+      const cx = (Math.floor(c.x) >> PROP_GRID_SHIFT) - minCx;
+      const cz = (Math.floor(c.z) >> PROP_GRID_SHIFT) - minCz;
+      const idx = cz * this.gridCols + cx;
+      let bucket = cells[idx];
+      if (!bucket) {
+        bucket = [];
+        cells[idx] = bucket;
+      }
+      bucket.push(c);
+    }
+    this.gridCells = cells;
   }
 
   /**
@@ -471,72 +590,217 @@ export class CoursePropSystem {
     const sin = Math.sin(chassis.heading);
     const rightX = -sin;
     const rightZ = cos;
+    const halfLength = buggy.spec.wheelbase * 0.5 + buggy.spec.wheelRadius * 0.7;
+    const halfWidth = buggy.spec.track * 0.5 + 4;
+    let collided = false;
 
     // 1. Axis-aligned 1 × 1 × 1 m reference cube collision against chassis & wheels.
     const cube = this.layout.referenceCube;
     const half = cube.size * 0.5;
     if (chassis.y - 18 < cube.y + cube.size && chassis.y + 24 > cube.y) {
-      this.resolveBoxObstacle(buggy, cube.x, cube.z, half, half, cos, sin, rightX, rightZ);
+      if (
+        this.resolveBoxObstacle(
+          buggy,
+          cube.x,
+          cube.z,
+          half,
+          half,
+          halfLength,
+          halfWidth,
+          cos,
+          sin,
+          rightX,
+          rightZ,
+        )
+      ) {
+        collided = true;
+      }
     }
 
-    // 2. Cylindrical tree trunk collisions (broadphase-culled).
-    const trees = this.layout.trees;
-    for (let i = 0; i < trees.length; i += 1) {
-      const tree = trees[i];
-      if (!tree) continue;
-      if (chassis.y - 18 >= tree.y + tree.height || chassis.y + 24 <= tree.y) continue;
-      this.resolveCylinderObstacle(
-        buggy,
-        tree.x,
-        tree.z,
-        tree.trunkRadius + 1,
-        cos,
-        sin,
-        rightX,
-        rightZ,
+    // 2. Spatially indexed cylindrical prop collisions (trees, boulders, trail posts).
+    if (this.gridCols > 0) {
+      const queryR = halfLength + this.maxPropRadius + 6;
+      const minCx = Math.max(
+        0,
+        (Math.floor(chassis.x - queryR) >> PROP_GRID_SHIFT) - this.gridMinCx,
       );
-    }
-
-    // 3. Solid boulder collisions.
-    const boulders = this.layout.boulders;
-    for (let i = 0; i < boulders.length; i += 1) {
-      const rock = boulders[i];
-      if (!rock) continue;
-      if (chassis.y - 18 >= rock.y + rock.radius * rock.heightScale * 2) continue;
-      this.resolveCylinderObstacle(
-        buggy,
-        rock.x,
-        rock.z,
-        rock.radius * 0.82,
-        cos,
-        sin,
-        rightX,
-        rightZ,
+      const maxCx = Math.min(
+        this.gridCols - 1,
+        (Math.floor(chassis.x + queryR) >> PROP_GRID_SHIFT) - this.gridMinCx,
       );
-    }
-
-    // 4. Trail marker post collisions.
-    const posts = this.layout.posts;
-    for (let i = 0; i < posts.length; i += 1) {
-      const post = posts[i];
-      if (!post) continue;
-      if (chassis.y - 18 >= post.y + post.height) continue;
-      this.resolveCylinderObstacle(
-        buggy,
-        post.x,
-        post.z,
-        post.radius + 0.5,
-        cos,
-        sin,
-        rightX,
-        rightZ,
+      const minCz = Math.max(
+        0,
+        (Math.floor(chassis.z - queryR) >> PROP_GRID_SHIFT) - this.gridMinCz,
       );
+      const maxCz = Math.min(
+        this.gridRows - 1,
+        (Math.floor(chassis.z + queryR) >> PROP_GRID_SHIFT) - this.gridMinCz,
+      );
+      const bodyMinY = chassis.y - 18;
+      const bodyMaxY = chassis.y + 24;
+
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const rowOff = cz * this.gridCols;
+        for (let cx = minCx; cx <= maxCx; cx += 1) {
+          const cell = this.gridCells[rowOff + cx];
+          if (!cell) continue;
+          for (let i = 0; i < cell.length; i += 1) {
+            const prop = cell[i];
+            if (!prop) continue;
+            if (bodyMinY >= prop.maxY || bodyMaxY <= prop.minY) continue;
+            if (
+              this.resolveCylinderObstacle(
+                buggy,
+                prop.x,
+                prop.z,
+                prop.buggyRadius,
+                halfLength,
+                halfWidth,
+                cos,
+                sin,
+                rightX,
+                rightZ,
+              )
+            ) {
+              collided = true;
+            }
+          }
+        }
+      }
     }
 
-    // Sync vehicle's cached longitudinal speed from updated horizontal velocity.
-    const fwdSpeed = suspension.vx * cos + suspension.vz * sin;
-    if (Math.abs(fwdSpeed - buggy.speed) > 1e-4) {
-      buggy.speed = fwdSpeed;
+    // Sync vehicle's cached longitudinal speed only when an actual prop collision altered velocity.
+    if (collided) {
+      const fwdSpeed = suspension.vx * cos + suspension.vz * sin;
+      if (Math.abs(fwdSpeed - buggy.speed) > 1e-4) {
+        buggy.speed = fwdSpeed;
+      }
+    }
+  }
+
+  /**
+   * Resolve horizontal rigid collisions (and top landing on the 1 m cube) between an on-foot
+   * player character and static course props.
+   */
+  resolvePlayerCollision(player: PlayerCharacter): void {
+    if (player.mountedVehicle !== null) {
+      return;
+    }
+
+    // 1. Axis-aligned 1 × 1 × 1 m reference cube (allows jumping onto its flat top).
+    const cube = this.layout.referenceCube;
+    const half = cube.size * 0.5;
+    const cubeTop = cube.y + cube.size;
+    if (
+      Math.abs(player.x - cube.x) < half + player.radius * 0.7 &&
+      Math.abs(player.z - cube.z) < half + player.radius * 0.7 &&
+      player.vy <= 0 &&
+      player.y >= cubeTop - 4.5 &&
+      player.y <= cubeTop + 1.5
+    ) {
+      player.y = cubeTop;
+      player.vy = 0;
+      player.grounded = true;
+      player.groundMaterial = MaterialId.Stone;
+    } else if (player.y < cubeTop - 2 && player.y + player.height > cube.y) {
+      const clampedX = clamp(player.x, cube.x - half, cube.x + half);
+      const clampedZ = clamp(player.z, cube.z - half, cube.z + half);
+      const dx = player.x - clampedX;
+      const dz = player.z - clampedZ;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < player.radius * player.radius) {
+        let nx: number;
+        let nz: number;
+        let overlap: number;
+        if (distSq > 1e-8) {
+          const dist = Math.sqrt(distSq);
+          nx = dx / dist;
+          nz = dz / dist;
+          overlap = player.radius - dist;
+        } else {
+          const penX = half - Math.abs(player.x - cube.x);
+          const penZ = half - Math.abs(player.z - cube.z);
+          if (penX <= penZ) {
+            nx = player.x >= cube.x ? 1 : -1;
+            nz = 0;
+            overlap = penX + player.radius;
+          } else {
+            nx = 0;
+            nz = player.z >= cube.z ? 1 : -1;
+            overlap = penZ + player.radius;
+          }
+        }
+        player.x += nx * overlap;
+        player.z += nz * overlap;
+        const vn = player.vx * nx + player.vz * nz;
+        if (vn < 0) {
+          player.vx -= nx * vn;
+          player.vz -= nz * vn;
+        }
+      }
+    }
+
+    // 2. Spatially indexed cylindrical prop collisions (trees, boulders, trail posts).
+    if (this.gridCols > 0) {
+      const queryR = player.radius + this.maxPropRadius + 2;
+      const minCx = Math.max(
+        0,
+        (Math.floor(player.x - queryR) >> PROP_GRID_SHIFT) - this.gridMinCx,
+      );
+      const maxCx = Math.min(
+        this.gridCols - 1,
+        (Math.floor(player.x + queryR) >> PROP_GRID_SHIFT) - this.gridMinCx,
+      );
+      const minCz = Math.max(
+        0,
+        (Math.floor(player.z - queryR) >> PROP_GRID_SHIFT) - this.gridMinCz,
+      );
+      const maxCz = Math.min(
+        this.gridRows - 1,
+        (Math.floor(player.z + queryR) >> PROP_GRID_SHIFT) - this.gridMinCz,
+      );
+      const playerMinY = player.y;
+      const playerMaxY = player.y + player.height;
+
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const rowOff = cz * this.gridCols;
+        for (let cx = minCx; cx <= maxCx; cx += 1) {
+          const cell = this.gridCells[rowOff + cx];
+          if (!cell) continue;
+          for (let i = 0; i < cell.length; i += 1) {
+            const prop = cell[i];
+            if (!prop) continue;
+            if (playerMinY >= prop.maxY || playerMaxY <= prop.minY) continue;
+            this.resolvePlayerCylinder(player, prop.x, prop.z, prop.playerRadius);
+          }
+        }
+      }
+    }
+  }
+
+  private resolvePlayerCylinder(
+    player: PlayerCharacter,
+    ox: number,
+    oz: number,
+    radius: number,
+  ): void {
+    const dx = player.x - ox;
+    const dz = player.z - oz;
+    const minDist = radius + player.radius;
+    const distSq = dx * dx + dz * dz;
+    if (distSq >= minDist * minDist) {
+      return;
+    }
+    const dist = Math.sqrt(distSq);
+    const nx = dist > 1e-6 ? dx / dist : 1;
+    const nz = dist > 1e-6 ? dz / dist : 0;
+    const overlap = minDist - dist;
+    player.x += nx * overlap;
+    player.z += nz * overlap;
+    const vn = player.vx * nx + player.vz * nz;
+    if (vn < 0) {
+      player.vx -= nx * vn;
+      player.vz -= nz * vn;
     }
   }
 
@@ -545,19 +809,19 @@ export class CoursePropSystem {
     ox: number,
     oz: number,
     radius: number,
+    halfLength: number,
+    halfWidth: number,
     cos: number,
     sin: number,
     rightX: number,
     rightZ: number,
-  ): void {
+  ): boolean {
     const { chassis, suspension } = buggy;
-    const halfLength = buggy.spec.wheelbase * 0.5 + buggy.spec.wheelRadius * 0.7;
-    const halfWidth = buggy.spec.track * 0.5 + 4;
     const dx = ox - chassis.x;
     const dz = oz - chassis.z;
     const broad = halfLength + radius + 6;
     if (dx * dx + dz * dz > broad * broad) {
-      return;
+      return false;
     }
 
     // Transform obstacle center into vehicle horizontal local frame (u forward, v right).
@@ -569,7 +833,7 @@ export class CoursePropSystem {
     const dv = localV - clampedV;
     const distSq = du * du + dv * dv;
     if (distSq >= radius * radius) {
-      return;
+      return false;
     }
 
     // Push normal points from obstacle center OUT toward the buggy.
@@ -613,6 +877,7 @@ export class CoursePropSystem {
       suspension.vx *= 0.92;
       suspension.vz *= 0.92;
     }
+    return true;
   }
 
   private resolveBoxObstacle(
@@ -621,19 +886,19 @@ export class CoursePropSystem {
     bz: number,
     halfX: number,
     halfZ: number,
+    halfLength: number,
+    halfWidth: number,
     cos: number,
     sin: number,
     rightX: number,
     rightZ: number,
-  ): void {
+  ): boolean {
     const { chassis } = buggy;
-    const halfLength = buggy.spec.wheelbase * 0.5 + buggy.spec.wheelRadius * 0.7;
-    const halfWidth = buggy.spec.track * 0.5 + 4;
     const dx = bx - chassis.x;
     const dz = bz - chassis.z;
     const broad = halfLength + Math.hypot(halfX, halfZ) + 6;
     if (dx * dx + dz * dz > broad * broad) {
-      return;
+      return false;
     }
 
     // Exact 2D SAT between the vehicle's oriented footprint and the axis-aligned reference cube.
@@ -642,7 +907,7 @@ export class CoursePropSystem {
     const penX = halfX + extX - Math.abs(chassis.x - bx);
     const penZ = halfZ + extZ - Math.abs(chassis.z - bz);
     if (penX <= 0 || penZ <= 0) {
-      return;
+      return false;
     }
 
     const boxProjU = Math.abs(cos) * halfX + Math.abs(sin) * halfZ;
@@ -652,7 +917,7 @@ export class CoursePropSystem {
     const penU = halfLength + boxProjU - Math.abs(localU);
     const penV = halfWidth + boxProjV - Math.abs(localV);
     if (penU <= 0 || penV <= 0) {
-      return;
+      return false;
     }
 
     // Choose minimum-penetration separating axis across all 4 SAT axes.
@@ -692,5 +957,6 @@ export class CoursePropSystem {
       suspension.vx *= 0.92;
       suspension.vz *= 0.92;
     }
+    return true;
   }
 }

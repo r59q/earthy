@@ -1,4 +1,4 @@
-import type { MaterialId } from "./materials.ts";
+import { MaterialId } from "./materials.ts";
 import { clamp } from "./math.ts";
 import {
   createIdentityQuat,
@@ -181,6 +181,28 @@ interface ContactScanScratch extends MutableNormal3 {
   hitCoords: Int32Array;
 }
 
+interface SupportVoxelScratch {
+  x: number;
+  y: number;
+  z: number;
+}
+
+function captureFirstSupportVoxel(
+  x: number,
+  y: number,
+  z: number,
+  _ox: number,
+  _oy: number,
+  _oz: number,
+  _material: MaterialId,
+  out: SupportVoxelScratch,
+): boolean {
+  out.x = x;
+  out.y = y;
+  out.z = z;
+  return true;
+}
+
 function accumulateContactVoxel(
   x: number,
   y: number,
@@ -300,6 +322,11 @@ export class Boulder3D {
   private contactCellX = 0;
   private contactCellY = 0;
   private contactCellZ = 0;
+  private hasSupportCell = false;
+  private supportCellX = 0;
+  private supportCellY = 0;
+  private supportCellZ = 0;
+  private readonly supportScratch: SupportVoxelScratch = { x: 0, y: 0, z: 0 };
 
   constructor(spawn: Boulder3DSpawn, tuning: Partial<Boulder3DTuning> = {}) {
     const gravity = tuning.gravity ?? DEFAULT_BOULDER3D_TUNING.gravity;
@@ -492,6 +519,7 @@ export class Boulder3D {
     this.firstImpact = null;
     this.steps = 0;
     this.reboundCount = 0;
+    this.hasSupportCell = false;
     this.clampSpeed();
     this.clampAngularSpeed();
   }
@@ -538,7 +566,7 @@ export class Boulder3D {
 
     const supportProbe = this.maxSubstepLength();
     if (this.currentState === "landed") {
-      if (this.overlaps(world, this.posX, this.posY - supportProbe, this.posZ)) {
+      if (this.checkLandedSupport(world, supportProbe)) {
         return null;
       }
       // Support underneath was excavated: resume falling without retriggering primary impact.
@@ -568,7 +596,7 @@ export class Boulder3D {
     const dx = this.velX * dtSeconds;
     const dy = this.velY * dtSeconds;
     const dz = this.velZ * dtSeconds;
-    const distance = Math.hypot(dx, dy, dz);
+    const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
     const substeps = clamp(Math.ceil(distance / supportProbe), 1, MAX_SUBSTEPS);
     const stepX = dx / substeps;
     const stepY = dy / substeps;
@@ -641,11 +669,12 @@ export class Boulder3D {
     const impactVx = this.velX;
     const impactVy = this.velY;
     const impactVz = this.velZ;
-    const impactSpeed = Math.hypot(impactVx, impactVy, impactVz);
+    const impactSpeed = Math.sqrt(impactVx * impactVx + impactVy * impactVy + impactVz * impactVz);
 
     this.posX = fx;
     this.posY = fy;
     this.posZ = fz;
+    this.hasSupportCell = false;
 
     const normalX = this.contactScan.normalX;
     const normalY = this.contactScan.normalY;
@@ -717,7 +746,9 @@ export class Boulder3D {
       this.clampSpeed();
     }
 
-    const startSpeed = Math.hypot(this.velX, this.velY, this.velZ);
+    const startSpeed = Math.sqrt(
+      this.velX * this.velX + this.velY * this.velY + this.velZ * this.velZ,
+    );
     const distance = startSpeed * dtSeconds;
     const maxStep = this.maxSubstepLength();
     const substeps = clamp(Math.ceil(distance / maxStep), 1, MAX_SUBSTEPS);
@@ -725,10 +756,11 @@ export class Boulder3D {
     const r = this.size;
     const invVolume = 1 / (r * r * r);
     const invArea = 1 / (r * r);
+    const minCrashSpeedSq = MIN_CRASH_SPEED * MIN_CRASH_SPEED;
 
     for (let i = 0; i < substeps; i += 1) {
-      const speed = Math.hypot(this.velX, this.velY, this.velZ);
-      if (speed <= MIN_CRASH_SPEED) {
+      const speedSq = this.velX * this.velX + this.velY * this.velY + this.velZ * this.velZ;
+      if (speedSq <= minCrashSpeedSq) {
         this.finishCrash(world);
         return;
       }
@@ -780,7 +812,9 @@ export class Boulder3D {
         this.angVelZ += pen.torqueZ * PENETRATION_TORQUE_GAIN * subDt;
         this.clampAngularSpeed();
 
-        const curSpeed = Math.hypot(this.velX, this.velY, this.velZ);
+        const curSpeed = Math.sqrt(
+          this.velX * this.velX + this.velY * this.velY + this.velZ * this.velZ,
+        );
         if (curSpeed > 1e-6) {
           const dynamicLoss = hardness * invVolume * PENETRATION_DRAG_3D;
           const bearingLoss = BEARING_RESISTANCE_3D * Math.min(1.8, hardness * invArea) * subDt;
@@ -860,7 +894,7 @@ export class Boulder3D {
     const vtX = vcX - vcn * nx;
     const vtY = vcY - vcn * ny;
     const vtZ = vcZ - vcn * nz;
-    const vtMag = Math.hypot(vtX, vtY, vtZ);
+    const vtMag = Math.sqrt(vtX * vtX + vtY * vtY + vtZ * vtZ);
 
     const canRebound = this.reboundCount < MAX_REBOUNDS && reboundSpeed > MIN_REBOUND_SPEED;
     const canRoll =
@@ -908,8 +942,9 @@ export class Boulder3D {
 
   private finishCrash(world: VoxelGridReadonly): void {
     const supportProbe = this.maxSubstepLength();
-    if (this.overlaps(world, this.posX, this.posY - supportProbe, this.posZ)) {
-      this.settleRest();
+    this.hasSupportCell = false;
+    if (this.checkLandedSupport(world, supportProbe)) {
+      this.settleRest(true);
     } else {
       // Gently seat down onto the freshly carved crater bed without bouncing.
       this.velX *= 0.2;
@@ -923,7 +958,7 @@ export class Boulder3D {
     }
   }
 
-  private settleRest(): void {
+  private settleRest(keepCachedSupport = false): void {
     this.velX = 0;
     this.velY = 0;
     this.velZ = 0;
@@ -931,6 +966,39 @@ export class Boulder3D {
     this.angVelY = 0;
     this.angVelZ = 0;
     this.currentState = "landed";
+    if (!keepCachedSupport) {
+      this.hasSupportCell = false;
+    }
+  }
+
+  /** O(1) landed support check using the last supporting voxel, falling back to full sphere scan. */
+  private checkLandedSupport(world: VoxelGridReadonly, supportProbe: number): boolean {
+    if (this.hasSupportCell) {
+      if (
+        world.getCell(this.supportCellX, this.supportCellY, this.supportCellZ) !== MaterialId.Empty
+      ) {
+        return true;
+      }
+      this.hasSupportCell = false;
+    }
+    if (
+      scanOccupiedSphereVoxels(
+        world,
+        this.posX,
+        this.posY - supportProbe,
+        this.posZ,
+        this.size,
+        captureFirstSupportVoxel,
+        this.supportScratch,
+      )
+    ) {
+      this.supportCellX = this.supportScratch.x;
+      this.supportCellY = this.supportScratch.y;
+      this.supportCellZ = this.supportScratch.z;
+      this.hasSupportCell = true;
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -1086,10 +1154,10 @@ export class Boulder3D {
   }
 
   private clampSpeed(): void {
-    const speed = Math.hypot(this.velX, this.velY, this.velZ);
+    const speedSq = this.velX * this.velX + this.velY * this.velY + this.velZ * this.velZ;
     const max = this.tuning.maxSpeed;
-    if (speed > max) {
-      const k = max / speed;
+    if (speedSq > max * max) {
+      const k = max / Math.sqrt(speedSq);
       this.velX *= k;
       this.velY *= k;
       this.velZ *= k;
@@ -1097,10 +1165,11 @@ export class Boulder3D {
   }
 
   private clampAngularSpeed(): void {
-    const speed = Math.hypot(this.angVelX, this.angVelY, this.angVelZ);
+    const speedSq =
+      this.angVelX * this.angVelX + this.angVelY * this.angVelY + this.angVelZ * this.angVelZ;
     const max = this.tuning.maxAngularSpeed;
-    if (speed > max) {
-      const k = max / speed;
+    if (speedSq > max * max) {
+      const k = max / Math.sqrt(speedSq);
       this.angVelX *= k;
       this.angVelY *= k;
       this.angVelZ *= k;

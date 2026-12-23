@@ -306,18 +306,72 @@ export function seedStratifiedTerrain(
   const spanX = maxX - minX;
   const spanZ = maxZ - minZ;
 
+  const height = world.height;
+  const seed = world.initialSeed;
+  const baseHeightRatio = clamp(options.baseHeightRatio ?? 0.52, 0.15, 0.85);
+  const horizontalSpan = Math.max(1, Math.min(spanX, spanZ));
+  const surfaceFreq = 1 / Math.max(6, horizontalSpan * 0.34);
+  const strataFreq = computeStrataFrequency(spanX, spanZ);
+
+  const profileScratch: MutableTerrainColumnProfile = {
+    surfaceHeight: 0,
+    stoneTop: 0,
+    clayTop: 0,
+    earthTop: 0,
+  };
+
+  if (height < 4) {
+    const surfaceHeight = clamp(Math.round(height * baseHeightRatio) || 1, 1, height);
+    profileScratch.surfaceHeight = surfaceHeight;
+    profileScratch.stoneTop = Math.min(surfaceHeight, 1);
+    profileScratch.clayTop = Math.min(surfaceHeight, 2);
+    profileScratch.earthTop = Math.min(surfaceHeight, 3);
+    for (let z = minZ; z < maxZ; z += 1) {
+      for (let x = minX; x < maxX; x += 1) {
+        fillStratifiedColumn(world, x, z, profileScratch, MaterialId.Grass);
+      }
+    }
+    return;
+  }
+
+  const minSurface = 4;
+  const maxSurface = Math.max(minSurface, height - 1);
+  const defaultRelief = Math.max(1, Math.round(height * 0.095));
+  const reliefAmplitude = Math.max(0, options.reliefAmplitude ?? defaultRelief);
+  const baseHeight = clamp(Math.round(height * baseHeightRatio), minSurface, maxSurface);
+  const domeScale = Math.min(2, reliefAmplitude * 0.4);
+  const reliefSeed = seed ^ 0x1b873593;
+  const spanXm1 = spanX - 1;
+  const spanZm1 = spanZ - 1;
+
   for (let z = minZ; z < maxZ; z += 1) {
+    const lz = z - minZ;
+    const nz = spanZ > 1 ? (lz / spanZm1) * 2 - 1 : 0;
+    const nzSq = nz * nz;
+    const sz = lz * surfaceFreq;
     for (let x = minX; x < maxX; x += 1) {
-      const profile = sampleTerrainColumn(
-        x - minX,
-        z - minZ,
-        spanX,
-        world.height,
-        spanZ,
-        world.initialSeed,
-        options,
+      const lx = x - minX;
+      const reliefNoise = fbm2D(lx * surfaceFreq, sz, reliefSeed, 3, 2.1, 0.48);
+      const nx = spanX > 1 ? (lx / spanXm1) * 2 - 1 : 0;
+      const radial = Math.min(1, Math.sqrt(nx * nx + nzSq));
+      const domeOffset = (0.35 - radial * 0.35) * domeScale;
+
+      const surfaceHeight = clamp(
+        Math.round(baseHeight + reliefNoise * reliefAmplitude + domeOffset),
+        minSurface,
+        maxSurface,
       );
-      fillStratifiedColumn(world, x, z, profile, MaterialId.Grass);
+
+      computeStratifiedLayers(
+        lx,
+        lz,
+        surfaceHeight,
+        strataFreq,
+        seed,
+        DEFAULT_TERRAIN_LAYER_CONFIG,
+        profileScratch,
+      );
+      fillStratifiedColumn(world, x, z, profileScratch, MaterialId.Grass);
     }
   }
 }

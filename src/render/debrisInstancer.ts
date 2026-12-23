@@ -19,9 +19,11 @@ import {
 import type { VoxelWorld } from "../sim/voxelWorld.ts";
 import { createDynamicInstancedAttribute, markAttributeUploadRange } from "./bufferAttributes.ts";
 import { DEFAULT_MATERIAL_PALETTE, type MaterialRenderPalette } from "./materialPalette.ts";
+import type { LightingPresetId } from "./studioEnvironment.ts";
 import type {
   MutableVoxelRendererStats,
   TerrainStyle,
+  Vec3Like,
   VoxelSceneContext,
   VoxelSceneOverlay,
 } from "./voxelRenderer.ts";
@@ -330,11 +332,27 @@ export function packDustInstances(
     const mat = dust.material[i] ?? MaterialId.Earth;
     const shade = (dust.shade[i] ?? 0) & 3;
 
-    const ax = px * 0.42 + life * 1.6 + shade * 0.5;
-    const ay = py * 0.36 + pz * 0.41;
-    const az = pz * 0.38 - life * 1.2;
-
-    writeEulerTransform(matrices, written * 16, px, py, pz, ax, ay, az, scale);
+    // 2D view-plane billboard spin encoded directly as (cos(spin)*scale, sin(spin)*scale).
+    const spin = px * 0.42 + pz * 0.38 - life * 1.2 + shade * 0.5;
+    const cs = Math.cos(spin) * scale;
+    const sn = Math.sin(spin) * scale;
+    const mOff = written * 16;
+    matrices[mOff] = cs;
+    matrices[mOff + 1] = sn;
+    matrices[mOff + 2] = 0;
+    matrices[mOff + 3] = 0;
+    matrices[mOff + 4] = -sn;
+    matrices[mOff + 5] = cs;
+    matrices[mOff + 6] = 0;
+    matrices[mOff + 7] = 0;
+    matrices[mOff + 8] = 0;
+    matrices[mOff + 9] = 0;
+    matrices[mOff + 10] = scale;
+    matrices[mOff + 11] = 0;
+    matrices[mOff + 12] = px;
+    matrices[mOff + 13] = py;
+    matrices[mOff + 14] = pz;
+    matrices[mOff + 15] = 1;
 
     const lutOff = palette.colorOffset(mat, shade);
     const cOff = written * 3;
@@ -422,7 +440,7 @@ function disposeDebrisLayer(layer: InstancedDebrisLayer, disposeSharedResources 
  * the smoothed terrain and scooped bucket mounds instead of sharp cubes.
  */
 function createOrganicClodGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.IcosahedronGeometry(0.62, 1);
+  const geo = new THREE.IcosahedronGeometry(0.62, 0);
   const pos = geo.getAttribute("position") as THREE.BufferAttribute;
   const arr = pos.array as Float32Array;
   for (let i = 0; i < pos.count; i += 1) {
@@ -449,9 +467,130 @@ function createOrganicClodGeometry(): THREE.BufferGeometry {
 }
 
 /**
+ * Create a camera-facing soft volumetric smoke/dust billboard `ShaderMaterial` that reads
+ * per-instance center, isotropic scale, spin phase, and linear RGB color straight from the
+ * existing `InstancedMesh` buffers (`instanceMatrix` + `instanceColor`) without changing
+ * `packDustInstances` data layout.
+ */
+function createSoftDustBillboardMaterial(): {
+  material: THREE.ShaderMaterial;
+  sunDirUniform: { value: THREE.Vector3 };
+} {
+  const sunDirUniform = { value: new THREE.Vector3(-0.92, 0.76, 0.62).normalize() };
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uSunDir: sunDirUniform,
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vColor;
+      varying float vSeed;
+      varying float vViewDist;
+
+      void main() {
+        vUv = uv;
+        #ifdef USE_INSTANCING_COLOR
+          vColor = instanceColor;
+        #else
+          vColor = vec3(0.7, 0.65, 0.58);
+        #endif
+
+        // Read world position and pre-scaled 2D spin vector (cos(spin)*scale, sin(spin)*scale).
+        vec3 instPos = instanceMatrix[3].xyz;
+        vec2 cs = instanceMatrix[0].xy;
+        vSeed = fract(sin(dot(floor(instPos * 0.5), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+
+        // Rotate and scale billboard corners directly in view plane without trig ops.
+        vec2 localXY = vec2(
+          position.x * cs.x - position.y * cs.y,
+          position.x * cs.y + position.y * cs.x
+        );
+
+        vec4 mvCenter = modelViewMatrix * vec4(instPos, 1.0);
+        mvCenter.xy += localXY;
+        vViewDist = -mvCenter.z;
+        gl_Position = projectionMatrix * mvCenter;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uSunDir;
+      varying vec2 vUv;
+      varying vec3 vColor;
+      varying float vSeed;
+      varying float vViewDist;
+
+      float puffHash(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      float puffNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(puffHash(i), puffHash(i + vec2(1.0, 0.0)), u.x),
+          mix(puffHash(i + vec2(0.0, 1.0)), puffHash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+
+        // Soft multi-lobe billowing dust/mist silhouette.
+        float n1 = puffNoise(vUv * 3.4 + vec2(vSeed * 11.3, vSeed * 5.7));
+        float n2 = puffNoise(vUv * 6.8 - vec2(vSeed * 4.1, vSeed * 9.2));
+        float wisp = n1 * 0.68 + n2 * 0.32;
+        float radial = 1.0 - smoothstep(0.18, 0.98, r + (0.5 - wisp) * 0.42);
+        float alpha = radial * radial * 0.62;
+        // Fade gently when extremely close to camera lens so puffs never pop hard.
+        alpha *= smoothstep(1.5, 8.0, vViewDist);
+        if (alpha < 0.01) discard;
+
+        // Soft volumetric hemisphere top-lighting + warm sun rim.
+        float topShade = clamp(0.68 + p.y * 0.28 + (wisp - 0.5) * 0.18, 0.48, 1.18);
+        vec3 lit = vColor * topShade * vec3(1.18, 1.15, 1.1) + vec3(0.04, 0.05, 0.06) * max(0.0, p.y);
+        gl_FragColor = vec4(lit, alpha);
+      }
+    `,
+  });
+  return { material, sunDirUniform };
+}
+
+/**
+ * Create a material-aware debris PBR material so water droplets & ice shards catch crisp
+ * glossy specular highlights while earth, sand, clay, and stone clods remain tactile and matte.
+ */
+function createMaterialAwareDebrisMaterial(): THREE.MeshStandardMaterial {
+  const material = new THREE.MeshStandardMaterial({
+    roughness: 0.89,
+    metalness: 0.02,
+  });
+  material.customProgramCacheKey = () => "earthy-debris-pbr-v1";
+  material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <roughnessmap_fragment>",
+      `#include <roughnessmap_fragment>
+      {
+        // Cool high-blue chroma distinguishes water splashes & ice chips from earthy soil clods.
+        float coolFluid = smoothstep(0.06, 0.22, diffuseColor.b - diffuseColor.r);
+        roughnessFactor = clamp(mix(roughnessFactor, 0.14, coolFluid), 0.1, 0.96);
+      }`,
+    );
+  };
+  return material;
+}
+
+/**
  * Dynamic 3D scene overlay rendering airborne multi-voxel clods, single-voxel ejecta sprays,
- * and fine dust/splash puffs using pre-allocated GPU `InstancedMesh` buffers with zero
- * per-frame heap allocations and zero draw/upload work when resting.
+ * and soft camera-facing volumetric dust/splash billboards using pre-allocated GPU `InstancedMesh`
+ * buffers with zero per-frame heap allocations and zero draw/upload work when resting.
  */
 export class VoxelDebrisOverlay implements VoxelSceneOverlay {
   private readonly palette: MaterialRenderPalette;
@@ -459,6 +598,7 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
   private readonly sharedSmoothGeometry: THREE.BufferGeometry;
   private readonly ejectaSmoothGeometry: THREE.BufferGeometry;
   private readonly sharedBoxMaterial: THREE.MeshStandardMaterial;
+  private readonly dustSunDirUniform: { value: THREE.Vector3 };
   private readonly clodLayer: InstancedDebrisLayer;
   private readonly ejectaLayer: InstancedDebrisLayer;
   private readonly dustLayer: InstancedDebrisLayer;
@@ -476,10 +616,7 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
     this.sharedBoxGeometry = new THREE.BoxGeometry(1, 1, 1);
     this.sharedSmoothGeometry = createOrganicClodGeometry();
     this.ejectaSmoothGeometry = new THREE.IcosahedronGeometry(0.6, 0);
-    this.sharedBoxMaterial = new THREE.MeshStandardMaterial({
-      roughness: 0.89,
-      metalness: 0.0,
-    });
+    this.sharedBoxMaterial = createMaterialAwareDebrisMaterial();
 
     this.clodLayer = createDebrisLayer(
       "voxel-clods",
@@ -501,14 +638,12 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
       0,
     );
 
+    const dustBillboard = createSoftDustBillboardMaterial();
+    this.dustSunDirUniform = dustBillboard.sunDirUniform;
     this.dustLayer = createDebrisLayer(
       "voxel-dust",
-      new THREE.IcosahedronGeometry(0.55, 0),
-      new THREE.MeshLambertMaterial({
-        transparent: true,
-        opacity: 0.65,
-        depthWrite: false,
-      }),
+      new THREE.PlaneGeometry(1.75, 1.75),
+      dustBillboard.material,
       MAX_VOXEL_DUST,
       false,
       false,
@@ -565,6 +700,10 @@ export class VoxelDebrisOverlay implements VoxelSceneOverlay {
       style === "smooth" ? this.sharedSmoothGeometry : this.sharedBoxGeometry;
     this.ejectaLayer.mesh.geometry =
       style === "smooth" ? this.ejectaSmoothGeometry : this.sharedBoxGeometry;
+  }
+
+  setLightingPreset(_preset: LightingPresetId, sunDir: Vec3Like): void {
+    this.dustSunDirUniform.value.set(sunDir.x, sunDir.y, sunDir.z).normalize();
   }
 
   update(world: VoxelWorld, alpha: number, _elapsedSeconds = 0): void {

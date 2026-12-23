@@ -1,4 +1,5 @@
 import type { DrivingCommand } from "../sim/buggy.ts";
+import type { ExcavatorCommand } from "../sim/excavator.ts";
 import type { SkidSteerCommand } from "../sim/skidSteer.ts";
 
 const DRIVE_KEYS = new Set([
@@ -12,7 +13,14 @@ const DRIVE_KEYS = new Set([
   "e",
   "f",
   "g",
+  "i",
+  "j",
+  "k",
+  "l",
+  "u",
+  "o",
   " ",
+  "shift",
   "arrowup",
   "arrowleft",
   "arrowdown",
@@ -20,7 +28,7 @@ const DRIVE_KEYS = new Set([
 ]);
 
 /** A drive owns its held keys. Each fixed step reads the same command object. */
-export class DrivingInput implements DrivingCommand, SkidSteerCommand {
+export class DrivingInput implements DrivingCommand, SkidSteerCommand, ExcavatorCommand {
   private readonly held = new Set<string>();
   private readonly events = new AbortController();
   private readonly ignoreSelector: string | null;
@@ -66,6 +74,51 @@ export class DrivingInput implements DrivingCommand, SkidSteerCommand {
   /** One-tap bucket auto-level (`C`) bringing the cutting floor parallel to the horizon. */
   get bucketLevel(): boolean {
     return this.held.has("c");
+  }
+
+  /** Excavator turret slew right (`E` or `L` -> `+1`) / left (`Q` or `J` -> `-1`). */
+  get slew(): number {
+    return this.pressed("e", "l") - this.pressed("q", "j");
+  }
+
+  /** Excavator main boom raise (`I` -> `+1`) / lower (`K` -> `-1`). */
+  get excavatorBoom(): number {
+    return Number(this.held.has("i")) - Number(this.held.has("k"));
+  }
+
+  /** Excavator dipper stick extend out (`O` -> `+1`) / crowd in (`U` -> `-1`). */
+  get stick(): number {
+    return Number(this.held.has("o")) - Number(this.held.has("u"));
+  }
+
+  /** One-tap excavator arm & turret stow (`C`) returning to travel pose. */
+  get stow(): boolean {
+    return this.held.has("c");
+  }
+
+  /** On-foot forward/back movement (`W`/`Up` -> `+1`, `S`/`Down` -> `-1`). */
+  get moveForward(): number {
+    return this.throttle;
+  }
+
+  /** On-foot strafe right/left (`D`/`Right` -> `+1`, `A`/`Left` -> `-1`). */
+  get moveRight(): number {
+    return this.steer;
+  }
+
+  /** On-foot jump (`Space`). */
+  get jump(): boolean {
+    return this.held.has(" ");
+  }
+
+  /** On-foot sprint (`Shift`). */
+  get sprint(): boolean {
+    return this.held.has("shift");
+  }
+
+  /** Clear all currently held movement/driving keys. */
+  resetKeys(): void {
+    this.clear();
   }
 
   dispose(): void {

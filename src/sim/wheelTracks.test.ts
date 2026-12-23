@@ -944,4 +944,99 @@ describe("rolling tire tracks", () => {
     expect(maxDepth).toBeGreaterThanOrEqual(2);
     expect(raised).toBeGreaterThan(150);
   });
+
+  it("crushes a thin soft dirt crest at the rear axle and tire face from standstill with exact voxel conservation", () => {
+    function runStandstillCrest(crestMat: MaterialId) {
+      const world = new VoxelWorld(220, 32, 128, 707, 16);
+      const floorTop = 7;
+      for (let z = 0; z < world.depth; z += 1) {
+        for (let x = 0; x < world.width; x += 1) {
+          for (let y = 0; y <= floorTop; y += 1) {
+            world.set(x, y, z, MaterialId.Earth);
+          }
+        }
+      }
+      // Build a 3-voxel-thick transverse dirt crest directly under the rear axle (x ≈ 65,
+      // rising 8 voxels above the floor to intrude into the 6.4-voxel axle clearance) and
+      // extending across the rear tire face (x = 72..74, rising 7 voxels above the floor).
+      const axleCrestMinX = 64;
+      const axleCrestMaxX = 66;
+      const tireCrestMinX = 72;
+      const tireCrestMaxX = 74;
+      for (let z = 44; z <= 84; z += 1) {
+        if (z >= 56 && z <= 72) {
+          for (let x = axleCrestMinX; x <= axleCrestMaxX; x += 1) {
+            for (let y = floorTop + 1; y <= floorTop + 8; y += 1) {
+              world.set(x, y, z, crestMat);
+            }
+          }
+        }
+        for (let x = tireCrestMinX; x <= tireCrestMaxX; x += 1) {
+          for (let y = floorTop + 1; y <= floorTop + 7; y += 1) {
+            world.set(x, y, z, crestMat);
+          }
+        }
+      }
+
+      const total = world.activeParticles + world.exitedDebrisVoxelCount;
+      const buggy = new Buggy(world, { x: 90.5, y: floorTop + 1, z: 64.5, heading: 0 });
+      const tracks = new WheelTracks(world);
+
+      const countCrestAboveFloor = () => {
+        let count = 0;
+        for (let z = 44; z <= 84; z += 1) {
+          for (let x = axleCrestMinX; x <= tireCrestMaxX; x += 1) {
+            count += Math.max(0, world.getSurfaceY(x, z) - floorTop);
+          }
+        }
+        return count;
+      };
+
+      const initialCrest = countCrestAboveFloor();
+      const initialCrestMaterial = world.countMaterial(crestMat);
+      // First rest briefly at speed = 0 so weight crushes the soft crest under the rear axle.
+      for (let tick = 0; tick < 30; tick += 1) {
+        world.step(1 / 60);
+        buggy.step(coast, 1 / 60, tracks.onRoll);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+      const afterRestCrest = countCrestAboveFloor();
+
+      // Then apply forward throttle from standstill to clear the crest cleanly.
+      const startX = buggy.chassis.x;
+      for (let tick = 0; tick < 120; tick += 1) {
+        world.step(1 / 60);
+        buggy.step(forward, 1 / 60, tracks.onRoll);
+        expect(world.gridParticles + world.airborneVoxelCount + world.exitedDebrisVoxelCount).toBe(
+          total,
+        );
+      }
+      settle(world);
+      expect(world.gridParticles + world.exitedDebrisVoxelCount).toBe(total);
+
+      return {
+        world,
+        crushedAtRest: initialCrest - afterRestCrest,
+        totalCrushed: initialCrest - countCrestAboveFloor(),
+        crestMaterialIntact: world.countMaterial(crestMat) === initialCrestMaterial,
+        travel: buggy.chassis.x - startX,
+      };
+    }
+
+    const grassA = runStandstillCrest(MaterialId.Grass);
+    const grassB = runStandstillCrest(MaterialId.Grass);
+    const stone = runStandstillCrest(MaterialId.Stone);
+
+    expect(grassA.crushedAtRest).toBeGreaterThan(5);
+    expect(grassA.totalCrushed).toBeGreaterThan(30);
+    expect(grassA.travel).toBeGreaterThan(35);
+    expect(grassA.world.matchesWorld(grassB.world, true)).toBe(true);
+
+    // Stone crests never crush at standstill and block the rear tire cleanly.
+    expect(stone.crushedAtRest).toBe(0);
+    expect(stone.crestMaterialIntact).toBe(true);
+    expect(stone.travel).toBeLessThan(10);
+  });
 });

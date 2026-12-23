@@ -377,27 +377,36 @@ export function sweepBallisticParticle(
   const dx = vx * dt;
   const dy = vy * dt;
   const dz = vz * dt;
-  const dist = Math.hypot(dx, dy, dz);
+  const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
   const substeps = clamp(Math.ceil(dist / 0.75), 1, 16);
   const stepX = dx / substeps;
   const stepY = dy / substeps;
   const stepZ = dz / substeps;
 
+  const hasMaxRange = maxRange > 0;
+  const maxRangeSq = maxRange * maxRange;
+  const escapeMaxY = surfaceY + craterEscapeHeightMargin;
+  const escapeRadius = craterRadius + 6;
+  const escapeRadiusSq = escapeRadius * escapeRadius;
+
   let prevX = x;
   let prevY = y;
   let prevZ = z;
+  let lastCellX = -1;
+  let lastCellY = -1;
+  let lastCellZ = -1;
 
   for (let s = 1; s <= substeps; s += 1) {
     let nx = x + stepX * s;
     const ny = y + stepY * s;
     let nz = z + stepZ * s;
 
-    if (maxRange > 0) {
+    if (hasMaxRange) {
       const rx = nx - craterX;
       const rz = nz - craterZ;
-      const rDist = Math.hypot(rx, rz);
-      if (rDist > maxRange) {
-        const k = maxRange / rDist;
+      const rDistSq = rx * rx + rz * rz;
+      if (rDistSq > maxRangeSq) {
+        const k = maxRange / Math.sqrt(rDistSq);
         nx = craterX + rx * k;
         nz = craterZ + rz * k;
         vx = 0;
@@ -425,30 +434,37 @@ export function sweepBallisticParticle(
     const cellY = Math.floor(ny);
     const cellZ = Math.floor(nz);
 
-    const horizCraterDist = Math.hypot(nx - craterX, nz - craterZ);
-    const escapingCrater =
-      vy > 0 && ny <= surfaceY + craterEscapeHeightMargin && horizCraterDist <= craterRadius + 6;
+    let escapingCrater = false;
+    if (vy > 0 && ny <= escapeMaxY) {
+      const ex = nx - craterX;
+      const ez = nz - craterZ;
+      escapingCrater = ex * ex + ez * ez <= escapeRadiusSq;
+    }
 
     if (cellY < grid.height && !escapingCrater) {
-      if (maxRange > 0 && cellY < minY) {
+      if (hasMaxRange && cellY < minY) {
         // Bounded direct impact over a void: drops cleanly out of local simulation.
         out.outcome = "out_of_bounds";
         return "out_of_bounds";
       }
 
-      const hitSolid = grid.getCell(cellX, cellY, cellZ) !== MaterialId.Empty;
-      if (hitSolid) {
-        out.outcome = "hit_solid";
-        out.x = prevX;
-        out.y = prevY;
-        out.z = prevZ;
-        out.vx = vx;
-        out.vy = vy;
-        out.vz = vz;
-        out.hitCellX = cellX;
-        out.hitCellY = cellY;
-        out.hitCellZ = cellZ;
-        return "hit_solid";
+      if (cellX !== lastCellX || cellY !== lastCellY || cellZ !== lastCellZ) {
+        lastCellX = cellX;
+        lastCellY = cellY;
+        lastCellZ = cellZ;
+        if (grid.getCell(cellX, cellY, cellZ) !== MaterialId.Empty) {
+          out.outcome = "hit_solid";
+          out.x = prevX;
+          out.y = prevY;
+          out.z = prevZ;
+          out.vx = vx;
+          out.vy = vy;
+          out.vz = vz;
+          out.hitCellX = cellX;
+          out.hitCellY = cellY;
+          out.hitCellZ = cellZ;
+          return "hit_solid";
+        }
       }
     }
 

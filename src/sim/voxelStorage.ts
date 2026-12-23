@@ -41,9 +41,9 @@ export class VoxelChunkStorage {
   readonly chunkArea: number;
   readonly chunkVolume: number;
 
-  private readonly isPow2: boolean;
-  private readonly csShift: number;
-  private readonly csMask: number;
+  readonly isPow2: boolean;
+  readonly csShift: number;
+  readonly csMask: number;
 
   readonly states: Uint8Array;
   readonly uniformMaterials: Uint8Array;
@@ -53,6 +53,8 @@ export class VoxelChunkStorage {
   readonly updatedAt: (Uint16Array | null)[];
 
   private readonly allocatedUpdatedAt: number[] = [];
+  private readonly freeBufferPool: Uint8Array[] = [];
+  private static readonly MAX_POOLED_BUFFERS = 64;
 
   constructor(width: number, height: number, depth: number, chunkSize: number) {
     this.width = width;
@@ -167,15 +169,43 @@ export class VoxelChunkStorage {
     buf[this.localIndexForVoxel(x, y, z)] = stamp;
   }
 
-  /** Ensure chunk `(cx, cy, cz)` is in `CHUNK_DENSE` state (zero-allocation when already dense). */
+  private acquireBuffer(zeroFill: boolean): Uint8Array {
+    const pooled = this.freeBufferPool.pop();
+    if (pooled) {
+      if (zeroFill) {
+        pooled.fill(0);
+      }
+      return pooled;
+    }
+    return new Uint8Array(this.chunkVolume);
+  }
+
+  private releaseChunkBuffers(chunkIdx: number): void {
+    const cellsBuf = this.cells[chunkIdx];
+    if (cellsBuf) {
+      this.cells[chunkIdx] = null;
+      if (this.freeBufferPool.length < VoxelChunkStorage.MAX_POOLED_BUFFERS) {
+        this.freeBufferPool.push(cellsBuf);
+      }
+    }
+    const shadesBuf = this.shades[chunkIdx];
+    if (shadesBuf) {
+      this.shades[chunkIdx] = null;
+      if (this.freeBufferPool.length < VoxelChunkStorage.MAX_POOLED_BUFFERS) {
+        this.freeBufferPool.push(shadesBuf);
+      }
+    }
+  }
+
+  /** Ensure chunk `(cx, cy, cz)` is in `CHUNK_DENSE` state (reusing pooled buffers when available). */
   ensureDenseChunk(cx: number, cy: number, cz: number, chunkIdx: number): void {
     const state = this.states[chunkIdx] ?? CHUNK_EMPTY;
     if (state === CHUNK_DENSE) {
       return;
     }
 
-    const cellsBuf = new Uint8Array(this.chunkVolume);
-    const shadesBuf = new Uint8Array(this.chunkVolume);
+    let cellsBuf: Uint8Array;
+    const shadesBuf = this.acquireBuffer(true);
 
     if (state === CHUNK_UNIFORM) {
       const mat = (this.uniformMaterials[chunkIdx] ?? MaterialId.Empty) as MaterialId;
@@ -188,8 +218,10 @@ export class VoxelChunkStorage {
       const spanZ = Math.min(this.depth, minZ + cs) - minZ;
 
       if (spanX === cs && spanY === cs && spanZ === cs) {
+        cellsBuf = this.acquireBuffer(false);
         cellsBuf.fill(mat);
       } else {
+        cellsBuf = this.acquireBuffer(true);
         for (let ly = 0; ly < spanY; ly += 1) {
           const yOff = ly * this.chunkArea;
           for (let lz = 0; lz < spanZ; lz += 1) {
@@ -199,6 +231,8 @@ export class VoxelChunkStorage {
         }
       }
       this.uniformMaterials[chunkIdx] = MaterialId.Empty;
+    } else {
+      cellsBuf = this.acquireBuffer(true);
     }
 
     this.cells[chunkIdx] = cellsBuf;
@@ -207,14 +241,14 @@ export class VoxelChunkStorage {
   }
 
   /**
-   * Release dense buffers for a chunk whose `solidCounts[chunkIdx]` has reached zero.
+   * Release dense buffers for a chunk whose `solidCounts[chunkIdx]` has reached zero,
+   * returning buffers to the bounded free-list pool.
    */
   collapseIfEmpty(chunkIdx: number): void {
     if ((this.solidCounts[chunkIdx] ?? 0) === 0 && this.states[chunkIdx] !== CHUNK_EMPTY) {
       this.states[chunkIdx] = CHUNK_EMPTY;
       this.uniformMaterials[chunkIdx] = MaterialId.Empty;
-      this.cells[chunkIdx] = null;
-      this.shades[chunkIdx] = null;
+      this.releaseChunkBuffers(chunkIdx);
     }
   }
 
@@ -230,8 +264,7 @@ export class VoxelChunkStorage {
       this.states[chunkIdx] = CHUNK_EMPTY;
       this.uniformMaterials[chunkIdx] = MaterialId.Empty;
       this.solidCounts[chunkIdx] = 0;
-      this.cells[chunkIdx] = null;
-      this.shades[chunkIdx] = null;
+      this.releaseChunkBuffers(chunkIdx);
       return -prevSolid;
     }
 
@@ -239,8 +272,7 @@ export class VoxelChunkStorage {
     this.states[chunkIdx] = CHUNK_UNIFORM;
     this.uniformMaterials[chunkIdx] = material;
     this.solidCounts[chunkIdx] = vol;
-    this.cells[chunkIdx] = null;
-    this.shades[chunkIdx] = null;
+    this.releaseChunkBuffers(chunkIdx);
     return vol - prevSolid;
   }
 
@@ -268,6 +300,7 @@ export class VoxelChunkStorage {
       }
     }
     this.allocatedUpdatedAt.length = 0;
+    this.freeBufferPool.length = 0;
   }
 
   /** Count occurrences of `material` across all chunks in O(allocated chunks). */

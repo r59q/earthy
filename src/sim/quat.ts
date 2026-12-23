@@ -77,7 +77,7 @@ export function normalizeQuaternion<T extends MutableQuat>(
   qw: number,
   out: T,
 ): T {
-  const len = Math.hypot(qx, qy, qz, qw);
+  const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
   if (len > QUAT_EPSILON && Number.isFinite(len)) {
     const inv = 1 / len;
     out.qx = qx * inv;
@@ -109,7 +109,7 @@ export function integrateQuaternion<T extends MutableQuat>(
   dtSeconds: number,
   out: T,
 ): T {
-  const wMag = Math.hypot(wx, wy, wz);
+  const wMag = Math.sqrt(wx * wx + wy * wy + wz * wz);
   const angle = wMag * dtSeconds;
   if (!(Math.abs(angle) > SMALL_ANGLE_EPSILON) || !Number.isFinite(angle)) {
     return normalizeQuaternion(qx, qy, qz, qw, out);
@@ -172,7 +172,7 @@ export function interpolateQuaternion<T extends MutableQuat>(
   out: T,
 ): T {
   // Normalize inputs so non-unit or degenerate quaternions never corrupt the output.
-  const aLen = Math.hypot(ax, ay, az, aw);
+  const aLen = Math.sqrt(ax * ax + ay * ay + az * az + aw * aw);
   let nax = 0;
   let nay = 0;
   let naz = 0;
@@ -185,7 +185,7 @@ export function interpolateQuaternion<T extends MutableQuat>(
     naw = aw * invA;
   }
 
-  const bLen = Math.hypot(bx, by, bz, bw);
+  const bLen = Math.sqrt(bx * bx + by * by + bz * bz + bw * bw);
   let nbx = 0;
   let nby = 0;
   let nbz = 0;

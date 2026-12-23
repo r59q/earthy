@@ -66,6 +66,8 @@ export class BuggyWallImpact {
   private readonly colAbsV = new Float32Array(MAX_CANDIDATE_COLS);
   private readonly colTopY = new Int32Array(MAX_CANDIDATE_COLS);
   private readonly bucketCounts = new Int32Array(MAX_SLICE_BUCKETS);
+  private readonly bucketOffsets = new Int32Array(MAX_SLICE_BUCKETS + 1);
+  private readonly sortedIndices = new Int32Array(MAX_CANDIDATE_COLS);
   private readonly batchScratch = {
     contactX: 0,
     contactY: 0,
@@ -209,20 +211,35 @@ export class BuggyWallImpact {
     let hitMinZ = this.world.depth;
     let hitMaxZ = -1;
 
+    // Counting-sort candidates by slice bucket in O(candidateCount) so nearest slices shatter first.
+    let runningOffset = 0;
+    for (let b = 0; b < MAX_SLICE_BUCKETS; b += 1) {
+      this.bucketOffsets[b] = runningOffset;
+      runningOffset += this.bucketCounts[b] ?? 0;
+      this.bucketCounts[b] = this.bucketOffsets[b] ?? 0;
+    }
+    this.bucketOffsets[MAX_SLICE_BUCKETS] = runningOffset;
+    for (let c = 0; c < candidateCount; c += 1) {
+      const b = this.colBucket[c] ?? 0;
+      const pos = this.bucketCounts[b] ?? 0;
+      this.sortedIndices[pos] = c;
+      this.bucketCounts[b] = pos + 1;
+    }
+
     // Shatter slice-by-slice from nearest contact outward so medium-speed rams punch partial
     // dents proportional to kinetic energy while high-speed rams blast clean through.
     for (let b = 0; b < MAX_SLICE_BUCKETS; b += 1) {
-      if ((this.bucketCounts[b] ?? 0) === 0) {
+      const start = this.bucketOffsets[b] ?? 0;
+      const end = this.bucketOffsets[b + 1] ?? 0;
+      if (start === end) {
         continue;
       }
       if (energyRemaining <= 1) {
         break;
       }
 
-      for (let c = 0; c < candidateCount; c += 1) {
-        if ((this.colBucket[c] ?? 0) !== b) {
-          continue;
-        }
+      for (let s = start; s < end; s += 1) {
+        const c = this.sortedIndices[s] ?? 0;
         const ix = this.colX[c] ?? 0;
         const iz = this.colZ[c] ?? 0;
         const absV = this.colAbsV[c] ?? 0;
@@ -253,9 +270,8 @@ export class BuggyWallImpact {
             }
           }
 
-          const currentSpeed = Math.sqrt(Math.max(0, energyRemaining));
           const requiredSpeed = wallFractureSpeedForHardness(spec.hardness);
-          if (currentSpeed < requiredSpeed) {
+          if (energyRemaining < requiredSpeed * requiredSpeed) {
             continue;
           }
 
